@@ -45,6 +45,7 @@ variant of untagged enum NamedVectorStruct`; `{"sparse": ...}`, `{"query": ...}`
 probes/lex-check.sh сравнивает md5 двух копий.
 """
 import hashlib
+import os
 import re
 
 # ID термина = старшие 8 байт sha256(term) mod 2^31: стабильно между процессами
@@ -223,6 +224,40 @@ PATH_TERM_MIN_LEN = 3
 # текст, его хвост раздувает пересечение с запросом.
 PATH_TITLE_TERMS = 12
 
+# `\w` не разбивает подчёркивание: путь `qa/rate_limit.py` даёт один термин
+# `rate_limit`, и запрос «rate limit login attempts» в него не попадает (кейс
+# G-03). Режим 1 (по умолчанию) дополнительно разбирает snake_case и camelCase;
+# режим 0 оставляет прежнее поведение.
+PATH_TOKEN_MODE = int(os.environ.get("RAG_PATH_TOKENS", "1"))
+
+# Расширения файлов признаком модуля не являются: py/ts/md есть у каждого
+# второго файла, и совпадение по ним только портит порядок.
+PATH_EXT_STOP = {
+    "py", "pyc", "pyo", "pyw", "tsx", "jsx", "mjs", "cjs", "json", "md",
+    "yml", "yaml", "toml", "sql", "sh", "ps1", "html", "css", "scss",
+    "txt", "lock", "lockb", "cfg", "ini", "xml", "csv", "png", "jpg",
+    "jpeg", "svg",
+}
+PATH_EXT_STOP_ON = os.environ.get("RAG_PATH_EXT_STOP", "1") != "0"
+
+PATH_SEP_RE = re.compile(r"[^0-9A-Za-z\u0400-\u04FF]+")
+# Границы camelCase: loginRateLimit -> login, Rate, Limit (и HTTPResponse -> HTTP, Response).
+CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def tokenize_path(text: str) -> list[str]:
+    """Термины пути: целые фрагменты плюс разбор `_` и camelCase."""
+    if not PATH_TOKEN_MODE:
+        return tokenize(text or "")
+    out: list[str] = []
+    for raw in PATH_SEP_RE.split(text or ""):
+        if not raw:
+            continue
+        out.append(raw)
+        out.extend(p for p in CAMEL_RE.split(raw) if p)
+        out.extend(p for p in raw.split("_") if p)
+    return [t.lower() for t in out]
+
 
 def path_terms(path: str, title: str = "", use_title: bool = True) -> set:
     """Термины пути (плюс заголовка), по которым судят принадлежность модулю.
@@ -231,10 +266,12 @@ def path_terms(path: str, title: str = "", use_title: bool = True) -> set:
     (TB-11), а смысл задачи живёт в заголовке. Замер: с title средний mrr@5
     по сетке конфигураций 0.283 -> 0.352.
     """
-    toks = tokenize(path or "")
+    toks = tokenize_path(path or "")
     if use_title:
         toks += tokenize(title or "")[:PATH_TITLE_TERMS]
-    return {t for t in toks if len(t) >= PATH_TERM_MIN_LEN}
+    return {t for t in toks
+            if len(t) >= PATH_TERM_MIN_LEN
+            and not (PATH_EXT_STOP_ON and t in PATH_EXT_STOP)}
 
 
 def path_bonus(score: float, query_terms: set, path: str, title: str = "",

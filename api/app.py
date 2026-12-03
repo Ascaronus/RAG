@@ -309,6 +309,9 @@ def status(request: Request):
         "path_bonus_cap": PATH_BONUS_CAP,
         "path_bonus_min_terms": PATH_BONUS_MIN_TERMS,
         "path_bonus_title": PATH_BONUS_TITLE,
+        # разбор терминов пути: 1 = snake_case/camelCase разбиваются, 0 = целиком
+        "path_tokens": hybrid.PATH_TOKEN_MODE,
+        "path_ext_stop": int(hybrid.PATH_EXT_STOP_ON),
     }
     return out
 
@@ -361,6 +364,45 @@ def _dedupe(items: list[dict], limit: int) -> list[dict]:
         if len(out) >= limit:
             break
     return out
+
+
+def hydrate_texts(items: dict[str, dict]) -> int:
+    """Дозаполняет текст у точек, пришедших только из lexical-канала.
+
+    В `code_lex` текстов нет (там только sparse-векторы), поэтому лексические
+    находки попадали в Top-K пустыми фрагментами: на golden set 14 из 29 выдачи
+    приходили без текста, и бюджет токенов их не считал. Один пакетный
+    `points/get` дешевле, чем дублировать тексты в lex-коллекции, и оставляет
+    инвариант `code_lex` subset `code` по id.
+
+    Возвращает число заполненных точек.
+    """
+    need = [pid for pid, it in items.items() if not it["text"]]
+    if not need:
+        return 0
+    body = {"ids": need[:256],
+            "with_payload": ["text", "path", "repo", "source", "kind", "commit",
+                             "url", "title", "chunk", "token_count"]}
+    try:
+        res = qdrant(f"/collections/{COLLECTION}/points", "POST", body)
+    except urllib.error.HTTPError:
+        return 0  # тексты не критичны: лучше пустой фрагмент, чем ошибка поиска
+    filled = 0
+    for p in res.get("result", []):
+        it = items.get(str(p.get("id")))
+        payload = p.get("payload") or {}
+        text = payload.get("text") or ""
+        if it is None or not text:
+            continue
+        it["text"] = text
+        for f in ("path", "repo", "source", "kind", "commit", "url", "title"):
+            if not it.get(f):
+                it[f] = payload.get(f) or ""
+        it["chunk"] = payload.get("chunk", it["chunk"])
+        it["token_count"] = payload.get("token_count", it["token_count"])
+        it["hydrated"] = True
+        filled += 1
+    return filled
 
 
 @app.post("/search")
@@ -429,6 +471,11 @@ def search(request: Request, req: SearchRequest):
     merged = sorted(by_id.values(), key=lambda x: -x["rrf"])
     hybrid_used = bool(lex_ids)
 
+    # 3c) тексты лексических находок: в `code_lex` текстов нет, поэтому до
+    # бюджета токенов тянем их одним пакетным points/get из `code`. Иначе в
+    # Top-K стоят пустые фрагменты, которые ещё и бюджет не учитывает.
+    hydrated = hydrate_texts(by_id)
+
     # 4) бюджет контекста по реальным BPE-токенам (не символам)
     if JUNK_PATHS:
         before = len(merged)
@@ -488,4 +535,5 @@ def search(request: Request, req: SearchRequest):
         "lexical_hits": len(lex_ids),
         "merged": len(merged),
         "junk_dropped": junk_dropped,
+        "hydrated": hydrated,
     }
