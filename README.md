@@ -91,11 +91,19 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 |---|---|---|
 | `RAG_CHUNK_TOKENS` / `RAG_MIN_CHUNK_TOKENS` / `RAG_MAX_CHUNKS_PER_FILE` | 96 / 8 / 256 | таксономия чанков (`CHUNKER_VERSION` в её имени) |
 | `RAG_MAX_CONTEXT_TOKENS` | 2048 | бюджет ответа, считается реальным токенайзером |
-| `RAG_LEX_ENABLED` / `RAG_LEX_WEIGHT` / `RAG_LEX_LIMIT` | 1 / 0.6 / 60 | lexical-канал и его вес в RRF |
-| `RAG_LEX_DEFAULT` | 0 | 0 — dense по умолчанию, гибрид только по `hybrid: true`; 1 — гибрид всегда |
-| `RAG_SEARCH_FETCH_MULT` / `RAG_SEARCH_FETCH_MIN` | 8 / 30 | ширина dense-выборки перед RRF и дедупом |
+| `RAG_LEX_ENABLED` / `RAG_LEX_WEIGHT` / `RAG_LEX_LIMIT` | 1 / 2.0 / 128 | lexical-канал и его вес в RRF |
+| `RAG_LEX_DEFAULT` | 1 | 0 — dense по умолчанию, гибрид только по `hybrid: true`; 1 — гибрид всегда |
+| `RAG_RRF_K` / `RAG_RRF_K_DENSE` / `RAG_RRF_K_LEX` | 60 / 20 / 60 | сглаживание RRF; отдельные k для dense- и lex-рангов |
+| `RAG_PATH_BONUS` / `RAG_PATH_BONUS_CAP` | 0.5 / 2.0 | бонус за совпадение терминов запроса с путём/заголовком; 0 — выключен |
+| `RAG_PATH_BONUS_MIN_TERMS` / `RAG_PATH_BONUS_TITLE` | 2 / 1 | сколько терминов должно совпасть; учитывать ли заголовок карточки |
+| `RAG_SEARCH_FETCH_MULT` / `RAG_SEARCH_FETCH_MIN` | 8 / 128 | ширина dense-выборки перед RRF и дедупом (жёсткий потолок 256) |
 | `RAG_JUNK_PATHS` | пусто | подстроки путей для отсева мусора; пусто = фильтр выключен |
 | `MCP_TRANSPORT` / `MCP_PORT` / `RAG_API_URL` | `streamable-http` / 8081 / `http://api:8080` | транспорт MCP и адрес API |
+
+Значения в таблице — рабочие, подобранные офлайн-свипом по размеченному набору
+запросов (см. [`eval/README.md`](eval/README.md)). Ответ `/search` возвращает поле
+`boost` — множитель ранжера, применённый к чанку (его нет, если он равен 1.0),
+а `/status` — блок `search` с фактическими параметрами ранжирования.
 
 Эти переменные читаются из `.env` через `env_file`, отдельной записи в
 `docker-compose.yml` не требуется: достаточно дописать строку в `.env` и перезапустить

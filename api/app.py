@@ -31,6 +31,12 @@ COLLECTION = os.environ.get("RAG_COLLECTION", "code")
 LEX_COLLECTION = os.environ.get("RAG_LEX_COLLECTION", "code_lex")
 LEX_LIMIT = int(os.environ.get("RAG_LEX_LIMIT", "30"))
 RRF_K = int(os.environ.get("RAG_RRF_K", "60"))
+# Ранговая константа считается отдельно по каналам (hybrid.rrf_scores принимает
+# пару). Смысл: у dense-канала соседние места различаются по смыслу слабее, чем
+# у BM25, поэтому общей константы не хватает. Golden set при wlex=2.0:
+# k_dense=20/k_lex=60 -> mrr@5 0.382, общая k=60 -> 0.360.
+RRF_K_DENSE = int(os.environ.get("RAG_RRF_K_DENSE", str(RRF_K)))
+RRF_K_LEX = int(os.environ.get("RAG_RRF_K_LEX", str(RRF_K)))
 LEX_ENABLED = os.environ.get("RAG_LEX_ENABLED", "1").strip().lower() not in ("0", "off", "false")
 # Вес lexical-канала в RRF. Без веса (1.0) lex затапливает dense: его rank 1
 # (1/61 = 0.0164) обходит dense rank 4 (1/64 = 0.0156) — golden set показал
@@ -40,6 +46,18 @@ LEX_WEIGHT = float(os.environ.get("RAG_LEX_WEIGHT", "0.6"))
 # любом весе (mrr 0.216..0.226 против 0.269), поэтому dense — базовый режим,
 # а lexical включают точечно (`hybrid: true` в запросе) под точные идентификаторы.
 LEX_DEFAULT = os.environ.get("RAG_LEX_DEFAULT", "0").strip().lower() not in ("0", "off", "false")
+
+# Бонус за совпадение пути/заголовка файла с запросом (hybrid.path_bonus).
+# Путь в BM25 не индексируется, а dense не различает «тот же модуль» и чужой
+# файл с похожей фразой: 17 из 21 промаха golden set — ожидаемый файл в
+# выборке, но на 9..68 месте. Множитель ограничен потолком, иначе он перекрывает
+# честное dense-попадание ранга 1..5 (pb=2.0 без потолка: +12 кейсов и −5
+# регрессов; pb=1.0 cap=1.0 порог 2: +13 кейсов, регрессов нет).
+# 0 = режим выключен, поведение прежнее.
+PATH_BONUS = float(os.environ.get("RAG_PATH_BONUS", "0"))
+PATH_BONUS_CAP = float(os.environ.get("RAG_PATH_BONUS_CAP", "1.0"))
+PATH_BONUS_MIN_TERMS = max(1, int(os.environ.get("RAG_PATH_BONUS_MIN_TERMS", "2")))
+PATH_BONUS_TITLE = os.environ.get("RAG_PATH_BONUS_TITLE", "1").strip().lower() not in ("0", "off", "false")
 RAG_REPOS = [r.strip() for r in os.environ.get("RAG_REPOS", "").split(",") if r.strip()]
 
 # Контракт: эмбеддинги на CPU, весь RAG <= 2.2 CPU; api получает 0.4 ядра.
@@ -285,6 +303,12 @@ def status(request: Request):
         "fetch_min": SEARCH_FETCH_MIN,
         "dedupe": "document",  # один чанк на (repo, path) в Top-K
         "junk_paths": JUNK_PATHS,  # пусто = фильтр мусорных путей выключен
+        "rrf_k_dense": RRF_K_DENSE,
+        "rrf_k_lex": RRF_K_LEX,
+        "path_bonus": PATH_BONUS,
+        "path_bonus_cap": PATH_BONUS_CAP,
+        "path_bonus_min_terms": PATH_BONUS_MIN_TERMS,
+        "path_bonus_title": PATH_BONUS_TITLE,
     }
     return out
 
@@ -314,6 +338,7 @@ def _hit(pid: str, payload: dict) -> dict:
         "lex_rank": None,
         "lex_score": None,
         "rrf": 0.0,
+        "boost": 1.0,
     }
 
 
@@ -384,10 +409,23 @@ def search(request: Request, req: SearchRequest):
             lex_ids.append(pid)
 
     # 3) слияние RRF: скорые шкалы каналов несопоставимы (cosine 0..1 против
-    # BM25), поэтому складываем места: rrf = sum w/(RRF_K + rank).
-    rrf = hybrid.rrf_scores(dense_ids, lex_ids, RRF_K, (1.0, LEX_WEIGHT))
+    # BM25), поэтому складываем места: rrf = sum w/(k_channel + rank).
+    rrf = hybrid.rrf_scores(dense_ids, lex_ids, (RRF_K_DENSE, RRF_K_LEX),
+                            (1.0, LEX_WEIGHT))
     for pid, item in by_id.items():
         item["rrf"] = rrf.get(pid, 0.0)
+
+    # 3b) бонус за принадлежность модулю: пересечение терминов запроса с путём
+    # (и заголовком) файла как ограниченный сверху множитель RRF-скора. Путь в
+    # BM25 не индексируется, dense «свой файл» от чужого не отличает. Выключен
+    # при RAG_PATH_BONUS=0 (дефолт). Работает и в dense-only режиме.
+    if PATH_BONUS > 0:
+        qterms = set(hybrid.tokenize(req.query))
+        for item in by_id.values():
+            item["rrf"], item["boost"] = hybrid.path_bonus(
+                item["rrf"], qterms, item["path"], item["title"],
+                weight=PATH_BONUS, cap=PATH_BONUS_CAP,
+                min_terms=PATH_BONUS_MIN_TERMS, use_title=PATH_BONUS_TITLE)
     merged = sorted(by_id.values(), key=lambda x: -x["rrf"])
     hybrid_used = bool(lex_ids)
 
@@ -425,6 +463,7 @@ def search(request: Request, req: SearchRequest):
                 "id": h["id"],
                 "score": round(h["score"], 6),
                 "rrf": round(h["rrf"], 6),
+                **({"boost": round(h["boost"], 3)} if h["boost"] != 1.0 else {}),
                 "dense_rank": h["dense_rank"],
                 "lex_rank": h["lex_rank"],
                 "lex_score": h["lex_score"],

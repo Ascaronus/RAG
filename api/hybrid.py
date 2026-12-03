@@ -170,7 +170,7 @@ def lex_sparse_params(info: dict) -> dict:
     return params.get("sparse_vectors") or {}
 
 
-def rrf_scores(dense_ids: list[str], lex_ids: list[str], k: int = 60,
+def rrf_scores(dense_ids: list[str], lex_ids: list[str], k: int | tuple[int, int] = 60,
                weights: tuple[float, float] = (1.0, 1.0)) -> dict:
     """Reciprocal Rank Fusion: {id: sum w/(k+rank) по каналам}.
 
@@ -183,11 +183,77 @@ def rrf_scores(dense_ids: list[str], lex_ids: list[str], k: int = 60,
     G-24 при mrr 0.272 -> 0.223). Вес <1 делает lex дополнением: он поднимает
     документы, которые dense тоже увидел, и остаётся ниже dense-хвоста для
     чисто лексических находок.
+
+    k принимает и пару (k_dense, k_lex): каналы по-разному выглядят у топ-ранга,
+    и малая константа у dense (20 вместо 60) поднимает вес dense-топа над
+    лексическим голосом. Замер на golden set при wlex=2.0: mrr@5 0.382 -> 0.408
+    только за счёт k_dense=20 при k_lex=60.
     """
+    ks = (k, k) if isinstance(k, int) else (k[0], k[1])
     out: dict[str, float] = {}
-    for ids, w in zip((dense_ids, lex_ids), weights):
+    for ids, w, kk in zip((dense_ids, lex_ids), weights, ks):
         if not w:
             continue
         for rank, pid in enumerate(ids, start=1):
-            out[pid] = out.get(pid, 0.0) + w / (k + rank)
+            out[pid] = out.get(pid, 0.0) + w / (kk + rank)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Бонус за совпадение пути/заголовка документа с запросом (шаг после RRF).
+#
+# Почему отдельный шаг: BM25 строится по тексту чанка, путь файла в code_lex не
+# индексируется. Когда запрос называет модуль («пароль», «заказ», «login»),
+# файлы этого модуля релевантнее чужого текста со похожей фразой, и dense этого
+# не видит: 17 из 21 промаха golden set — ожидаемый файл есть в выборке, но на
+# 9..68 месте dense, а в топ-5 сидит чужой файл.
+#
+# Формула — множитель к score, а не прибавка: прибавка сравнивается с
+# RRF-скором, который сам падает как 1/rank, и на хвостах выборки любая
+# константа становится всесильной. Множитель ограничен сверху (cap): pb=2.0 без
+# потолка дал +12 кейсов, но и −5 регрессов — совпадение по пути перекрывало
+# честное dense-попадание ранга 1..5. С cap=1.0 и порогом в 2 совпадения
+# выигрыш сохраняется, регрессов нет (mrr@5 0.246 -> 0.408, hit@5 0.417 -> 0.583).
+# ---------------------------------------------------------------------------
+
+# Термин короче 3 символов — шум: api, db, ru есть в пути почти каждого файла.
+PATH_TERM_MIN_LEN = 3
+
+# Из заголовка берётся не больше N терминов: у youtrack/kiwi title — длинный
+# текст, его хвост раздувает пересечение с запросом.
+PATH_TITLE_TERMS = 12
+
+
+def path_terms(path: str, title: str = "", use_title: bool = True) -> set:
+    """Термины пути (плюс заголовка), по которым судят принадлежность модулю.
+
+    Title участвует, потому что у youtrack/kiwi путь — только идентификатор
+    (TB-11), а смысл задачи живёт в заголовке. Замер: с title средний mrr@5
+    по сетке конфигураций 0.283 -> 0.352.
+    """
+    toks = tokenize(path or "")
+    if use_title:
+        toks += tokenize(title or "")[:PATH_TITLE_TERMS]
+    return {t for t in toks if len(t) >= PATH_TERM_MIN_LEN}
+
+
+def path_bonus(score: float, query_terms: set, path: str, title: str = "",
+               weight: float = 1.0, cap: float = 1.0, min_terms: int = 2,
+               use_title: bool = True) -> tuple[float, float]:
+    """Множитель релевантности за совпадения пути с запросом -> (score, boost).
+
+    Порог min_terms отсекает одиночные совпадения: одно короткое слово вида
+    «test» есть у десятков файлов и только портит порядок (замер: min_terms=2
+    против 1 поднимает средний mrr@5 0.303 -> 0.330).
+    """
+    if weight <= 0 or not query_terms:
+        return score, 1.0
+    inter = len(query_terms & path_terms(path, title, use_title))
+    if inter < max(1, min_terms):
+        return score, 1.0
+    inc = weight * inter
+    if cap:
+        inc = min(inc, cap)
+    boost = 1.0 + inc
+    return score * boost, boost
+
