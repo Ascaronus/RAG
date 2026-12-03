@@ -54,6 +54,7 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 ```json
 {"query": "…", "tokens": 512, "budget": 2048, "hybrid": true,
  "dense_hits": 24, "lexical_hits": 24, "merged": 28, "junk_dropped": 0,
+ "hydrated": 3,
  "results": [{"rank": 1, "id": "…", "score": 0.016, "rrf": 0.016,
    "dense_rank": 1, "lex_rank": null, "lex_score": null, "path": "…",
    "repo": "…", "chunk": 0, "source": "git", "kind": "file", "title": "…",
@@ -61,7 +62,9 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 ```
 
 Ключа `hits` нет. `tokens` у хита — число токенов в `text`; `tokens` верхнего уровня —
-сумма по ответу, она никогда не превышает `budget`.
+сумма по ответу, она никогда не превышает `budget`. `hydrated` — сколько хитов, найденных
+только lexical-каналом, получили текст из dense-коллекции: в `code_lex` поля `text` нет,
+и без дозаполнения такие хиты приходили с пустым фрагментом.
 
 ### Ответ `POST /status`
 
@@ -96,6 +99,7 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 | `RAG_RRF_K` / `RAG_RRF_K_DENSE` / `RAG_RRF_K_LEX` | 60 / 20 / 60 | сглаживание RRF; отдельные k для dense- и lex-рангов |
 | `RAG_PATH_BONUS` / `RAG_PATH_BONUS_CAP` | 0.5 / 2.0 | бонус за совпадение терминов запроса с путём/заголовком; 0 — выключен |
 | `RAG_PATH_BONUS_MIN_TERMS` / `RAG_PATH_BONUS_TITLE` | 2 / 1 | сколько терминов должно совпасть; учитывать ли заголовок карточки |
+| `RAG_PATH_TOKENS` / `RAG_PATH_EXT_STOP` | 1 / 1 | разбор пути по `_`, `-`, `/`, `.` и camelCase (`rate limit` находит `rate_limit.py`) и отсев расширений/служебных сегментов из этих терминов |
 | `RAG_SEARCH_FETCH_MULT` / `RAG_SEARCH_FETCH_MIN` | 8 / 128 | ширина dense-выборки перед RRF и дедупом (жёсткий потолок 256) |
 | `RAG_JUNK_PATHS` | пусто | подстроки путей для отсева мусора; пусто = фильтр выключен |
 | `MCP_TRANSPORT` / `MCP_PORT` / `RAG_API_URL` | `streamable-http` / 8081 / `http://api:8080` | транспорт MCP и адрес API |
