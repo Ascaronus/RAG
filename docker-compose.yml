@@ -1,0 +1,119 @@
+name: tamir-rag
+
+# Контракт ресурсов: не более 2.2 CPU суммой и не более 8 GiB RAM суммой
+# (qdrant 2048 + indexer 3072 + api 2048 + mcp 512 = 7680 MiB).
+# qdrant 0.8 + api 0.4 + indexer 0.8 + mcp 0.2 = 2.2 CPU
+# Индексатор поднят с 0.3 до 0.8: замер на стенде показал, что он единственный
+# упирался в квоту (0.30/0.30 ядра, 100 throttling-периодов за 10 с, полная
+# переиндекс ~1100 чанков шла 23 мин). Остальные контейнеры используют
+# 0.01-0.23% при нулевом троттлинге, поэтому их потолки снижены без потерь.
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.16.0
+    container_name: rag-qdrant
+    restart: unless-stopped
+    # Порт наружу не публикуется: Qdrant доступен только внутри tamir-rag-net.
+    # Для отладки: docker exec rag-qdrant ... или временный проброс.
+    environment:
+      QDRANT__service__api_key: ${QDRANT_API_KEY}
+      QDRANT__service__api_key_header_name: api-key
+      QDRANT__storage__threshold: 500
+    volumes:
+      - rag-qdrant-data:/qdrant/storage
+    networks: [tamir-rag-net]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "0.8"
+          memory: 2048M
+
+  indexer:
+    build: ./indexer
+    container_name: rag-indexer
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      OMP_NUM_THREADS: "1"
+      # fastembed>=0.8 по умолчанию кладёт модель в /tmp/fastembed_cache; без этой
+      # переменной volume-кэш бесполезен и модель скачивается при каждом recreate
+      FASTEMBED_CACHE_PATH: /root/.cache/fastembed
+      # внешние источники (этап 4): значения только из .env; пусто — источник отключён
+      YOUTRACK_URL: ${YOUTRACK_URL:-}
+      YOUTRACK_TOKEN: ${YOUTRACK_TOKEN:-}
+      YOUTRACK_PROJECT: ${YOUTRACK_PROJECT:-}
+      YOUTRACK_QUERY: ${YOUTRACK_QUERY:-}
+      KIWI_URL: ${KIWI_URL:-}
+      KIWI_USER: ${KIWI_USER:-}
+      KIWI_PASSWORD: ${KIWI_PASSWORD:-}
+    volumes:
+      - rag-embed-cache:/root/.cache/fastembed
+      # клоны репозиториев и state.json переживают пересоздание контейнера
+      - rag-repos:/repos
+    networks: [tamir-rag-net]
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.8"
+          memory: 3072M
+
+  api:
+    build: ./api
+    container_name: rag-api
+    restart: unless-stopped
+    ports:
+      # только loopback хоста: доступ из LAN — через SSH-туннель или Tailscale
+      - "127.0.0.1:8080:8080"
+    env_file: .env
+    environment:
+      OMP_NUM_THREADS: "1"
+      FASTEMBED_CACHE_PATH: /root/.cache/fastembed
+    volumes:
+      - rag-embed-cache:/root/.cache/fastembed
+      - rag-repos:/repos:ro  # per-source статистика в /status
+    networks: [tamir-rag-net]
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.4"
+          memory: 2048M
+
+  mcp:
+    build: ./mcp
+    container_name: rag-mcp
+    restart: unless-stopped
+    ports:
+      # публикация на адрес из RAG_BIND_IP (например Tailscale IP стенда);
+      # без переменной — только loopback
+      - "${RAG_BIND_IP:-127.0.0.1}:8081:8081"
+    env_file: .env
+    networks: [tamir-rag-net]
+    depends_on:
+      - api
+    deploy:
+      resources:
+        limits:
+          cpus: "0.2"
+          memory: 512M
+
+networks:
+  tamir-rag-net:
+    name: tamir-rag-net
+
+volumes:
+  rag-qdrant-data:
+    name: rag-qdrant-data
+  rag-embed-cache:
+    name: rag-embed-cache
+  rag-repos:
+    name: rag-repos

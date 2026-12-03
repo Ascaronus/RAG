@@ -1,0 +1,151 @@
+# TAMIR RAG
+
+Векторный поиск по коду, задачам и тест-кейсам. **Строго retrieval-only: без LLM** —
+наружу отдаются только релевантные фрагменты из проиндексированных источников.
+
+Развернута на Ubuntu Server 24.04 (стенд `staging.example.com`) в `/opt/tamir-rag`.
+
+## Состав
+
+| Сервис | Образ | Ресурсы | Назначение |
+|---|---|---|---|
+| `rag-qdrant` | `qdrant/qdrant:v1.16.0` | 0.8 CPU / 2048 MiB | Векторная БД (коллекции `code` и `code_lex`, порт наружу не публикуется, api-key) |
+| `rag-indexer` | `./indexer` | 0.8 CPU / 3072 MiB | Раз в 5 минут: git + YouTrack + Kiwi TCMS, индексация только изменённого (FastEmbed, ONNX, CPU) |
+| `rag-api` | `./api` | 0.4 CPU / 2048 MiB | FastAPI: `POST /search`, `POST /status`, `GET /health` (только `127.0.0.1:8080`) |
+| `rag-mcp` | `./mcp` | 0.2 CPU / 512 MiB | MCP-сервер: тулзы `search_code`, `list_repos`; транспорт `streamable-http` (`127.0.0.1:8081`) или `stdio` |
+
+Суммарный потолок — **2.2 CPU и 7680 MiB RAM**; на хосте рядом живут YouTrack, Kiwi TCMS,
+Postgres и GitHub-раннер, поэтому лимиты фиксированы. CPU-потолки выставлены по замеру
+троттлинга, RAM-потолки подняты после замера свободного memory budget хоста.
+
+## Источники
+
+| Источник | Что индексируется | Коннектор |
+|---|---|---|
+| git | `your-org/qa-automation`, `your-org/app` | GitHub Contents API, клон в том `rag-repos` |
+| YouTrack | задачи проекта `SHORTNAME` (`youtrack.example.com`) | REST, Bearer-токен (`indexer/sources/youtrack.py`) |
+| Kiwi TCMS | тест-кейсы QA (`tcms.example.com`) | JSON-RPC 2.0 (`indexer/sources/kiwi.py`) |
+
+Источник включается только если заданы его переменные из `.env` — иначе стек работает без него.
+Секреты, `.env`, токены и бинарники не индексируются.
+
+## Контракт
+
+- Эмбеддинги: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 измерения,
+  ru/en/sr), FastEmbed + ONNX Runtime, CPU, `OMP_NUM_THREADS=1`, кэш модели — том `rag-embed-cache`.
+- Identity чанка — `sha256` содержимого: upsert по нему, сироты вычищаются после успешного
+  эмбеддинга, поэтому сбой цикла не теряет точки.
+- Top-K по умолчанию 3; бюджет ответа — **2048 токена**, посчитанных реальным токенайзером
+  (`tiktoken` `o200k_base`), а не символами.
+- Доступ к API — заголовок `x-api-key`. Qdrant доступен только из сети `tamir-rag-net`.
+- Индексатор не пересоздаёт коллекцию без `RAG_ALLOW_RECREATE=1`.
+
+### Тело запроса `POST /search`
+
+```json
+{"query": "…", "top_k": 3, "max_tokens": 2048, "hybrid": true,
+ "filters": {"repo": "…"} }
+```
+
+`filters` — вложенный объект (`{"repo": …}` или `{"source": …}`), не корень запроса.
+
+### Ответ `/search`
+
+```json
+{"query": "…", "tokens": 512, "budget": 2048, "hybrid": true,
+ "dense_hits": 24, "lexical_hits": 24, "merged": 28, "junk_dropped": 0,
+ "results": [{"rank": 1, "id": "…", "score": 0.016, "rrf": 0.016,
+   "dense_rank": 1, "lex_rank": null, "lex_score": null, "path": "…",
+   "repo": "…", "chunk": 0, "source": "git", "kind": "file", "title": "…",
+   "text": "…", "commit": "…", "url": "…", "tokens": 88, "truncated": false}]}
+```
+
+Ключа `hits` нет. `tokens` у хита — число токенов в `text`; `tokens` верхнего уровня —
+сумма по ответу, она никогда не превышает `budget`.
+
+### Ответ `POST /status`
+
+`{"collection", "points", "indexed", "embed_model", "embed_dim", "max_context_tokens",
+"by_repo", "by_source", "lexical", "search"}`. Репо́зитории — в `by_repo`
+(`{"owner/repo": 8080, …}`), источники — в `by_source` (`{"git": …, "youtrack": …,
+"kiwi": …}`). Ключа `repos` нет.
+
+### Транспорт MCP
+
+`MCP_TRANSPORT=streamable-http` (дефолт, порт `MCP_PORT`) или `MCP_TRANSPORT=stdio` —
+клиент запускает контейнер с `-i` и общается через stdin/stdout:
+
+```json
+{"command": "docker", "args": ["run", "-i", "--rm", "--env-file", ".env", "rag-mcp"]}
+```
+
+У POST-эндпоинтов RAG нет `GET /health` на `/mcp`: `GET /mcp` у StreamableHTTP-транспорта
+законно отвечает `406 Not Acceptable`, а не `404`.
+
+## Конфигурация
+
+Все настройки — в `.env` (полный набор с комментариями — в [`.env.example`](.env.example)).
+Ключевые переключатели качества поиска:
+
+| Переменная | Дефолт | Назначение |
+|---|---|---|
+| `RAG_CHUNK_TOKENS` / `RAG_MIN_CHUNK_TOKENS` / `RAG_MAX_CHUNKS_PER_FILE` | 96 / 8 / 256 | таксономия чанков (`CHUNKER_VERSION` в её имени) |
+| `RAG_MAX_CONTEXT_TOKENS` | 2048 | бюджет ответа, считается реальным токенайзером |
+| `RAG_LEX_ENABLED` / `RAG_LEX_WEIGHT` / `RAG_LEX_LIMIT` | 1 / 0.6 / 60 | lexical-канал и его вес в RRF |
+| `RAG_LEX_DEFAULT` | 0 | 0 — dense по умолчанию, гибрид только по `hybrid: true`; 1 — гибрид всегда |
+| `RAG_SEARCH_FETCH_MULT` / `RAG_SEARCH_FETCH_MIN` | 8 / 30 | ширина dense-выборки перед RRF и дедупом |
+| `RAG_JUNK_PATHS` | пусто | подстроки путей для отсева мусора; пусто = фильтр выключен |
+| `MCP_TRANSPORT` / `MCP_PORT` / `RAG_API_URL` | `streamable-http` / 8081 / `http://api:8080` | транспорт MCP и адрес API |
+
+Эти переменные читаются из `.env` через `env_file`, отдельной записи в
+`docker-compose.yml` не требуется: достаточно дописать строку в `.env` и перезапустить
+сервис.
+
+## Чанкирование и lexical-канал
+
+- Чанк — **96 токенов** (`RAG_CHUNK_TOKENS`), минимум 8, максимум 256 чанков на файл.
+  Окно эмбеддинга у этой модели — 128 токенов: чанк длиннее окна теряет хвост, поэтому
+  96, а не «сколько влезает в контекст».
+- Границы режутся по структуре файла (для кода — по блокам), а не по символам.
+- Если файл изменён (`sha256` не совпал) **или** версия чанкера в `state.json` отличается
+  от `CHUNKER_VERSION` файла — файл перемалывается целиком. Это позволяет менять правила
+  чанкования без ручных переустановок.
+- Секреты вырезаются из текста до чанкования: значения заменяются на `[REDACTED]`, а файл
+  остаётся в индексе. Раньше файл целиком выбрасывался по «похожести» содержимого на
+  секрет — из индекса пропадали вполне рабочие исходники.
+- Lexical-канал — **отдельная** sparse-коллекция `code_lex` с теми же id чанков: в
+  Qdrant 1.16 нельзя добавить sparse-вектор в существующую коллекцию, а `prefetch`+`fusion`
+  в одном запросе не работают. Слияние — RRF на стороне API, вес lexical-канала
+  `RAG_LEX_WEIGHT`. BM25 считается на стороне индексатора, IDF — на стороне Qdrant
+  (`modifier: "idf"`).
+
+## Агенту
+
+Как подключаться, какие тулзы использовать и какие ловушки у фильтров — в
+[`docs/AGENTS.md`](docs/AGENTS.md). Файл написан для агента (Claude / Codex / любой
+MCP-клиент) и рассчитан на то, что его положат к себе в проект как `AGENTS.md`.
+
+## Изменение качества
+
+`eval/gs_eval.py` — замер по golden set'у: `recall@1/3/5`, MRR, промахи, сравнение
+dense и hybrid. Методика и правила составления набора — в [`eval/README.md`](eval/README.md).
+
+```bash
+RAG_API_KEY=... python3 eval/gs_eval.py
+```
+
+## Deploy
+
+```bash
+cp .env.example .env   # заполнить ключи
+docker compose up -d --build
+```
+
+Проверка после деплоя:
+
+```bash
+curl -sS http://127.0.0.1:8080/health
+curl -sS -X POST -H "x-api-key: $RAG_API_KEYS" http://127.0.0.1:8080/status
+```
+
+Подробный план развития и принятые решения — в [`CHANGE-PLAN.md`](CHANGE-PLAN.md).
