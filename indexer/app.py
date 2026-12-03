@@ -329,7 +329,7 @@ LEX_FILTER_FIELDS = (
 )
 
 _lex_state = "unknown"  # unknown -> ok | off
-_lex_baseline: tuple[int, int] | None = None  # (dense, lex) после последней сверки
+_lex_baseline: tuple[int, int] | None = None  # (dense, lex) после последней полной сверки
 
 
 def lex_collection_config_ok() -> bool:
@@ -456,7 +456,7 @@ def lex_rebuild():
     Заодно вычищает сирот — точки sparse-канала, у которых нет пары в плотном.
     Операция аддитивна к `code`: читает её и никогда не пишет в неё.
     """
-    made, offset = 0, None
+    made, seen, offset = 0, 0, None
     known: set[str] = set()
     while True:
         body: dict = {"limit": 64, "with_payload": True}
@@ -464,6 +464,7 @@ def lex_rebuild():
             body["offset"] = offset
         res = qdrant(f"/collections/{COLLECTION}/points/scroll", "POST", body).get("result", {})
         page = res.get("points", [])
+        seen += len(page)
         known.update(p["id"] for p in page)
         mirror = lex_mirror_points(page)
         if mirror:
@@ -472,6 +473,9 @@ def lex_rebuild():
         offset = res.get("next_page_offset")
         if not offset:
             break
+    # чанки без слов остаются без sparse-вектора: это легальный разрыв каналов
+    if seen - made:
+        print(f"[lex] чанков без слов (в lexical-канал не пишутся): {seen - made}", flush=True)
     stale, offset = [], None
     while True:
         body = {"limit": 256, "with_payload": False}
@@ -491,7 +495,14 @@ def lex_rebuild():
 
 
 def lex_reconcile():
-    """Сверка каналов по points_count.
+    """Сверка каналов по инварианту `code_lex ⊆ code`.
+
+    Равенство счётчиков — неверный критерий: у чанка без слов нет sparse-вектора,
+    поэтому lexical-канал легально меньше плотного, и равенство ловило бы вечное
+    «расхождение». Считаем разрыв `dense - lex` и бьём тревогу только если он вырос
+    относительно эталона, снятого сразу после полной перестройки (значит плотный
+    канал уехал вперёд — записи в sparse-канал терялись), или если lexical-канал
+    стал больше плотного (в нём появились сироты без пары).
 
     Scroll'ить оба канала каждый цикл дороже для лимита 0.4 CPU, чем два запроса
     счётчиков: расхождение — редкое событие, а обычный путь пишет оба канала сразу.
@@ -503,11 +514,15 @@ def lex_reconcile():
     lex = collection_points_count(LEX_COLLECTION)
     if dense is None or lex is None:
         return
-    if dense == lex or (dense, lex) == _lex_baseline:
-        return
-    # разница без смены счётчиков = чанки без слов (у них sparse-вектора нет);
-    # запоминаем пару, чтобы не перестраивать канал каждый цикл
-    print(f"[lex] dense={dense}, lex={lex} — сверяем lexical-канал", flush=True)
+    if _lex_baseline is not None:
+        gap = dense - lex
+        base = _lex_baseline[0] - _lex_baseline[1]
+        if 0 <= gap <= base:
+            return
+        why = "сироты в lexical-канале" if gap < 0 else f"отставание {gap - base} точек"
+    else:
+        why = "первая сверка"
+    print(f"[lex] dense={dense}, lex={lex} ({why}) — сверяем lexical-канал", flush=True)
     lex_rebuild()
     _lex_baseline = (collection_points_count(COLLECTION), collection_points_count(LEX_COLLECTION))
 
