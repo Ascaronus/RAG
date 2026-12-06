@@ -32,7 +32,7 @@ STRICT = os.environ.get("GS_STRICT", "0") == "1"
 SET_PATH = os.environ.get(
     "GS_SET", os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden-set.json")
 )
-REAL_SOURCES = ("git", "youtrack", "kiwi")
+REAL_SOURCES = ("git", "youtrack", "kiwi", "web")
 DOC_EXT = (".py", ".ts", ".tsx", ".js", ".jsx", ".md", ".yml", ".yaml", ".json",
            ".html", ".css", ".scss", ".sql", ".sh", ".env", ".txt", ".toml")
 

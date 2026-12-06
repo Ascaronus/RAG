@@ -52,6 +52,11 @@ services:
       KIWI_URL: ${KIWI_URL:-}
       KIWI_USER: ${KIWI_USER:-}
       KIWI_PASSWORD: ${KIWI_PASSWORD:-}
+      # веб-коннектор: белый список URL и опциональный Basic-auth; пусто — источник отключён
+      RAG_WEB_URLS: ${RAG_WEB_URLS:-}
+      RAG_WEB_USER: ${RAG_WEB_USER:-}
+      RAG_WEB_PASSWORD: ${RAG_WEB_PASSWORD:-}
+      RAG_WEB_MIN_CHARS: ${RAG_WEB_MIN_CHARS:-200}
     volumes:
       - rag-embed-cache:/root/.cache/fastembed
       # клоны репозиториев и state.json переживают пересоздание контейнера

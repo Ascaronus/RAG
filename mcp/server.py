@@ -78,7 +78,7 @@ def search_code(query: str, repo: str = "", source: str = "", limit: int = 3,
 
     query      — запрос на естественном языке;
     repo       — точное имя репозитория из list_repos (для YouTrack/Kiwi — их домен);
-    source     — git | youtrack | kiwi;
+    source     — git | youtrack | kiwi | web;
     limit      — сколько документов вернуть (Top-K, по умолчанию 3);
     max_tokens — бюджет контекста;
     hybrid     — true добавляет лексический (BM25) канал поверх векторного.

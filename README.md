@@ -26,9 +26,10 @@
    | `RAG_REPOS` | какие репозитории индексировать, формат `owner/repo:branch` через запятую |
    | `GITHUB_TOKEN` | только для приватных репозиториев; с public-репо можно не задавать |
 
-   Источники YouTrack/Kiwi **выключены, пока не заданы их переменные** — стек
-   стартует и работает только с git. Добавляешь трекер позже — дописываешь
-   `YOUTRACK_*` или `KIWI_*` в `.env` и перезапускаешь индексатор.
+   Источники YouTrack/Kiwi/веб-страницы **выключены, пока не заданы их
+   переменные** — стек стартует и работает только с git. Добавляешь источник
+   позже — дописываешь `YOUTRACK_*`, `KIWI_*` или `RAG_WEB_*` в `.env` и
+   перезапускаешь индексатор.
 4. ```bash
    docker compose up -d --build    # первая индексация стартует сама
    ```
@@ -53,7 +54,7 @@
 | Сервис | Образ | Ресурсы | Назначение |
 |---|---|---|---|
 | `rag-qdrant` | `qdrant/qdrant:v1.16.0` | 0.8 CPU / 2048 MiB | Векторная БД (коллекции `code` и `code_lex`, порт наружу не публикуется, api-key) |
-| `rag-indexer` | `./indexer` | 1.0 CPU / 4096 MiB | Раз в 5 минут: git + YouTrack + Kiwi TCMS, индексация только изменённого (FastEmbed, ONNX, CPU) |
+| `rag-indexer` | `./indexer` | 1.0 CPU / 4096 MiB | Раз в 5 минут: git + YouTrack + Kiwi TCMS + веб-страницы (белый список), индексация только изменённого (FastEmbed, ONNX, CPU) |
 | `rag-api` | `./api` | 0.5 CPU / 3584 MiB | FastAPI: `POST /search`, `POST /status`, `GET /health` (только `127.0.0.1:8080`) |
 | `rag-mcp` | `./mcp` | 0.2 CPU / 512 MiB | MCP-сервер: тулзы `search_code`, `list_repos`; транспорт `streamable-http` (`127.0.0.1:8081`) или `stdio` |
 
@@ -70,6 +71,7 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 | git | `your-org/qa-automation`, `your-org/app` | GitHub Contents API, клон в том `rag-repos` |
 | YouTrack | задачи проекта `SHORTNAME` (`youtrack.example.com`) | REST, Bearer-токен (`indexer/sources/youtrack.py`) |
 | Kiwi TCMS | тест-кейсы QA (`tcms.example.com`) | JSON-RPC 2.0 (`indexer/sources/kiwi.py`) |
+| web | страницы белого списка `RAG_WEB_URLS` (обход только внутри хоста/префикса путей из списка) | trafilatura, Basic-auth, robots.txt (`indexer/sources/web_pages.py`) |
 
 Источник включается только если заданы его переменные из `.env` — иначе стек работает без него.
 Секреты, `.env`, токены и бинарники не индексируются.
@@ -119,7 +121,7 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 `{"collection", "points", "indexed", "embed_model", "embed_dim", "max_context_tokens",
 "by_repo", "by_source", "lexical", "search"}`. Репо́зитории — в `by_repo`
 (`{"owner/repo": 8080, …}`), источники — в `by_source` (`{"git": …, "youtrack": …,
-"kiwi": …}`). Ключа `repos` нет.
+"kiwi": …, "web": …}`). Ключа `repos` нет.
 
 ### Транспорт MCP
 

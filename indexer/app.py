@@ -847,7 +847,14 @@ def index_document(model: TextEmbedding, src: Source, doc: Doc) -> list[str]:
     Порядок как у git: сначала все эмбеддинги, потом запись; исключение значит
     «в индексе ничего не тронуто», старые точки документа остаются.
     """
-    chunks = chunk_text(doc.text, f"{src.name}:{doc.id}")
+    # Секреты скрабим до чанкования — как на git-пути: страницы внешнего сайта
+    # и карточки трекеров могут содержать секретоподобные значения (DSN, ключи,
+    # curl -u). Хэш в state.json считается от исходного текста — тот же паттерн,
+    # что у read_file_chunks: смена скрабера не требует перемолки корпуса.
+    text, scrubbed = scrub_secrets(doc.text)
+    if scrubbed:
+        print(f"[secret-scrub] {src.name}:{doc.id}: {scrubbed} значений заменено на [REDACTED]", flush=True)
+    chunks = chunk_text(text, f"{src.name}:{doc.id}")
     prepared = []  # (id, text, vector, tokens)
     enc = get_encoding()
     for start in range(0, len(chunks), 8):

@@ -16,9 +16,15 @@ RUN mkdir -p /tiktoken-cache \
  && pip install --no-cache-dir -r requirements.txt \
  && python -c "import tiktoken; tiktoken.get_encoding('cl100k_base'); tiktoken.get_encoding('o200k_base')"
 
+# Extractor deps (web connector) in their own layer: code changes must not
+# reinstall trafilatura. If the layer is unavailable the connector degrades
+# softly (skip + log) — see sources/web_pages.py.
+COPY requirements-web.txt .
+RUN pip install --no-cache-dir -r requirements-web.txt
+
 COPY app.py .
 # общий модуль lexical-канала (должен быть байт-в-байт тем же, что в ../api)
 COPY hybrid.py .
-# пакет источников (этап 4): реестр + коннекторы youtrack/kiwi
+# пакет источников (этап 4): реестр + коннекторы youtrack/kiwi/web
 COPY sources/ sources/
 CMD ["python", "app.py"]
