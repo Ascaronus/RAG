@@ -190,6 +190,7 @@ class YouTrackAttSource(Source):
 
         issues: list[dict] = []
         start = 0
+        prev_ids: set[str] | None = None
         while start < MAX_ISSUES:
             page = self._get(
                 "/api/issues",
@@ -199,6 +200,16 @@ class YouTrackAttSource(Source):
             if not isinstance(page, list):
                 msg = page.get("error") or page.get("message") or str(page)[:200]
                 raise RuntimeError(f"YouTrack /api/issues: {msg}")
+            # Защита от сборки, которая игнорирует start: она возвращает одну и ту
+            # же выборку на каждый запрос (проверено: $skip/$top работают, start/max
+            # нет). Идентичная страница второй раз — выборка получена полностью,
+            # дальше крутить пагинацию бессмысленно (40 одинаковых запросов за цикл).
+            ids = {str(i.get("id")) for i in page if isinstance(i, dict)}
+            if prev_ids is not None and ids == prev_ids and page:
+                print(f"[youtrack-att:{self.slug}] сервер вернул идентичную страницу "
+                      f"— пагинация не поддерживается сборкой, стоп", flush=True)
+                break
+            prev_ids = ids
             issues.extend(page)
             if len(page) < PAGE_SIZE:
                 break
