@@ -10,13 +10,15 @@
 | Сервис | Образ | Ресурсы | Назначение |
 |---|---|---|---|
 | `rag-qdrant` | `qdrant/qdrant:v1.16.0` | 0.8 CPU / 2048 MiB | Векторная БД (коллекции `code` и `code_lex`, порт наружу не публикуется, api-key) |
-| `rag-indexer` | `./indexer` | 0.8 CPU / 3072 MiB | Раз в 5 минут: git + YouTrack + Kiwi TCMS, индексация только изменённого (FastEmbed, ONNX, CPU) |
-| `rag-api` | `./api` | 0.4 CPU / 2048 MiB | FastAPI: `POST /search`, `POST /status`, `GET /health` (только `127.0.0.1:8080`) |
+| `rag-indexer` | `./indexer` | 1.0 CPU / 4096 MiB | Раз в 5 минут: git + YouTrack + Kiwi TCMS, индексация только изменённого (FastEmbed, ONNX, CPU) |
+| `rag-api` | `./api` | 0.5 CPU / 3584 MiB | FastAPI: `POST /search`, `POST /status`, `GET /health` (только `127.0.0.1:8080`) |
 | `rag-mcp` | `./mcp` | 0.2 CPU / 512 MiB | MCP-сервер: тулзы `search_code`, `list_repos`; транспорт `streamable-http` (`127.0.0.1:8081`) или `stdio` |
 
-Суммарный потолок — **2.2 CPU и 7680 MiB RAM**; на хосте рядом живут YouTrack, Kiwi TCMS,
+Суммарный потолок — **2.5 CPU и 10240 MiB (10 GiB) RAM**; на хосте рядом живут YouTrack, Kiwi TCMS,
 Postgres и GitHub-раннер, поэтому лимиты фиксированы. CPU-потолки выставлены по замеру
-троттлинга, RAM-потолки подняты после замера свободного memory budget хоста.
+троттлинга, RAM-потолки подняты после замера свободного memory budget хоста (ревизия
+06.12.2026: прежний контракт — 2.2 CPU / 7680 MiB; подъём проведён под сравнение
+альтернативной модели эмбеддингов, сама модель по итогам свипа не сменилась).
 
 ## Источники
 
@@ -33,6 +35,9 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 
 - Эмбеддинги: `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 измерения,
   ru/en/sr), FastEmbed + ONNX Runtime, CPU, `OMP_NUM_THREADS=1`, кэш модели — том `rag-embed-cache`.
+  Альтернатива (`paraphrase-multilingual-mpnet-base-v2`, 768 измерений) сравнена в теневой
+  коллекции: преимущество в пределах шума, при этом индексация в 2,7× медленнее — оставлена
+  MiniLM-L12 (подробности и триггеры пересмотра — [`CHANGE-PLAN.md`](CHANGE-PLAN.md)).
 - Identity чанка — `sha256` содержимого: upsert по нему, сироты вычищаются после успешного
   эмбеддинга, поэтому сбой цикла не теряет точки.
 - Top-K по умолчанию 3; бюджет ответа — **2048 токена**, посчитанных реальным токенайзером
