@@ -22,9 +22,17 @@ RUN mkdir -p /tiktoken-cache \
 COPY requirements-web.txt .
 RUN pip install --no-cache-dir -r requirements-web.txt
 
+# Extractor deps (PDF/Office documents, TB-49) in their own layer: code changes
+# must not reinstall pypdf/python-docx/openpyxl/python-pptx. If a library is
+# unavailable the extractor degrades softly (skip + log) — see extractors/.
+COPY requirements-extractors.txt .
+RUN pip install --no-cache-dir -r requirements-extractors.txt
+
 COPY app.py .
 # общий модуль lexical-канала (должен быть байт-в-байт тем же, что в ../api)
 COPY hybrid.py .
-# пакет источников (этап 4): реестр + коннекторы youtrack/kiwi/web
+# слой экстракторов документов (TB-49): pdf/docx/xlsx/pptx, ленивые импорты
+COPY extractors/ extractors/
+# пакет источников (этап 4): реестр + коннекторы youtrack/kiwi/web/youtrack-att
 COPY sources/ sources/
 CMD ["python", "app.py"]

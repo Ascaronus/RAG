@@ -711,12 +711,20 @@ def index_file(model: TextEmbedding, slug: str, commit: str, rel: str, repo_dir:
     return [pid for pid, _, _, _ in prepared]
 
 
-def sweep_orphans(slug: str, expected_ids: set[str]):
-    """Удаляет точки репо, которых нет в state (удалённые файлы, секреты, сброс фильтров)."""
+def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
+    """Удаляет точки репо, которых нет в state (удалённые файлы, секреты, сброс фильтров).
+
+    source — дополнительный фильтр payload.source: у внешних источников slug может
+    совпадать (youtrack и youtrack-att — один хост), без этого фильтра sweep одного
+    источника сносил бы точки другого. У git-точек source всегда "git" — фильтр не нужен.
+    """
+    must = [{"key": "repo", "match": {"value": slug}}]
+    if source:
+        must.append({"key": "source", "match": {"value": source}})
     stale, offset = [], None
     while True:
         body = {
-            "filter": {"must": [{"key": "repo", "match": {"value": slug}}]},
+            "filter": {"must": must},
             "limit": 256,
             "with_payload": False,
         }
@@ -951,7 +959,7 @@ def sync_source_index(model: TextEmbedding, state: dict, src: Source):
             delete_ids(prev_files[p].get("ids", []))
             st["files"].pop(p, None)
         expected = {i for f in st["files"].values() for i in f.get("ids", [])}
-        sweep_orphans(src.slug, expected)
+        sweep_orphans(src.slug, expected, src.name)
 
     st["stats"] = {
         "documents": len(st["files"]),
@@ -982,7 +990,8 @@ def sync_external(model: TextEmbedding, state: dict):
     active = {f"{s.name}:{s.slug}" for s in enabled}
     for key in [k for k in list(state) if ":" in k and k not in active]:
         try:
-            sweep_orphans(key.split(":", 1)[1], set())
+            name, slug = key.split(":", 1)
+            sweep_orphans(slug, set(), name)
             state.pop(key, None)
             save_state(state)
         except Exception as e:
