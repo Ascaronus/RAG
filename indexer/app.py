@@ -1,13 +1,13 @@
-"""Git Indexer: GitHub -> чанки -> Qdrant. Инкрементально, раз в RAG_POLL_SECONDS.
+"""Git Indexer: GitHub -> chunks -> Qdrant. Incrementally, once per RAG_POLL_SECONDS.
 
-Модель корректности (см. CHANGE-PLAN.md):
-- источник истины — sha256 содержимого файла, а не git-diff; коммит только информирует payload;
-- ID чанка контентно-адресованный: uuid5(sha256(text)) — ретрай не плодит дублей;
-- порядок намеренный: сначала эмбеддинги и upsert, и только потом удаление старых
-  чанков файла. При сбое эмбеддинга файл остаётся в индексе в прошлом состоянии,
-  state по нему не обновляется, следующая волна повторит попытку;
-- сироты (удалённые файлы, отфильтрованные пути, пропавшие репо) вычищаются sweep'ом
-  по state после успешного прогона.
+Correctness model (see CHANGE-PLAN.md):
+- the source of truth is the sha256 of the file content, not the git-diff; the commit only informs the payload;
+- the chunk ID is content-addressed: uuid5(sha256(text)) — a retry does not spawn duplicates;
+- the order is deliberate: first the embeddings and upsert, and only then the removal of the file's old
+  chunks. On an embedding failure the file stays in the index in its previous state,
+  its state is not updated, the next wave will retry;
+- orphans (deleted files, filtered paths, vanished repos) are cleaned up by sweep
+  over the state after a successful run.
 """
 import hashlib
 import json
@@ -28,7 +28,7 @@ from sources import Doc, Source, create_source, source_names
 
 import hybrid
 
-# Контракт: весь RAG <= 2 CPU суммой; indexer получает 0.3 и один поток BLAS
+# Contract: the whole RAG <= 2 CPU in total; indexer gets 0.3 and one BLAS thread
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
@@ -41,31 +41,31 @@ COLLECTION = os.environ.get("RAG_COLLECTION", "code")
 MODEL = os.environ.get("EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 DIM = int(os.environ.get("EMBED_DIM", "384"))
 REPOS_DIR = Path(os.environ.get("RAG_REPOS_DIR", "/repos"))
-# Пересоздание коллекции по несовпадению размерности — только по явному согласию.
+# Recreating the collection on a dimension mismatch — only with explicit consent.
 ALLOW_RECREATE = os.environ.get("RAG_ALLOW_RECREATE", "").strip().lower() in ("1", "true", "yes")
 
-# Реальное окно эмбеддинга — 128 токенов: потолок зашит в truncation.max_length в
-# tokenizer.json снапшота модели (models--qdrant--paraphrase-...-onnx-Q) и fastembed
-# применяет его через enable_truncation. Хвост чанка за окном в вектор не попадает,
-# поэтому чанкуем по окну, а не по байтам. 96 токенов по tiktoken дают запас: по живому
-# корпусу отношение токенов модели к tiktoken 0.75..1.20 (медиана 0.98), то есть
-# <= 96 tiktoken -> примерно <= 118 токенов модели.
+# The real embedding window is 128 tokens: the cap is baked into truncation.max_length in
+# the model snapshot's tokenizer.json (models--qdrant--paraphrase-...-onnx-Q), and fastembed
+# applies it via enable_truncation. The chunk tail beyond the window does not enter the vector,
+# so we chunk by the window, not by bytes. 96 tiktoken tokens give a margin: on the live
+# corpus the ratio of model tokens to tiktoken is 0.75..1.20 (median 0.98), i.e.
+# <= 96 tiktoken -> roughly <= 118 model tokens.
 CHUNK_TOKENS = int(os.environ.get("RAG_CHUNK_TOKENS", "96"))
-# хвосты короче этого — отдельного смысла не несут, склеиваем с предыдущим чанком
+# tails shorter than this carry no separate meaning, we glue them to the previous chunk
 MIN_CHUNK_TOKENS = int(os.environ.get("RAG_MIN_CHUNK_TOKENS", "8"))
-# защита от раздувания: один файл не выдаёт больше чанков за проход
-# (самый большой файл нашего корпуса, 184 КБ, даёт 185 чанков — лимит выше с запасом)
+# protection against bloat: one file does not emit more chunks per pass
+# (the largest file in our corpus, 184 KB, gives 185 chunks — the limit is well above)
 MAX_CHUNKS_PER_FILE = int(os.environ.get("RAG_MAX_CHUNKS_PER_FILE", "256"))
-# смена чанкера инвалидирует state: файлы перечанковываются без смены содержимого
+# changing the chunker invalidates the state: files are re-chunked without a content change
 CHUNKER_VERSION = "3-scrub"
 
-# Точный счётчик токенов для бюджета контекста (контракт: 2048 токенов на выдачу).
-# o200k_base — мультиязычный BPE (ru/en/sr), кэш BPE зашит в образ (TIKTOKEN_CACHE_DIR).
+# Exact token counter for the context budget (contract: 2048 tokens per response).
+# o200k_base is a multilingual BPE (ru/en/sr), the BPE cache is baked into the image (TIKTOKEN_CACHE_DIR).
 TOKENIZER_NAME = os.environ.get("RAG_TOKENIZER", "o200k_base")
 
-# Lexical-канал гибрида (этап 6): отдельная sparse-коллекция, потому что Qdrant
-# 1.16.0 не даёт добавить sparse-вектор в существующую `code` (см. гибридa notes
-# в hybrid.py). Плотный канал при этом не трогается вообще.
+# The hybrid's lexical channel (stage 6): a separate sparse collection, because Qdrant
+# 1.16.0 does not allow adding a sparse vector to an existing `code` (see the hybrid notes
+# in hybrid.py). The dense channel is not touched at all.
 LEX_COLLECTION = os.environ.get("RAG_LEX_COLLECTION", "code_lex")
 LEX_ENABLED = os.environ.get("RAG_LEX_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
 
@@ -80,10 +80,10 @@ def get_encoding():
 
 
 def count_tokens(text: str) -> int:
-    """Тикены tiktoken (o200k_base) — та же метрика, что и бюджет контекста в API."""
+    """tiktoken tokens (o200k_base) — the same metric as the context budget in the API."""
     return len(get_encoding().encode_ordinary(text))
 
-# расширяемые файлы, которые вообще стоит индексировать
+# extensible files that are worth indexing at all
 CODE_EXTS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".kt", ".go", ".rs", ".c",
     ".h", ".hpp", ".cpp", ".cs", ".rb", ".php", ".scala", ".swift", ".sql",
@@ -91,14 +91,14 @@ CODE_EXTS = {
     ".scss", ".md", ".txt",
 }
 
-# --- антиутечка: секреты не попадают в индекс, рабочий код не теряется -------
-# Файл отсекается только по пути/имени (явное хранилище секретов). Значение,
-# похожее на ключ/пароль/DSN, вычищается на [REDACTED] до чанкования: раньше
-# такой чанк (и часто весь файл) молча выбрасывался, из-за чего из индекса
-# пропадали рабочие файлы с парольными словами в именах, а проверяющему не было видно ничего.
+# --- anti-leak: secrets do not enter the index, working code is not lost -------
+# A file is cut off only by path/name (an explicit secrets store). A value
+# that looks like a key/password/DSN is scrubbed to [REDACTED] before chunking: earlier
+# such a chunk (and often the whole file) was silently dropped, which made working
+# files with password words in their names disappear from the index, and the checker saw nothing.
 
-# блокируются только имена-«хранилища»: password-reset.ts или SECRETS.md - это
-# рабочий код и документация, а не файл с ключами
+# only "store" names are blocked: password-reset.ts or SECRETS.md are
+# working code and documentation, not a file with keys
 SECRET_WORDS = (
     "secret", "credential", "keystore", "passwd", "passfile", "passphrase",
     "private_key", "private-key", "secret_key", "secret-key", "api_key",
@@ -108,7 +108,7 @@ SECRET_WORDS = (
 SECRET_NAME_RE = re.compile(
     r"^(?:" + "|".join(SECRET_WORDS) + r")(?:s|es)?(?=[0-9_\-]|$)", re.I
 )
-# пути-конфиги, где секреты живут по умолчанию; .env.example не трогаем
+# config paths where secrets live by default; .env.example is not touched
 SECRET_PATH_RE = re.compile(
     r"(?:"
     r"(?:^|/)\.env(?!\S*(?:example|sample|template|dist|schema)$)"
@@ -121,13 +121,13 @@ SECRET_PATH_RE = re.compile(
     r")",
     re.I,
 )
-# расширение, а не путь: закрытые ключи и связки ключей
+# an extension, not a path: private keys and key bundles
 SECRET_PATH_EXTS = (".pem", ".key", ".pfx", ".p12", ".jks", ".asc", ".kdbx")
-# документацию не отсекаем по имени: в ней секреты только как плейсхолдеры,
-# а описание password-reset/секретов в поиске нужно
+# documentation is not cut off by name: in it secrets appear only as placeholders,
+# and a description of password-reset/secrets is needed in search
 DOC_EXTS = (".md", ".rst", ".txt", ".adoc", ".org")
 
-# известные форматы значений и DSN - это секрет независимо от контекста
+# known value formats and DSNs — these are secrets regardless of context
 SECRET_FORMAT_RE = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9])sk-(?:[A-Za-z0-9_]{1,12}-){0,3}[A-Za-z0-9_]{16,}"
@@ -140,14 +140,14 @@ SECRET_FORMAT_RE = re.compile(
     r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"
     r")"
 )
-# 5) DSN с паролем внутри (нужен user:pass@, голый redis://host не трогаем):
-# postgres://user:pass@host -> postgres://user:[REDACTED]@host, URL остаётся читаемым
+# 5) DSN with a password inside (user:pass@ is required, a bare redis://host is not touched):
+# postgres://user:pass@host -> postgres://user:[REDACTED]@host, the URL stays readable
 SECRET_DSN_RE = re.compile(
     r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|ftp|sftp|"
     r"smtp|smtps|nats)://[^\s'\"`/@]{1,64}:)([^\s'\"`@]{1,128})(@)"
 )
-# basic auth в командах и документации: curl -u admin:S3cr3t -> curl -u
-# admin:[REDACTED]. Значения с $ { } (переменные CI) не трогаем.
+# basic auth in commands and documentation: curl -u admin:S3cr3t -> curl -u
+# admin:[REDACTED]. Values with $ { } (CI variables) are not touched.
 SECRET_BASIC_AUTH_RE = re.compile(
     r"(\s-{1,2}u\s+[\"']?)([^\s\"':$]{1,40}):([^\s\"'${}\[\]]{8,})"
 )
@@ -156,10 +156,10 @@ _SECRET_KEY = (
     r"|private[_ _]?key|client[_ _]?secret|auth[_ _]?key"
     r"|session[_ _]?secret|credential)"
 )
-# имя-ключ и строка в кавычках: password: "..." / 'token': '...'.
-# Кавычка разная (группа 3) - так `token: "a" + "b"` не склеивается в одно.
-# Значение должно выглядеть как ключ, а не как человек: цифра, символ или
-# длина >= 20. Иначе `"password": "Password"` (подпись формы) терялось.
+# key-name and a quoted string: password: "..." / 'token': '...'.
+# The quote may differ (group 3) — so `token: "a" + "b"` is not glued into one.
+# The value must look like a key, not like a human: a digit, a symbol or
+# length >= 20. Otherwise `"password": "Password"` (a form label) was lost.
 _SECRETISH = r"(?=[^'\"`\s]{0,300}[0-9$@!%^&*+=~|<>/])"
 _NO_VAR = r"(?![$(<%])"
 _NO_ENV = (
@@ -170,9 +170,9 @@ SECRET_KEYVAL_QUOTED = re.compile(
     r"(?i)(" + _SECRET_KEY + r")([\s\"']{0,3}[:=][\s\"']{0,2})"
     r"(['\"`])" + _NO_VAR + _SECRETISH + r"(?!\[REDACTED\])([^'\"`\s]{8,})\3"
 )
-# имя-ключ и «голое» значение: password = <пример-значения>. Без точки внутри
-# значения и с обязательной цифрой/символом: parseCookieValue(, creds.password,
-# process.env.X и пустые '' в такой шаблон не попадают.
+# key-name and a "bare" value: password = <example-value>. No dot inside
+# the value and a mandatory digit/symbol: parseCookieValue(, creds.password,
+# process.env.X and empty '' do not fall into such a pattern.
 SECRET_KEYVAL_BARE = re.compile(
     r"(?i)(" + _SECRET_KEY + r")([\s\"']{0,3}[:=][\s\"']{0,2})"
     + _NO_ENV + _NO_VAR
@@ -180,7 +180,7 @@ SECRET_KEYVAL_BARE = re.compile(
     r"(?=[A-Za-z0-9@#$%^&*+=!~_\-]*[0-9@#$%^&*])"
     r"([A-Za-z0-9@#$%^&*+=!~_\-]{8,})"
 )
-# заведомо не секрет: заглушка из документации или примера
+# definitively not a secret: a placeholder from documentation or an example
 PLACEHOLDER_RE = re.compile(
     r"(?ix)^(?:x{3,}|<[^>]*>|\.{2,}|REDACTED|CHANGE_?ME|REPLACE\w*|your[_\-]?\w*|TODO|TBD"
     r"|null|undefined|none|false|true|0+|place-?holder|example\w*|dummy\w*"
@@ -189,7 +189,7 @@ PLACEHOLDER_RE = re.compile(
 
 
 def is_secret_path(path: str) -> bool:
-    """Путь/имя похоже на файл с секретами (документацию не трогаем)."""
+    """The path/name looks like a file with secrets (documentation is not touched)."""
     p = path.lower()
     if p.endswith(DOC_EXTS):
         return False
@@ -201,10 +201,10 @@ def is_secret_path(path: str) -> bool:
 
 
 def scrub_secrets(text: str) -> tuple[str, int]:
-    """Секретоподобные значения -> [REDACTED]. Возвращает (текст, число замен).
+    """Secret-like values -> [REDACTED]. Returns (text, number of replacements).
 
-    Файл остаётся в поиске, ключ - нет. Пустые строки и заглушки документаций
-    ('', 'changeme', '<токен>') не считаются: они и так не секреты.
+    The file stays in search, the key does not. Empty strings and documentation
+    placeholders ('', 'changeme', '<token>') are not counted: they are not secrets anyway.
     """
     n = 0
 
@@ -269,7 +269,7 @@ def qdrant(path: str, method: str = "GET", body: dict | None = None):
 
 
 def ensure_collection():
-    """Создаёт коллекцию; при несовпадении размерности НЕ роняет данные молча."""
+    """Creates the collection; on a dimension mismatch it does NOT silently drop data."""
     try:
         info = qdrant(f"/collections/{COLLECTION}")["result"]
         vectors_cfg = (info.get("config", {}).get("params", {}) or {}).get("vectors") or {}
@@ -277,14 +277,14 @@ def ensure_collection():
         if size is not None and size != DIM:
             if not ALLOW_RECREATE:
                 sys.exit(
-                    f"collection {COLLECTION}: dim {size} != {DIM}. Это удалило бы весь индекс. "
-                    "Сделайте снапшот и запустите с RAG_ALLOW_RECREATE=true, если пересоздание согласовано."
+                    f"collection {COLLECTION}: dim {size} != {DIM}. This would delete the entire index. "
+                    "Take a snapshot and run with RAG_ALLOW_RECREATE=true if recreation is agreed."
                 )
             snap = qdrant(f"/collections/{COLLECTION}/snapshots", "POST")
-            print(f"snapshot перед пересозданием: {snap.get('result', {}).get('name', 'n/a')}", flush=True)
+            print(f"snapshot before recreating: {snap.get('result', {}).get('name', 'n/a')}", flush=True)
             qdrant(f"/collections/{COLLECTION}", "DELETE")
         else:
-            # коллекция уже есть — всё равно доводим payload-индексы (идемпотентно)
+            # the collection already exists — still bring the payload indexes up to date (idempotent)
             index_payload_fields()
             return
     except RuntimeError as e:
@@ -299,11 +299,11 @@ def ensure_collection():
 
 
 def index_payload_fields():
-    """Payload-индексы по контракту; PUT идемпотентен — можно гонять каждый цикл."""
+    """Payload indexes per the contract; PUT is idempotent — it can run every cycle."""
     for field, ftype in (
         ("repo", "keyword"), ("path", "keyword"), ("commit", "keyword"),
         ("kind", "keyword"), ("source", "keyword"), ("url", "keyword"),
-        # внешние источники (этап 4): space — проект/категория, hash — sha256 чанка
+        # external sources (stage 4): space — project/category, hash — chunk sha256
         ("space", "keyword"), ("hash", "keyword"),
         ("token_count", "integer"),
         ("text", "text"),
@@ -315,11 +315,11 @@ def index_payload_fields():
         )
 
 
-# --- lexical-канал гибридного поиска (этап 6) ---------------------------------
-# Отдельная sparse-коллекция, а не sparse-вектор в `code`: Qdrant 1.16.0 не даёт
-# добавить sparse-вектор в существующую коллекцию, а пересоздание `code` нарушило бы
-# контракт «только аддитивные операции». Всё здесь аддитивно: `code` не меняется,
-# при любой неполадке sparse-канала он выключается и индексация идёт как раньше.
+# --- lexical channel of hybrid search (stage 6) ---------------------------------
+# A separate sparse collection, not a sparse vector in `code`: Qdrant 1.16.0 does not
+# allow adding a sparse vector to an existing collection, and recreating `code` would
+# break the "additive operations only" contract. Everything here is additive: `code` is
+# not changed, on any sparse-channel trouble it is disabled and indexing proceeds as before.
 LEX_MIRROR_KEYS = ("kind", "source", "repo", "space", "path", "url", "commit", "title", "chunk",
                    "token_count")
 LEX_FILTER_FIELDS = (
@@ -329,32 +329,32 @@ LEX_FILTER_FIELDS = (
 )
 
 _lex_state = "unknown"  # unknown -> ok | off
-_lex_baseline: tuple[int, int] | None = None  # (dense, lex) после последней полной сверки
+_lex_baseline: tuple[int, int] | None = None  # (dense, lex) after the last full reconciliation
 
 
 def lex_collection_config_ok() -> bool:
-    """Имя sparse-вектора в существующей коллекции должно совпадать с нашим."""
+    """The sparse vector's name in the existing collection must match ours."""
     try:
         sparse = hybrid.lex_sparse_params(qdrant(f"/collections/{LEX_COLLECTION}"))
     except Exception:
-        return True  # форму конфига этой сборки не читаем — не глушим канал на всякий случай
+        return True  # we do not read this build's config shape — do not disable the channel just in case
     if not sparse:
-        print(f"[lex] в {LEX_COLLECTION} нет sparse-вектора — канал выключен", flush=True)
+        print(f"[lex] no sparse vector in {LEX_COLLECTION} — channel disabled", flush=True)
         return False
     if hybrid.LEX_VECTOR not in sparse:
-        print(f"[lex] sparse-вектор называется не {hybrid.LEX_VECTOR!r} ({list(sparse)}) "
-              f"— канал выключен", flush=True)
+        print(f"[lex] the sparse vector is named not {hybrid.LEX_VECTOR!r} ({list(sparse)}) "
+              f"— channel disabled", flush=True)
         return False
     modifier = (sparse.get(hybrid.LEX_VECTOR) or {}).get("modifier")
     if modifier != hybrid.LEX_MODIFIER:
-        # idf даёт Qdrant; без него ранжирование хуже, но остаётся валидным
-        print(f"[lex] modifier={modifier!r}, ожидаем {hybrid.LEX_MODIFIER!r} — "
-              f"lexical-канал будет без idf", flush=True)
+        # idf is given by Qdrant; without it the ranking is worse, but still valid
+        print(f"[lex] modifier={modifier!r}, expected {hybrid.LEX_MODIFIER!r} — "
+              f"the lexical channel will run without idf", flush=True)
     return True
 
 
 def ensure_lex_collection() -> bool:
-    """Создаёт sparse-коллекцию (только если её нет) и готовит payload-индексы."""
+    """Creates the sparse collection (only if it does not exist) and prepares the payload indexes."""
     global _lex_state
     if not LEX_ENABLED:
         _lex_state = "off"
@@ -365,15 +365,15 @@ def ensure_lex_collection() -> bool:
         qdrant(f"/collections/{LEX_COLLECTION}")
     except RuntimeError as e:
         if "HTTP 404" not in str(e):
-            print(f"[lex] {LEX_COLLECTION} не читается: {e} — канал выключен", flush=True)
+            print(f"[lex] {LEX_COLLECTION} unreadable: {e} — channel disabled", flush=True)
             _lex_state = "off"
             return False
         try:
             qdrant(f"/collections/{LEX_COLLECTION}", "PUT", hybrid.lex_collection_body())
-            print(f"[lex] создана sparse-коллекция {LEX_COLLECTION} "
+            print(f"[lex] created sparse collection {LEX_COLLECTION} "
                   f"(modifier={hybrid.LEX_MODIFIER})", flush=True)
         except RuntimeError as ce:
-            print(f"[lex] не удалось создать {LEX_COLLECTION}: {ce} — канал выключен", flush=True)
+            print(f"[lex] failed to create {LEX_COLLECTION}: {ce} — channel disabled", flush=True)
             _lex_state = "off"
             return False
     if not lex_collection_config_ok():
@@ -384,18 +384,19 @@ def ensure_lex_collection() -> bool:
             qdrant(f"/collections/{LEX_COLLECTION}/index", "PUT",
                    {"field_name": field, "field_type": ftype})
         except RuntimeError as e:
-            # без индекса фильтр работает, просто медленнее
-            print(f"[lex] payload-индекс {field}: {e}", flush=True)
+            # without the index the filter still works, just slower
+            print(f"[lex] payload index {field}: {e}", flush=True)
     _lex_state = "ok"
     return True
 
 
 def lex_mirror_points(points: list[dict]) -> list[dict]:
-    """Точки плотного канала -> sparse-точки с теми же id и срезом payload.
+    """Dense-channel points -> sparse points with the same ids and a payload slice.
 
-    Тот же id — смысл гибрида: API сливает каналы по id (RRF), отдельный дедуп
-    не нужен. `text` в lexical-коллекцию не пишем: он весит вдвое больше самих
-    весов, а за текстом API идёт в плотный канал.
+    The same id is the point of the hybrid: the API merges the channels by id (RRF),
+    a separate dedup is not needed. `text` is not written to the lexical collection:
+    it weighs twice as much as the weights themselves, and for text the API goes
+    to the dense channel.
     """
     mirror = []
     for p in points:
@@ -420,16 +421,16 @@ def lex_upsert(points: list[dict]):
 
 
 def upsert_points(points: list[dict]):
-    """Плотный канал — источник истины: его сбой прекращает запись файла.
+    """The dense channel is the source of truth: its failure stops writing the file.
 
-    Сбой lexical-канала не считаем: без него поиск остаётся полностью рабочим,
-    просто без второго канала, и достроится при сверке.
+    A lexical-channel failure is not counted: without it search remains fully working,
+    just without the second channel, and it will be rebuilt during reconciliation.
     """
     qdrant(f"/collections/{COLLECTION}/points", "PUT", {"points": points})
     try:
         lex_upsert(points)
     except Exception as e:
-        print(f"[lex] upsert пропущен (плотный канал цел): {str(e)[:200]}", flush=True)
+        print(f"[lex] upsert skipped (dense channel intact): {str(e)[:200]}", flush=True)
 
 
 def lex_delete_ids(ids: list[str]):
@@ -440,7 +441,7 @@ def lex_delete_ids(ids: list[str]):
             qdrant(f"/collections/{LEX_COLLECTION}/points/delete",
                    "POST", {"points": ids[start:start + 256]})
         except Exception as e:
-            print(f"[lex] delete пропущен: {str(e)[:200]}", flush=True)
+            print(f"[lex] delete skipped: {str(e)[:200]}", flush=True)
 
 
 def collection_points_count(name: str) -> int | None:
@@ -451,10 +452,10 @@ def collection_points_count(name: str) -> int | None:
 
 
 def lex_rebuild():
-    """Достраивает lexical-канал из плотного: текст лежит в payload, эмбеддинги не нужны.
+    """Rebuilds the lexical channel from the dense one: text is in the payload, embeddings are not needed.
 
-    Заодно вычищает сирот — точки sparse-канала, у которых нет пары в плотном.
-    Операция аддитивна к `code`: читает её и никогда не пишет в неё.
+    It also cleans up orphans — sparse-channel points that have no pair in the dense one.
+    The operation is additive to `code`: it reads it and never writes to it.
     """
     made, seen, offset = 0, 0, None
     known: set[str] = set()
@@ -473,9 +474,9 @@ def lex_rebuild():
         offset = res.get("next_page_offset")
         if not offset:
             break
-    # чанки без слов остаются без sparse-вектора: это легальный разрыв каналов
+    # chunks without words stay without a sparse vector: this is a legal channel gap
     if seen - made:
-        print(f"[lex] чанков без слов (в lexical-канал не пишутся): {seen - made}", flush=True)
+        print(f"[lex] chunks without words (not written to the lexical channel): {seen - made}", flush=True)
     stale, offset = [], None
     while True:
         body = {"limit": 256, "with_payload": False}
@@ -491,21 +492,21 @@ def lex_rebuild():
     for start in range(0, len(stale), 256):
         qdrant(f"/collections/{LEX_COLLECTION}/points/delete",
                "POST", {"points": stale[start:start + 256]})
-    print(f"[lex] перестроено {made} точек, сирот удалено {len(stale)}", flush=True)
+    print(f"[lex] rebuilt {made} points, removed {len(stale)} orphans", flush=True)
 
 
 def lex_reconcile():
-    """Сверка каналов по инварианту `code_lex ⊆ code`.
+    """Channel reconciliation by the invariant `code_lex ⊆ code`.
 
-    Равенство счётчиков — неверный критерий: у чанка без слов нет sparse-вектора,
-    поэтому lexical-канал легально меньше плотного, и равенство ловило бы вечное
-    «расхождение». Считаем разрыв `dense - lex` и бьём тревогу только если он вырос
-    относительно эталона, снятого сразу после полной перестройки (значит плотный
-    канал уехал вперёд — записи в sparse-канал терялись), или если lexical-канал
-    стал больше плотного (в нём появились сироты без пары).
+    Counter equality is the wrong criterion: a chunk without words has no sparse vector,
+    so the lexical channel is legally smaller than the dense one, and equality would catch
+    a perpetual "divergence". We compute the `dense - lex` gap and raise the alarm only
+    if it grew relative to the reference taken right after a full rebuild (meaning the
+    dense channel moved ahead — writes to the sparse channel were lost), or if the
+    lexical channel became larger than the dense one (orphans without a pair appeared in it).
 
-    Scroll'ить оба канала каждый цикл дороже для лимита 0.4 CPU, чем два запроса
-    счётчиков: расхождение — редкое событие, а обычный путь пишет оба канала сразу.
+    Scrolling both channels every cycle is more expensive for the 0.4 CPU limit than two
+    counter queries: divergence is a rare event, and the normal path writes both channels at once.
     """
     global _lex_baseline
     if not ensure_lex_collection():
@@ -519,10 +520,10 @@ def lex_reconcile():
         base = _lex_baseline[0] - _lex_baseline[1]
         if 0 <= gap <= base:
             return
-        why = "сироты в lexical-канале" if gap < 0 else f"отставание {gap - base} точек"
+        why = "orphans in the lexical channel" if gap < 0 else f"lag of {gap - base} points"
     else:
-        why = "первая сверка"
-    print(f"[lex] dense={dense}, lex={lex} ({why}) — сверяем lexical-канал", flush=True)
+        why = "first reconciliation"
+    print(f"[lex] dense={dense}, lex={lex} ({why}) — reconciling the lexical channel", flush=True)
     lex_rebuild()
     _lex_baseline = (collection_points_count(COLLECTION), collection_points_count(LEX_COLLECTION))
 
@@ -541,7 +542,7 @@ def repo_url(slug: str) -> str:
 
 
 def sync_repo(slug: str) -> tuple[str, str]:
-    """Клонирует или подтягивает репо. Возвращает (ветка, commit)."""
+    """Clones or pulls the repo. Returns (branch, commit)."""
     repo_dir = REPOS_DIR / slug.replace("/", "__")
     if not (repo_dir / ".git").exists():
         repo_dir.mkdir(parents=True, exist_ok=True)
@@ -565,7 +566,7 @@ def indexable(rel: str) -> bool:
 
 
 def read_file_chunks(repo_dir: Path, rel: str):
-    """Файл -> (sha256 байт, чанки в окно эмбеддинга с границами по строкам)."""
+    """File -> (sha256 of bytes, chunks within the embedding window with line boundaries)."""
     fp = repo_dir / rel
     try:
         raw = fp.read_bytes()
@@ -576,8 +577,8 @@ def read_file_chunks(repo_dir: Path, rel: str):
         return None, []
     text, scrubbed = scrub_secrets(text)
     if scrubbed:
-        # не молчим: файл индексируется, но в нём нашли секретоподобное значение
-        print(f"[secret-scrub] {rel}: {scrubbed} значений заменено на [REDACTED]",
+        # we do not stay silent: the file is indexed, but a secret-like value was found in it
+        print(f"[secret-scrub] {rel}: {scrubbed} values replaced with [REDACTED]",
               flush=True)
     if not text.strip():
         return None, []
@@ -585,14 +586,14 @@ def read_file_chunks(repo_dir: Path, rel: str):
 
 
 def chunk_text(text: str, label: str = "") -> list[str]:
-    """Общий чанкер под окно эмбеддинга — один для git и внешних источников.
+    """Common chunker for the embedding window — one for git and external sources.
 
-    Границы по строкам, размер по токенам (CHUNK_TOKENS), а не по байтам: модель
-    видит только первые 128 токенов входа, поэтому чанк больше окна теряет хвост
-    из вектора. Строка длиннее окна режется по словам; хвост короче
-    MIN_CHUNK_TOKENS приклеивается к предыдущему чанку, чтобы из обрывков не
-    получалось отдельных эмбеддингов. Больше MAX_CHUNKS_PER_FILE чанков не отдаём:
-    хвост сверх лимита в индекс не попадает, о этом пишем.
+    Boundaries by lines, size by tokens (CHUNK_TOKENS), not by bytes: the model
+    only sees the first 128 tokens of input, so a chunk larger than the window loses its tail
+    from the vector. A line longer than the window is cut by words; a tail shorter
+    than MIN_CHUNK_TOKENS is glued to the previous chunk, so that fragments do not
+    turn into separate embeddings. More than MAX_CHUNKS_PER_FILE chunks are not emitted:
+    the tail beyond the limit does not enter the index, we write about it.
     """
     chunks: list[str] = []
     buf: list[str] = []
@@ -621,8 +622,8 @@ def chunk_text(text: str, label: str = "") -> list[str]:
             merged.append(c)
     if len(merged) > MAX_CHUNKS_PER_FILE:
         print(
-            f"чанкер: {label or 'документ'} обрезан с {len(merged)} до {MAX_CHUNKS_PER_FILE} чанков"
-            " — хвост файла в индекс не попал",
+            f"chunker: {label or 'document'} trimmed from {len(merged)} to {MAX_CHUNKS_PER_FILE} chunks"
+            " — the file tail did not enter the index",
             flush=True,
         )
         merged = merged[:MAX_CHUNKS_PER_FILE]
@@ -630,7 +631,7 @@ def chunk_text(text: str, label: str = "") -> list[str]:
 
 
 def split_long_line(line: str) -> list[str]:
-    """Строка длиннее окна -> куски по словам в пределах CHUNK_TOKENS."""
+    """A line longer than the window -> word pieces within CHUNK_TOKENS."""
     out: list[str] = []
     buf: list[str] = []
     size = 0
@@ -648,7 +649,7 @@ def split_long_line(line: str) -> list[str]:
 
 
 def chunk_point_id(text: str) -> str:
-    """Контентно-адресованный ID: один и тот же текст даёт одну и ту же точку."""
+    """Content-addressed ID: the same text gives the same point."""
     h = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"chunk:{h}"))
 
@@ -661,15 +662,15 @@ def delete_ids(ids: list[str]):
             "POST",
             {"points": batch},
         )
-        # те же id в lexical-канале: иначе в sparse-коллекции останутся мёртвые точки
+        # the same ids in the lexical channel: otherwise dead points remain in the sparse collection
         lex_delete_ids(batch)
 
 
 def index_file(model: TextEmbedding, slug: str, commit: str, rel: str, repo_dir: Path) -> list[str]:
-    """Эмбеддинг ВСЕХ чанков -> upsert -> только потом удаление старых ID.
+    """Embed ALL chunks -> upsert -> only then remove the old IDs.
 
-    Возвращает новые ID; исключение означает «ничего не тронуто в state»,
-    старые точки файла остаются в индексе.
+    Returns the new IDs; an exception means "nothing was touched in state",
+    the file's old points stay in the index.
     """
     fhash, chunks = read_file_chunks(repo_dir, rel)
     if fhash is None:
@@ -682,9 +683,9 @@ def index_file(model: TextEmbedding, slug: str, commit: str, rel: str, repo_dir:
         for vec, txt in zip(vectors, batch):
             vec = [float(x) for x in vec]
             if len(vec) != DIM:
-                raise RuntimeError(f"вектор {len(vec)} != EMBED_DIM {DIM} — модель и конфиг разъехались")
+                raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
             prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
-    # эмбеддинги удалось получить все — можно писать
+    # all embeddings were obtained — we can write
     for start in range(0, len(prepared), 8):
         points = [
             {
@@ -701,7 +702,7 @@ def index_file(model: TextEmbedding, slug: str, commit: str, rel: str, repo_dir:
                     "chunk": i,
                     "title": rel,
                     "text": txt[:8000],
-                    # число токенов в сохраняемом тексте — по нему API считает бюджет
+                    # token count in the stored text — the API computes the budget by it
                     "token_count": len(enc.encode_ordinary(txt[:8000])),
                 },
             }
@@ -712,11 +713,11 @@ def index_file(model: TextEmbedding, slug: str, commit: str, rel: str, repo_dir:
 
 
 def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
-    """Удаляет точки репо, которых нет в state (удалённые файлы, секреты, сброс фильтров).
+    """Removes the repo's points that are not in state (deleted files, secrets, filter resets).
 
-    source — дополнительный фильтр payload.source: у внешних источников slug может
-    совпадать (youtrack и youtrack-att — один хост), без этого фильтра sweep одного
-    источника сносил бы точки другого. У git-точек source всегда "git" — фильтр не нужен.
+    source is an extra payload.source filter: for external sources the slug can
+    match (youtrack and youtrack-att are the same host), without this filter one
+    source's sweep would remove the other's points. For git points source is always "git" — the filter is not needed.
     """
     must = [{"key": "repo", "match": {"value": slug}}]
     if source:
@@ -738,7 +739,7 @@ def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
         if not offset:
             break
     if stale:
-        print(f"[{slug}] sweep: удаляем {len(stale)} сирот", flush=True)
+        print(f"[{slug}] sweep: removing {len(stale)} orphans", flush=True)
         delete_ids(stale)
 
 
@@ -748,7 +749,7 @@ def load_state() -> dict:
         try:
             return json.loads(sp.read_text())
         except json.JSONDecodeError:
-            print("state.json повреждён — начинаем с чистого state (sweep его восстановит)", flush=True)
+            print("state.json corrupted — starting from a clean state (sweep will restore it)", flush=True)
             return {}
     return {}
 
@@ -770,7 +771,7 @@ def sync_repo_index(model: TextEmbedding, state: dict, slug: str):
     st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
     prev_files = st.get("files", {})
 
-    # обход всего дерева по хэшу содержимого — git-diff больше не источник истины
+    # walk the whole tree by content hash — git-diff is no longer the source of truth
     tracked: dict[str, str] = {}
     for rel in git(repo_dir, "ls-files").splitlines():
         if not indexable(rel):
@@ -784,8 +785,8 @@ def sync_repo_index(model: TextEmbedding, state: dict, slug: str):
             continue
 
     stale_files = [p for p in prev_files if p not in tracked]
-    # источник истины — хэш содержимого плюс версия чанкера: сменился чанкер,
-    # содержимое то же, а чанки другие, поэтому файл снова считается changed
+    # the source of truth is the content hash plus the chunker version: if the chunker
+    # changed, the content is the same but the chunks are different, so the file counts as changed again
     changed = [
         p
         for p, h in tracked.items()
@@ -795,8 +796,8 @@ def sync_repo_index(model: TextEmbedding, state: dict, slug: str):
     if st.get("commit") == commit and not stale_files and not changed:
         return
     print(
-        f"[{slug}] commit {commit[:8]}: файлов {len(tracked)}, переиндексация {len(changed)}, "
-        f"удаление {len(stale_files)}",
+        f"[{slug}] commit {commit[:8]}: files {len(tracked)}, reindexing {len(changed)}, "
+        f"removing {len(stale_files)}",
         flush=True,
     )
 
@@ -809,7 +810,7 @@ def sync_repo_index(model: TextEmbedding, state: dict, slug: str):
             rec = failed.setdefault(p, {"count": 0})
             rec["count"] += 1
             rec["last_error"] = str(e)[:300]
-            print(f"[{slug}] {p}: сбой #{rec['count']} (старые точки целы): {e}", flush=True)
+            print(f"[{slug}] {p}: failure #{rec['count']} (old points intact): {e}", flush=True)
             save_state(state)
             continue
         old_ids = prev_files.get(p, {}).get("ids", [])
@@ -823,15 +824,15 @@ def sync_repo_index(model: TextEmbedding, state: dict, slug: str):
             "ids": new_ids,
         }
         st.get("failed", {}).pop(p, None)
-        # прогресс пишем пачками: цикл перечанковки длинный, перезапуск контейнера
-        # не должен обнулять уже сделанное. Считаем обработанные в этом цикле файлы:
-        # len(st["files"]) при уже загруженном state константа и % никогда не даёт 0
+        # progress is written in batches: the re-chunking cycle is long, a container restart
+        # must not reset what is already done. We count the files processed in this cycle:
+        # len(st["files"]) with an already loaded state is constant and % never gives 0
         done += 1
         if done % 25 == 0:
             save_state(state)
-            print(f"[{slug}] прогресс {done}/{len(changed)}", flush=True)
+            print(f"[{slug}] progress {done}/{len(changed)}", flush=True)
 
-    # удалённые/переставшие быть индексируемыми файлы: точки чистим после основной волны
+    # deleted / no-longer-indexable files: we clean their points after the main wave
     for p in stale_files:
         delete_ids(prev_files[p].get("ids", []))
         st["files"].pop(p, None)
@@ -839,7 +840,7 @@ def sync_repo_index(model: TextEmbedding, state: dict, slug: str):
     expected = {i for f in st["files"].values() for i in f.get("ids", [])}
     sweep_orphans(slug, expected)
 
-    st["commit"] = commit  # информационно: сбой файла на корректность не влияет
+    st["commit"] = commit  # informational: a file failure does not affect correctness
     st["stats"] = {
         "documents": len(st["files"]),
         "chunks": sum(f.get("chunks", 0) for f in st["files"].values()),
@@ -850,18 +851,18 @@ def sync_repo_index(model: TextEmbedding, state: dict, slug: str):
 
 
 def index_document(model: TextEmbedding, src: Source, doc: Doc) -> list[str]:
-    """Внешний документ -> чанки -> эмбеддинги батчами по 8 -> upsert.
+    """External document -> chunks -> embeddings in batches of 8 -> upsert.
 
-    Порядок как у git: сначала все эмбеддинги, потом запись; исключение значит
-    «в индексе ничего не тронуто», старые точки документа остаются.
+    The order is the same as git: first all the embeddings, then the write; an exception means
+    "nothing was touched in the index", the document's old points remain.
     """
-    # Секреты скрабим до чанкования — как на git-пути: страницы внешнего сайта
-    # и карточки трекеров могут содержать секретоподобные значения (DSN, ключи,
-    # curl -u). Хэш в state.json считается от исходного текста — тот же паттерн,
-    # что у read_file_chunks: смена скрабера не требует перемолки корпуса.
+    # We scrub secrets before chunking — as on the git path: pages of an external site
+    # and tracker cards may contain secret-like values (DSNs, keys,
+    # curl -u). The hash in state.json is computed from the original text — the same pattern
+    # as in read_file_chunks: changing the scrubber does not require re-grinding the corpus.
     text, scrubbed = scrub_secrets(doc.text)
     if scrubbed:
-        print(f"[secret-scrub] {src.name}:{doc.id}: {scrubbed} значений заменено на [REDACTED]", flush=True)
+        print(f"[secret-scrub] {src.name}:{doc.id}: {scrubbed} values replaced with [REDACTED]", flush=True)
     chunks = chunk_text(text, f"{src.name}:{doc.id}")
     prepared = []  # (id, text, vector, tokens)
     enc = get_encoding()
@@ -871,7 +872,7 @@ def index_document(model: TextEmbedding, src: Source, doc: Doc) -> list[str]:
         for vec, txt in zip(vectors, batch):
             vec = [float(x) for x in vec]
             if len(vec) != DIM:
-                raise RuntimeError(f"вектор {len(vec)} != EMBED_DIM {DIM} — модель и конфиг разъехались")
+                raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
             prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
     for start in range(0, len(prepared), 8):
         points = [
@@ -881,12 +882,12 @@ def index_document(model: TextEmbedding, src: Source, doc: Doc) -> list[str]:
                 "payload": {
                     "kind": doc.kind,
                     "source": src.name,
-                    # repo сохранён ради совместимости фильтра: для внешних — slug источника
+                    # repo is kept for filter compatibility: for external ones — the source slug
                     "repo": src.slug,
                     "space": doc.space,
                     "path": doc.id,
                     "url": doc.url,
-                    "commit": "",  # у внешних источников коммита нет
+                    "commit": "",  # external sources have no commit
                     "hash": hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest(),
                     "chunk": i,
                     "title": doc.title[:2000],
@@ -902,17 +903,17 @@ def index_document(model: TextEmbedding, src: Source, doc: Doc) -> list[str]:
 
 
 def sync_source_index(model: TextEmbedding, state: dict, src: Source):
-    """Один внешний источник за цикл: sync -> documents -> embed/upsert -> prune.
+    """One external source per cycle: sync -> documents -> embed/upsert -> prune.
 
-    Схема как у git: sha256 содержимого документа, embed -> upsert -> delete;
-    удалений пропавших документов нет, пока обход документов не завершён успешно
-    (обороть ошибка сети в середине — точки целы, state по ним не трогается).
+    The scheme is the same as git: sha256 of the document content, embed -> upsert -> delete;
+    there are no deletions of vanished documents until the document walk completes successfully
+    (a network error halfway — the points are intact, their state is not touched).
     """
     key = f"{src.name}:{src.slug}"
     try:
         src.sync()
     except Exception as e:
-        print(f"[{key}] sync failed (пропускаем источник в этом цикле): {e}", flush=True)
+        print(f"[{key}] sync failed (skipping this source in this cycle): {e}", flush=True)
         return
     st = state.setdefault(key, {"commit": "", "files": {}, "failed": {}, "stats": {}})
     prev_files = st.get("files", {})
@@ -935,7 +936,7 @@ def sync_source_index(model: TextEmbedding, state: dict, src: Source):
                 rec = failed.setdefault(doc.id, {"count": 0})
                 rec["count"] += 1
                 rec["last_error"] = str(e)[:300]
-                print(f"[{key}] {doc.id}: сбой #{rec['count']} (старые точки целы): {e}", flush=True)
+                print(f"[{key}] {doc.id}: failure #{rec['count']} (old points intact): {e}", flush=True)
                 save_state(state)
                 continue
             old_ids = prev_files.get(doc.id, {}).get("ids", [])
@@ -951,10 +952,10 @@ def sync_source_index(model: TextEmbedding, state: dict, src: Source):
             st.get("failed", {}).pop(doc.id, None)
         complete = True
     except Exception as e:
-        print(f"[{key}] documents() оборвался: {e} — prune и sweep в этом цикле не делаем", flush=True)
+        print(f"[{key}] documents() interrupted: {e} — no prune or sweep in this cycle", flush=True)
 
     if complete:
-        # пропавшие документы (закрыли/удалили в источнике) — чистим после основной волны
+        # vanished documents (closed/deleted in the source) — we clean them after the main wave
         for p in [p for p in prev_files if p not in seen]:
             delete_ids(prev_files[p].get("ids", []))
             st["files"].pop(p, None)
@@ -971,22 +972,22 @@ def sync_source_index(model: TextEmbedding, state: dict, src: Source):
 
 
 def sync_external(model: TextEmbedding, state: dict):
-    """Внешние источники из реестра; нет env-кредов — create_source вернёт None."""
+    """External sources from the registry; without env creds create_source returns None."""
     enabled = []
     for name in source_names():
         try:
             src = create_source(name, os.environ)
         except Exception as e:
-            print(f"[{name}] не создан: {e}", flush=True)
+            print(f"[{name}] not created: {e}", flush=True)
             continue
         if src is None:
-            continue  # гейт: кредов нет — источника нет
+            continue  # gate: no creds — no source
         enabled.append(src)
         try:
             sync_source_index(model, state, src)
         except Exception as e:
             print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
-    # источники, которые выключили (убрали env): вычищаем их точки из индекса
+    # sources that were disabled (env removed): we clean their points from the index
     active = {f"{s.name}:{s.slug}" for s in enabled}
     for key in [k for k in list(state) if ":" in k and k not in active]:
         try:
@@ -1006,7 +1007,7 @@ def sync_all(model: TextEmbedding, state: dict):
         except Exception as e:
             print(f"[{slug}] cycle error: {e}", flush=True)
     sync_external(model, state)
-    # репо, которые убрали из RAG_REPOS: вычищаем их точки из индекса
+    # repos removed from RAG_REPOS: we clean their points from the index
     for slug in [s for s in list(state) if ":" not in s and s not in RAG_REPOS]:
         try:
             sweep_orphans(slug, set())
@@ -1017,7 +1018,7 @@ def sync_all(model: TextEmbedding, state: dict):
     try:
         lex_reconcile()
     except Exception as e:
-        print(f"[lex] сверка каналов не удалась (плотный канал цел): {str(e)[:200]}", flush=True)
+        print(f"[lex] channel reconciliation failed (dense channel intact): {str(e)[:200]}", flush=True)
 
 
 def main():
@@ -1030,7 +1031,7 @@ def main():
             print(f"qdrant wait: {e}", flush=True)
             time.sleep(5)
     else:
-        sys.exit("Qdrant недоступен")
+        sys.exit("Qdrant unavailable")
     model = TextEmbedding(MODEL)
     print("model loaded", flush=True)
     state = load_state()

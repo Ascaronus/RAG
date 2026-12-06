@@ -1,32 +1,32 @@
-"""gs_diag.py - диагностика промахов с точным повтором пайплайна /search.
+"""gs_diag.py - miss diagnostics with an exact reproduction of the /search pipeline.
 
-Зачем: метрика «попал/не попал» из black-box-харнеса не объясняет ПРИЧУДУ промаха.
-Этот харнес поднимает dense- и lex-пулы один раз, затем воспроизводит ранжирование
-в памяти и раскладывает каждый кейс по классам: нужен документ в выдаче / ниже
-`top_k`, но в окне дедупа / выбит из окна дедупа / его нет в пуле. Отдельно
-считается потолок метрики при текущем окне и доля чанков, отброшенных бюджетом.
+Why: the "hit/miss" metric from the black-box harness does not explain the CAUSE of a miss.
+This harness builds the dense and lex pools once, then reproduces the ranking
+in memory and breaks down each case into classes: the document is needed in the results / below
+`top_k`, but within the dedup window / pushed out of the dedup window / not in the pool at all. Separately,
+the metric ceiling at the current window and the share of chunks discarded by the budget are computed.
 
-Три ошибки, которые занижали метрики в более ранней версии офлайн-модели:
-  1. Ключ пула = "<коллекция>/<id>". Id чанка в `code` и `code_lex` одинаковые,
-     поэтому один документ не сливался в одну запись и RRF видел только один
-     канал вместо двух.
-  2. Не воспроизводился финал API: живой /search режет выдачу НЕ бюджетом, а
-     `_dedupe(merged, top_k*3)` (один чанк на документ = repo|path). Кандидатов
-     после дедупа не больше 3k, и если документ не попал в эти 3k - он потерян.
-  3. Ранги в rrf_scores считаются по позиции в списке id, а не по сохранённому
-     рангу; здесь хранятся упорядоченные списки dense/lex.
+Three bugs that were underestimating the metrics in an earlier version of the offline model:
+  1. The pool key = "<collection>/<id>". The chunk id in `code` and `code_lex` is the same,
+     so one document was not merged into one record and RRF saw only one
+     channel instead of two.
+  2. The API's final step was not reproduced: the live /search cuts the results NOT by budget, but by
+     `_dedupe(merged, top_k*3)` (one chunk per document = repo|path). Candidates
+     after dedup are no more than 3k, and if a document did not make it into those 3k - it is lost.
+  3. Ranks in rrf_scores are computed by position in the id list, not by the stored
+     rank; here ordered dense/lex lists are kept.
 
-Отдельно: расхождение офлайн-метрик с живыми метриками объяснялось не моделью, а
-устаревшей копией golden set'а в рабочем каталоге. Набор задаётся переменной
-`GS_SET` и всегда сверяется по md5 с эталоном перед прогоном.
+Separately: the divergence of offline metrics from live metrics was explained not by the model, but by
+a stale copy of the golden set in the working directory. The set is defined by the
+`GS_SET` variable and is always checked by md5 against the reference before the run.
 
-Шаги повторяют api/app.py: dense pool -> lex pool -> by_id (dense-порядок, затем
-lex-only) -> rrf_scores(id-списки, (k_dense,k_lex), (1.0, w_lex)) -> path_bonus
-(множитель) -> sort(-rrf) -> дозаполнение текстов lex-only хитов -> dedupe(top_k*3)
--> бюджет токенов (payload.token_count, посчитанный тем же o200k_base).
+The steps mirror api/app.py: dense pool -> lex pool -> by_id (dense order, then
+lex-only) -> rrf_scores(id lists, (k_dense,k_lex), (1.0, w_lex)) -> path_bonus
+(multiplier) -> sort(-rrf) -> backfilling texts of lex-only hits -> dedupe(top_k*3)
+-> token budget (payload.token_count, computed by the same o200k_base).
 
-Переменные окружения: GS_SET (путь к набору), HYBRID=0 (чистый dense), PT/ES
-(режимы токенов пути), DIAG_TOPK, DIAG_BUDGET, TUNE_CACHE (кэш пулов), DIAG_OUT.
+Environment variables: GS_SET (path to the set), HYBRID=0 (pure dense), PT/ES
+(path token modes), DIAG_TOPK, DIAG_BUDGET, TUNE_CACHE (pool cache), DIAG_OUT.
 """
 import json
 import os
@@ -51,9 +51,9 @@ PB = float(os.environ.get("PB", os.environ.get("RAG_PATH_BONUS", "0.5")))
 PBCAP = float(os.environ.get("PBCAP", os.environ.get("RAG_PATH_BONUS_CAP", "2.0")))
 PBMIN = int(os.environ.get("PBMIN", os.environ.get("RAG_PATH_BONUS_MIN_TERMS", "2")))
 PBT = os.environ.get("PBT", os.environ.get("RAG_PATH_BONUS_TITLE", "1")) != "0"
-# Живой API после фиксации дозаполняет текст lex-only находок одним points/get
-# из `code` (api/app.py:hydrate_texts). HYDRATE=0 воспроизводит старое поведение
-# с пустыми фрагментами, чтобы сравнить эффект на метриках.
+# The live API after fixing backfills text of lex-only finds with one points/get
+# from `code` (api/app.py:hydrate_texts). HYDRATE=0 reproduces the old behavior
+# with empty fragments, to compare the effect on metrics.
 HYDRATE = os.environ.get("HYDRATE", os.environ.get("RAG_LEX_HYDRATE", "1")) != "0"
 HYBRID = os.environ.get("HYBRID", "1") != "0"
 VERBOSE = os.environ.get("DIAG_VERBOSE", "1") != "0"
@@ -98,14 +98,14 @@ def brief(payload):
 
 
 def doc_key(it):
-    """Копия api/app.py:_doc_key (в кэше поля краткие: r=repo, p=path)."""
+    """Copy of api/app.py:_doc_key (in the cache fields are brief: r=repo, p=path)."""
     if it["r"] and it["p"]:
         return f"{it['r']}|{it['p']}"
     return it["id"]
 
 
 def dedupe(items, limit):
-    """Копия api/app.py:_dedupe (дубли помечаются для отчёта)."""
+    """Copy of api/app.py:_dedupe (duplicates are marked for the report)."""
     out, seen = [], set()
     for it in items:
         k = doc_key(it)
@@ -120,7 +120,7 @@ def dedupe(items, limit):
 
 
 def qdrant_filter(flt):
-    """Копия _qdrant_filter без allow-list репозиториев (он не влияет на пул)."""
+    """Copy of _qdrant_filter without the repositories allow-list (it does not affect the pool)."""
     must = []
     if flt.get("source"):
         must.append({"key": "source", "match": {"any": [flt["source"]]}})
@@ -138,7 +138,7 @@ STRICT = os.environ.get("GS_STRICT", "0") == "1"
 
 
 def expect_key(p, want):
-    """Копия eval/gs_eval.py:match (по краткому payload из кэша)."""
+    """Copy of eval/gs_eval.py:match (by the brief payload from the cache)."""
     path = p.get("p") or ""
     url = p.get("u") or ""
     if not want:
@@ -180,7 +180,7 @@ class Harness:
             json.dump(self._cache, fh)
 
     def pool(self, query, flt):
-        """{"dense": [ids в порядке dense], "lex": [ids в порядке lex], "pl": {id: payload}}."""
+        """{"dense": [ids in dense order], "lex": [ids in lex order], "pl": {id: payload}}."""
         ckey = "\x1f".join([query, json.dumps(flt, sort_keys=True), str(DEPTH),
                             str(LEX_LIMIT), "h" if (HYBRID and HYDRATE) else "-"])
         if ckey in self.cache:
@@ -202,9 +202,9 @@ class Harness:
                 pid = str(h["id"])
                 lex_ids.append(pid)
                 pl.setdefault(pid, brief(h.get("payload") or {}))
-        # Копия api/app.py:hydrate_texts - текстов в `code_lex` нет, живой API
-        # тянет их для lex-only находок одним пакетным points/get из `code`.
-        # Без этого шага харнёс считал бы их пустыми и тратил на них 0 токенов.
+        # Copy of api/app.py:hydrate_texts - texts are not in `code_lex`, the live API
+        # pulls them for lex-only finds with one batch points/get from `code`.
+        # Without this step the harness would count them as empty and spend 0 tokens on them.
         if HYBRID and HYDRATE:
             need = [pid for pid in lex_ids if pid not in dense_ids]
             if need:
@@ -219,7 +219,7 @@ class Harness:
 
 
 def rank_items(entry, query, hybrid_on):
-    """Точная копия шагов 1-3 /search: by_id -> rrf -> path_bonus -> sort."""
+    """Exact copy of /search steps 1-3: by_id -> rrf -> path_bonus -> sort."""
     dense_ids = entry["dense"]
     lex_ids = entry["lex"] if hybrid_on else []
     drank = {pid: i for i, pid in enumerate(dense_ids, 1)}
@@ -244,11 +244,11 @@ def rank_items(entry, query, hybrid_on):
 
 
 def finalize(window, topk, budget):
-    """Копия шага 4 /search: бюджет по o200k_base токенам поверх окна dedupe."""
+    """Copy of /search step 4: budget by o200k_base tokens over the dedupe window."""
     used, out, dropped = 0, [], []
     for h in window:
-        # В живом API токены считаются по payload.text; у lex-only хитов text
-        # пустой (в code_lex поля text нет), поэтому они тратят 0 токенов.
+        # In the live API tokens are counted by payload.text; lex-only hits have
+        # empty text (code_lex has no text field), so they spend 0 tokens.
         tokens = h["tc"] if h["txt"] else 0
         if out and used + tokens > budget:
             h["drop"] = "budget"
@@ -294,9 +294,9 @@ def main():
                     return i
             return None
 
-        rank_all = rank_of(merged)          # место среди всех кандидатов пула
-        rank_win = rank_of(window)          # место среди 3k документов после дедупа
-        got = rank_of(out)                  # место в реальном ответе API (<= top_k)
+        rank_all = rank_of(merged)          # place among all pool candidates
+        rank_win = rank_of(window)          # place among the 3k documents after dedup
+        got = rank_of(out)                  # place in the actual API response (<= top_k)
         inpool = bool(entry["dense"] or entry["lex"]) and rank_all is not None
         per[cid] = {"got": got, "rank_win": rank_win, "rank_all": rank_all,
                     "d": next((x["d"] for x in merged
@@ -327,8 +327,8 @@ def main():
 
         if VERBOSE:
             lines.append(f"== {cid} [{c.get('lang','?')}] {q}")
-            lines.append(f"   expect={c['expect']}  в выдаче={got or '-'}  "
-                         f"место после dedupe={rank_win or '-'}  место в пуле={rank_all or '-'}  "
+            lines.append(f"   expect={c['expect']}  in_results={got or '-'}  "
+                         f"place_after_dedupe={rank_win or '-'}  place_in_pool={rank_all or '-'}  "
                          f"dense={per[cid]['d']} lex={per[cid]['l']}")
             for i, it in enumerate(window, 1):
                 exp = any(expect_key(it, e) for e in c["expect"])
@@ -338,17 +338,17 @@ def main():
                         f"     win#{i} out={inout or '-'} d={it['d']} l={it['l']} "
                         f"rrf={it['rrf']:.4f} boost={it['boost']:.2f} tc={it['tc']} "
                         f"txt={it['txt']} {it['s']}/{it['r']}/{it['p']}"
-                        + (" <<< ОЖИДАЕМЫЙ" if exp else ""))
+                        + (" <<< EXPECTED" if exp else ""))
             lines.append("")
 
     n = len(cases)
     head = [
-        f"кейсов={n} в_выдаче={stats['hit']} ниже_топk_но_в_окне={stats['in_dedupe_below']} "
-        f"вне_окна_dedupe={stats['out_of_dedupe']} нет_в_пуле={stats['nopool']}",
+        f"cases={n} in_results={stats['hit']} below_topk_but_in_window={stats['in_dedupe_below']} "
+        f"outside_dedupe_window={stats['out_of_dedupe']} not_in_pool={stats['nopool']}",
         " ".join(f"hit@{k}={rk[k]}" for k in sorted(rk)) + f" MRR={mrr/n:.3f}"
-        f"  (MRR по окну dedupe={mrr_win/n:.3f} - потолок при top_k*3 кандидатах)",
-        f"пустых фрагментов в выдаче={stats['empty_text_slots']} "
-        f"(из них lex-only={stats['lex_only_slots']})  выброшено бюджетом={stats['budget_drops']}",
+        f"  (MRR over dedupe window={mrr_win/n:.3f} - ceiling at top_k*3 candidates)",
+        f"empty fragments in results={stats['empty_text_slots']} "
+        f"(of which lex-only={stats['lex_only_slots']})  dropped_by_budget={stats['budget_drops']}",
     ]
     lines[1:1] = head
     with open(OUT, "w", encoding="utf-8") as fh:
@@ -356,7 +356,7 @@ def main():
     with open(OUT + ".cases", "w", encoding="utf-8") as fh:
         json.dump(per, fh, ensure_ascii=False, indent=1)
     print("\n".join(head))
-    print(f"отчёт: {OUT}")
+    print(f"report: {OUT}")
 
 
 if __name__ == "__main__":

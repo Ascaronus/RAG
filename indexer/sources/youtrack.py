@@ -1,16 +1,16 @@
-"""Коннектор YouTrack (youtrack.example.com, REST API 2023.1+, JSON с `$`-ссылками).
+"""YouTrack connector (youtrack.example.com, REST API 2023.1+, JSON with `$` references).
 
-env: YOUTRACK_URL (по умолчанию https://youtrack.example.com), YOUTRACK_TOKEN —
-permanent-токен, ТОЛЬКО из окружения; без токена источник не создаётся.
-YOUTRACK_PROJECT (shortName проекта, например `PROJ`) и YOUTRACK_QUERY (по умолчанию
-"project:<project>") — чем именно ограничивать выборку.
-Аутентификация — заголовок `Authorization: Bearer <token>`
-(на этой сборке X-YouTrack-Access-Token не работает).
+env: YOUTRACK_URL (default https://youtrack.example.com), YOUTRACK_TOKEN —
+a permanent token, ONLY from the environment; without a token the source is not created.
+YOUTRACK_PROJECT (the project's shortName, e.g. `PROJ`) and YOUTRACK_QUERY (default
+"project:<project>") — what exactly to restrict the selection by.
+Authentication — the `Authorization: Bearer <token>` header
+(on this build X-YouTrack-Access-Token does not work).
 
-Загружается один список задач (`GET /api/issues` с `fields`+`format=json`,
-комментарии — сразу в том же fields), плюс разбор customFields по значениям.
-Инкрементальность — на стороне индексатора: state.json ключ
-`youtrack:<host>`, sha256 текста задачи.
+A single issue list is loaded (`GET /api/issues` with `fields`+`format=json`,
+comments — immediately in the same fields), plus parsing customFields by values.
+Incrementality — on the indexer side: state.json key
+`youtrack:<host>`, sha256 of the issue text.
 """
 import json
 import re
@@ -24,15 +24,15 @@ from .base import USER_AGENT, Doc, Source
 from .registry import register_source
 
 DEFAULT_URL = "https://youtrack.example.com"
-DEFAULT_PROJECT = "SHORTNAME"  # shortName проекта в YouTrack (задачи вида NN-1); задайте своим
+DEFAULT_PROJECT = "SHORTNAME"  # the project's shortName in YouTrack (issues look like NN-1); set your own
 REQUEST_TIMEOUT = 30
-PAGE_SIZE = 50          # max на запрос REST v1
-MAX_ISSUES = 2000       # страховка от бесконечной пагинации
-MAX_COMMENTS = 10       # последних комментариев в текст задачи
+PAGE_SIZE = 50          # max per REST v1 request
+MAX_ISSUES = 2000       # insurance against infinite pagination
+MAX_COMMENTS = 10       # recent comments in the issue text
 
-# Разворачиваем ровно то, что нужно для payload/meta; лишнее YouTrack не отдаёт.
-# Поля `updated`/`created`/`numberInProject` — официальные имена REST v1; на этой
-# сборке `updatedAt`/`createdAt`/`number`/`readableNumber` в fields не разворачиваются.
+# We expand exactly what is needed for payload/meta; YouTrack does not return more.
+# The `updated`/`created`/`numberInProject` fields are official REST v1 names; on this
+# build `updatedAt`/`createdAt`/`number`/`readableNumber` are not expanded in fields.
 FIELDS = (
     "id,numberInProject,summary,description,updated,created,"
     "project(name,shortName),projectCustomFields(value(name)),"
@@ -46,15 +46,15 @@ WS_RE = re.compile(r"[ \t\u00a0]+")
 
 
 def _iso(ts) -> str:
-    """unix-мс в ISO8601 UTC для humans-readable строк и meta."""
+    """unix-ms to ISO8601 UTC for humans-readable lines and meta."""
     if not isinstance(ts, (int, float)):
         return ""
     return datetime.fromtimestamp(ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _ts(issue: dict, camel: str, lower: str) -> int:
-    """Метка времени задачи: на этой сборке fields разворачивает `updated`/`created`,
-    а `updatedAt`/`createdAt` — только внутри comments."""
+    """The issue's timestamp: on this build fields expands `updated`/`created`,
+    while `updatedAt`/`createdAt` — only inside comments."""
     for key in (camel, lower):
         val = issue.get(key)
         if isinstance(val, (int, float)):
@@ -63,7 +63,7 @@ def _ts(issue: dict, camel: str, lower: str) -> int:
 
 
 def _clean(text: str) -> str:
-    """YouTrack description/comments приходят HTML-ish: режем теги и \u00a0."""
+    """YouTrack description/comments arrive HTML-ish: we cut tags and \u00a0."""
     text = HTML_TAG_RE.sub(" ", text or "")
     text = text.replace("\u00a0", " ").replace("&nbsp;", " ")
     text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
@@ -72,11 +72,11 @@ def _clean(text: str) -> str:
 
 
 def _values(field_val) -> list[str]:
-    """Значение customField -> список человекочитаемых строк.
+    """A customField value -> a list of humans-readable strings.
 
-    JSON YouTrack отдаёт либо объект с `$type`, либо список, либо `$link`-ссылку
-    `{"$type": "$link", "$value": "<id>"}` — её мы не разворачиваем (поэтому
-    в fields запрошены name/localization/presentation).
+    YouTrack's JSON returns either an object with `$type`, or a list, or a `$link`
+    reference `{"$type": "$link", "$value": "<id>"}` — we do not expand it (therefore
+    name/localization/presentation are requested in fields).
     """
     if field_val is None:
         return []
@@ -85,7 +85,7 @@ def _values(field_val) -> list[str]:
     for v in vals:
         if isinstance(v, dict):
             if v.get("$type") == "$link":
-                continue  # нераскрытая ссылка — не светим id в payload
+                continue  # an unexpanded link — we do not expose the id in payload
             s = v.get("localization") or v.get("name") or v.get("presentation") or ""
         else:
             s = str(v)
@@ -103,10 +103,10 @@ class YouTrackSource(Source):
         self.host = urllib.parse.urlparse(self.base).netloc
         self.slug = self.host
         self.project = project
-        self.token = token  # только в памяти; в логи/исключения не попадает
-        # По-умолчанию — весь проект. Сортировку этот билд YouTrack в query не
-        # принимает ("sort by ..." даёт пустую выборку без ошибки), поэтому порядок
-        # берём серверный по умолчанию; инкрементальность — по sha256 на индексаторе.
+        self.token = token  # memory only; never enters logs/exceptions
+        # By default — the whole project. This YouTrack build does not accept
+        # sorting in the query ("sort by ..." gives an empty selection without an error), so we
+        # take the server's default order; incrementality — by sha256 on the indexer.
         self.query = (query or f"project:{self.project}").strip()
         self._issues: list[dict] = []
 
@@ -126,7 +126,7 @@ class YouTrackSource(Source):
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
                 raw = r.read().decode(errors="replace")
         except urllib.error.HTTPError as e:
-            # тело YouTrack иногда содержит echo запроса — не печатаем его вовсе
+            # YouTrack's body sometimes contains an echo of the request — we do not print it at all
             raise RuntimeError(f"YouTrack {path}: HTTP {e.code}") from None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             reason = getattr(e, "reason", e)
@@ -134,12 +134,12 @@ class YouTrackSource(Source):
         try:
             return json.loads(raw) if raw else {}
         except json.JSONDecodeError:
-            raise RuntimeError(f"YouTrack {path}: ответ не JSON (len={len(raw)})") from None
+            raise RuntimeError(f"YouTrack {path}: response is not JSON (len={len(raw)})") from None
 
     # ------------------------------------------------------------- sync
 
     def sync(self) -> None:
-        """Список задач проекта, отсортированный по обновлению (старые — дальше)."""
+        """The project's issue list, sorted by update (older ones are further back)."""
         issues: list[dict] = []
         start = 0
         query = self.query
@@ -149,7 +149,7 @@ class YouTrackSource(Source):
                 {"query": query, "fields": FIELDS, "format": "json", "start": start, "max": PAGE_SIZE},
             )
             if not isinstance(page, list):
-                # YouTrack отвечает объект с message, когда запрос неверный
+                # YouTrack responds with an object with a message when the request is invalid
                 msg = page.get("error") or page.get("message") or str(page)[:200]
                 raise RuntimeError(f"YouTrack /api/issues: {msg}")
             issues.extend(page)
@@ -157,14 +157,14 @@ class YouTrackSource(Source):
                 break
             start += PAGE_SIZE
         self._issues = issues
-        print(f"[youtrack:{self.slug}] задач получено: {len(self._issues)}", flush=True)
+        print(f"[youtrack:{self.slug}] issues fetched: {len(self._issues)}", flush=True)
 
     # ---------------------------------------------------------- documents
 
     def documents(self) -> Iterator[Doc]:
         for issue in self._issues:
             number = issue.get("readableNumber") or ""
-            if not number:  # на этой сборке readableNumber в fields не разворачивается
+            if not number:  # on this build readableNumber is not expanded in fields
                 project = issue.get("project") or {}
                 short = project.get("shortName") or self.project
                 num = issue.get("numberInProject") or issue.get("number") or "?"
@@ -181,8 +181,8 @@ class YouTrackSource(Source):
             if isinstance(c, dict) and c.get("name"):
                 cf[c["name"]] = _values(c.get("value"))
 
-        # State в этом билде YouTrack живёт в customFields ("State"), поле `state`
-        # в fields не разворачивается — берём и то, и другое.
+        # State in this YouTrack build lives in customFields ("State"), the `state`
+        # field is not expanded in fields — we take both.
         state_name = ((issue.get("state") or {}).get("name")) or (cf.get("State") or [""])[0]
         tags = [t.get("name", "") for t in issue.get("tags") or [] if isinstance(t, dict)]
         tags = [t for t in tags if t]
@@ -194,16 +194,16 @@ class YouTrackSource(Source):
         parts = [
             f"{number} — {summary}",
             (
-                f"Статус: {state_name or '—'} | Приоритет: {', '.join(cf.get('Priority', [])) or '—'}"
+                f"Status: {state_name or '—'} | Priority: {', '.join(cf.get('Priority', [])) or '—'}"
                 f" | Severity: {', '.join(cf.get('Severity', [])) or '—'}"
             ),
-            f"Теги: {', '.join(tags) if tags else '—'}",
-            f"Создано: {_iso(_ts(issue, 'createdAt', 'created')) or '—'}"
-            f" | Обновлено: {_iso(_ts(issue, 'updatedAt', 'updated')) or '—'}",
+            f"Tags: {', '.join(tags) if tags else '—'}",
+            f"Created: {_iso(_ts(issue, 'createdAt', 'created')) or '—'}"
+            f" | Updated: {_iso(_ts(issue, 'updatedAt', 'updated')) or '—'}",
         ]
         description = _clean(issue.get("description", ""))
         if description:
-            parts.append("Описание:\n" + description)
+            parts.append("Description:\n" + description)
         if comments:
             lines = []
             for c in comments:
@@ -213,7 +213,7 @@ class YouTrackSource(Source):
                 if text:
                     lines.append(f"[{when} {author}] {text}")
             if lines:
-                parts.append(f"Комментарии (последние {len(lines)}):\n" + "\n".join(lines))
+                parts.append(f"Comments (last {len(lines)}):\n" + "\n".join(lines))
         text = "\n\n".join(parts)
 
         meta = {
@@ -238,7 +238,7 @@ class YouTrackSource(Source):
 
 @register_source("youtrack")
 def create(env: dict) -> YouTrackSource | None:
-    """Гейт: нет YOUTRACK_TOKEN — источника нет."""
+    """Gate: no YOUTRACK_TOKEN — no source."""
     token = (env.get("YOUTRACK_TOKEN") or "").strip()
     if not token:
         return None

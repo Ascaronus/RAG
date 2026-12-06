@@ -1,27 +1,27 @@
-"""Коннектор веб-страниц: белый список URL -> основной текст -> Doc.
+"""Web pages connector: URL whitelist -> main text -> Doc.
 
-Принцип обхода (план расширения источников): только белый список (RAG_WEB_URLS, через
-запятую) и только внутри хоста/префикса путей из списка — произвольный
-краулинг запрещён. Основной текст извлекает trafilatura (отдельный слой
-образа; без неё источник деградирует мягко — пропуск + лог, см. sync()).
+Crawling principle (source extension plan): only the whitelist (RAG_WEB_URLS, comma-
+separated) and only within the host/path prefix from the list — arbitrary
+crawling is forbidden. The main text is extracted by trafilatura (a separate image
+layer; without it the source degrades softly — skip + log, see sync()).
 
-- robots.txt соблюдается (Disallow из блоков User-agent: *); если robots.txt
-  недоступен (401/403/404/сеть) — обход разрешается с предупреждением: это
-  свои сервисы, многие за auth.
-- HTTP Basic-auth поддерживается: RAG_WEB_USER/RAG_WEB_PASSWORD уходят только
-  заголовком Authorization и никогда не попадают в логи, исключения и индекс
-  (креды в URL обрезаются на входе).
-- SPA-оболочки за логином (админ-панели вроде Portainer/pgAdmin) отдают
-  пустую оболочку: страница с извлечённым текстом короче RAG_WEB_MIN_CHARS
-  логируется как «пустая страница» и пропускается — мусор в корпус не попадает.
-- Инкрементальность — на стороне индексатора: sha256 извлечённого текста
-  (state.json). Временные сбои (5xx, таймауты, неверные креды) блокируют prune
-  цикла, чтобы транзитная ошибка не снимала уже проиндексированные страницы;
-  404/410 намеренно не отдаются — их точки снимаются.
-- Секреты скрабит индексатор (scrub_secrets в app.py) до чанкования.
+- robots.txt is respected (Disallow from User-agent: * blocks); if robots.txt
+  is unavailable (401/403/404/network) — crawling is allowed with a warning: these
+  are our own services, many behind auth.
+- HTTP Basic-auth is supported: RAG_WEB_USER/RAG_WEB_PASSWORD are only sent
+  as the Authorization header and never enter logs, exceptions, or the index
+  (credentials in the URL are trimmed on input).
+- SPA shells behind a login (admin panels like Portainer/pgAdmin) return
+  an empty shell: a page with extracted text shorter than RAG_WEB_MIN_CHARS
+  is logged as "empty page" and skipped — junk does not enter the corpus.
+- Incrementality — on the indexer side: sha256 of the extracted text
+  (state.json). Temporary failures (5xx, timeouts, wrong credentials) block prune
+  of the cycle so that a transient error does not remove already indexed pages;
+  404/410 are intentionally not returned — their points are removed.
+- Secrets are scrubbed by the indexer (scrub_secrets in app.py) before chunking.
 
-env: RAG_WEB_URLS (пусто — источник выключен), RAG_WEB_USER, RAG_WEB_PASSWORD,
-RAG_WEB_MIN_CHARS (по умолчанию 200). Пример белого списка:
+env: RAG_WEB_URLS (empty — source disabled), RAG_WEB_USER, RAG_WEB_PASSWORD,
+RAG_WEB_MIN_CHARS (default 200). Example whitelist:
 https://example.com/docs/page,https://example.com/faq
 """
 import base64
@@ -37,17 +37,17 @@ from .base import USER_AGENT, Doc, Source
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
-MAX_DOC_CHARS = 40000           # защита от раздутого state.json: текст сверх — не храним
-MAX_BODY_BYTES = 8 * 1024 * 1024  # здравый предел: больше — это лог-файл, а не страница
+MAX_DOC_CHARS = 40000           # protection against a bloated state.json: text beyond this — not stored
+MAX_BODY_BYTES = 8 * 1024 * 1024  # sane limit: more is a log file, not a page
 ATTEMPTS = 3
-RETRY_BACKOFF_SECONDS = (1.0, 3.0)   # как у kiwi
-RETRYABLE_STATUS = (502, 503, 504)   # оборванный gateway
-GONE_STATUS = (404, 410)             # страница удалена — её точки снимет индексатор
+RETRY_BACKOFF_SECONDS = (1.0, 3.0)   # same as kiwi
+RETRYABLE_STATUS = (502, 503, 504)   # dropped gateway
+GONE_STATUS = (404, 410)             # page removed — its points will be removed by the indexer
 TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 
 
 class WebPageError(RuntimeError):
-    """Временный сбой загрузки страницы (сеть, таймаут, слишком большой ответ)."""
+    """Temporary page load failure (network, timeout, response too large)."""
 
 
 class WebPagesSource(Source):
@@ -56,35 +56,35 @@ class WebPagesSource(Source):
 
     def __init__(self, urls: list[str], user: str, password: str, min_chars: int = 200):
         self.user = user
-        self.password = password  # только в памяти; в логи/исключения/payload не попадает
+        self.password = password  # memory only; never enters logs/exceptions/payload
         self.min_chars = min_chars
         self.seeds: list[str] = []
         seen: set[str] = set()
         for raw in urls:
-            url = raw.strip().split("#", 1)[0].strip()  # fragment в запросе не бывает
+            url = raw.strip().split("#", 1)[0].strip()  # a fragment is never in a request
             parts = urllib.parse.urlsplit(url)
             if parts.scheme not in ("http", "https"):
-                print(f"[web] {raw}: неподдерживаемая схема, пропуск", flush=True)
+                print(f"[web] {raw}: unsupported scheme, skipping", flush=True)
                 continue
             if parts.username or parts.password:
-                # креды в URL утекли бы в payload.url и логи — режем, auth только заголовком.
-                # В логе печатаем netloc БЕЗ userinfo и сам URL только после зачистки.
+                # credentials in the URL would leak into payload.url and logs — we trim them, auth only via header.
+                # In the log we print the netloc WITHOUT userinfo and the URL only after cleaning.
                 hostport = parts.netloc.rsplit("@", 1)[-1]
-                print(f"[web] {hostport}{parts.path}: userinfo в URL обрезан (креды — только заголовком)", flush=True)
+                print(f"[web] {hostport}{parts.path}: userinfo in URL truncated (credentials — header only)", flush=True)
                 url = urllib.parse.urlunsplit((parts.scheme, hostport, parts.path, parts.query, ""))
             if url not in seen:
                 seen.add(url)
                 self.seeds.append(url)
         if not self.seeds:
-            raise ValueError("в RAG_WEB_URLS нет валидных http(s) URL")
-        # slug — netloc первого сида: ключ state.json и payload.repo (образец youtrack/kiwi).
-        # При смене хоста в списке источник переиндексируется целиком, старые точки снимаются sweep'ом.
+            raise ValueError("no valid http(s) URLs in RAG_WEB_URLS")
+        # slug — the netloc of the first seed: the state.json key and payload.repo (youtrack/kiwi pattern).
+        # When the host in the list changes, the source re-indexes entirely, old points are removed by sweep.
         self.slug = urllib.parse.urlparse(self.seeds[0]).netloc
         self._docs: list[Doc] = []
-        self._errors: list[str] = []             # временные сбои: url + причина (без тел ответов)
-        self._robots: dict[str, list[str]] = {}  # host -> префиксы Disallow
+        self._errors: list[str] = []             # temporary failures: url + reason (without response bodies)
+        self._robots: dict[str, list[str]] = {}  # host -> Disallow prefixes
 
-    # ----------------------------------------------------------- транспорт
+    # ----------------------------------------------------------- transport
 
     def _headers(self) -> dict[str, str]:
         headers = {"User-Agent": USER_AGENT}
@@ -95,11 +95,11 @@ class WebPagesSource(Source):
 
     def _retry_log(self, url: str, attempt: int, reason: str) -> None:
         delay = RETRY_BACKOFF_SECONDS[min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
-        print(f"[web:{self.slug}] {url}: {reason} — повтор {attempt + 1}/{ATTEMPTS} через {delay:.0f} c", flush=True)
+        print(f"[web:{self.slug}] {url}: {reason} — retry {attempt + 1}/{ATTEMPTS} in {delay:.0f}s", flush=True)
         time.sleep(delay)
 
     def _get(self, url: str) -> tuple[int, str, bytes]:
-        """GET с ретраями; возвращает (status, final_url, body). Исключение — только сетевой сбой."""
+        """GET with retries; returns (status, final_url, body). Exception — only network failure."""
         attempt = 0
         while True:
             attempt += 1
@@ -108,10 +108,10 @@ class WebPagesSource(Source):
                 with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
                     body = r.read(MAX_BODY_BYTES + 1)
                     if len(body) > MAX_BODY_BYTES:
-                        raise WebPageError(f"страница больше предела {MAX_BODY_BYTES // (1024 * 1024)} MiB")
+                        raise WebPageError(f"page larger than limit {MAX_BODY_BYTES // (1024 * 1024)} MiB")
                     return r.status, r.geturl(), body
             except urllib.error.HTTPError as e:
-                # тело не читаем: в нём может быть эхо параметров — важен только код
+                # we do not read the body: it may contain an echo of the params — only the code matters
                 if e.code in RETRYABLE_STATUS and attempt < ATTEMPTS:
                     self._retry_log(url, attempt, f"HTTP {e.code}")
                     continue
@@ -120,14 +120,14 @@ class WebPagesSource(Source):
                 if attempt < ATTEMPTS:
                     self._retry_log(url, attempt, getattr(e, "reason", e))
                     continue
-                raise WebPageError(f"сетевой сбой: {getattr(e, 'reason', e)}") from None
+                raise WebPageError(f"network failure: {getattr(e, 'reason', e)}") from None
 
     # -------------------------------------------------------------- robots
 
     @staticmethod
     def _parse_robots(text: str) -> list[str]:
-        """Префиксы Disallow из блоков User-agent: * (упрощённый RFC 9309:
-        префиксное совпадение по пути, без звёздочек и $). Пустой Disallow = всё разрешено."""
+        """Disallow prefixes from User-agent: * blocks (simplified RFC 9309:
+        prefix match on path, without stars and $). Empty Disallow = everything allowed."""
         disallows: list[str] = []
         in_star = False
         for line in text.splitlines():
@@ -154,18 +154,18 @@ class WebPagesSource(Source):
                 with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
                     rules = self._parse_robots(r.read().decode("utf-8", errors="replace"))
             except Exception:
-                # 401/403/404/сеть — robots.txt недоступен: разрешаем обход, но логируем (свои сервисы)
-                print(f"[web:{self.slug}] {host}: robots.txt недоступен — обход разрешён (предупреждение)", flush=True)
+                # 401/403/404/network — robots.txt unavailable: allow crawling, but log it (our own services)
+                print(f"[web:{self.slug}] {host}: robots.txt unavailable — crawling allowed (warning)", flush=True)
             self._robots[host] = rules
         path = parts.path or "/"
         return any(path.startswith(rule) for rule in self._robots[host])
 
-    # --------------------------------------------------------------- область
+    # --------------------------------------------------------------- scope
 
     @staticmethod
     def _in_scope(seed: str, final_url: str) -> bool:
-        """Финальный URL внутри периметра сида: тот же хост и префикс пути сида.
-        Путь сида "/docs" разрешает "/docs", "/docs/...", но не "/docsx"; корень — весь хост."""
+        """Final URL inside the seed's perimeter: same host and seed path prefix.
+        Seed path "/docs" allows "/docs", "/docs/...", but not "/docsx"; root — the whole host."""
         s = urllib.parse.urlsplit(seed)
         f = urllib.parse.urlsplit(final_url)
         if f.netloc.lower() != s.netloc.lower():
@@ -173,7 +173,7 @@ class WebPagesSource(Source):
         prefix = s.path.rstrip("/")
         return not prefix or f.path == prefix or f.path.startswith(prefix + "/")
 
-    # ------------------------------------------------------------ извлечение
+    # ------------------------------------------------------------ extraction
 
     @staticmethod
     def _title(trafilatura, body: bytes) -> str:
@@ -190,9 +190,9 @@ class WebPagesSource(Source):
         return " ".join(title.split())
 
     def _process_seed(self, seed: str, trafilatura) -> str:
-        """Обработка одного сида; возвращает категорию: ok|empty|robots|gone|error."""
+        """Process one seed; returns a category: ok|empty|robots|gone|error."""
         if self._robots_disallow(seed):
-            print(f"[web:{self.slug}] {seed}: robots.txt запретил, пропуск", flush=True)
+            print(f"[web:{self.slug}] {seed}: robots.txt disallowed, skipping", flush=True)
             return "robots"
         try:
             status, final_url, body = self._get(seed)
@@ -201,23 +201,23 @@ class WebPagesSource(Source):
             print(f"[web:{self.slug}] {seed}: {e}", flush=True)
             return "error"
         if status in GONE_STATUS:
-            print(f"[web:{self.slug}] {seed}: HTTP {status} — страница удалена, точки будут сняты", flush=True)
+            print(f"[web:{self.slug}] {seed}: HTTP {status} — page removed, points will be removed", flush=True)
             return "gone"
         if status != 200:
-            # 401/403 (неверные креды) и прочие коды — временные: prune цикла блокируется
+            # 401/403 (wrong credentials) and other codes — temporary: the cycle's prune is blocked
             self._errors.append(f"{seed}: HTTP {status}")
-            print(f"[web:{self.slug}] {seed}: HTTP {status} — временная ошибка", flush=True)
+            print(f"[web:{self.slug}] {seed}: HTTP {status} — temporary error", flush=True)
             return "error"
         if not self._in_scope(seed, final_url):
-            # редирект увёл за периметр белого списка: не индексируем и не снимаем старые точки
+            # a redirect took it outside the whitelist perimeter: we neither index nor remove old points
             f = urllib.parse.urlsplit(final_url)
-            self._errors.append(f"{seed}: редирект вне белого списка ({f.netloc}{f.path})")
-            print(f"[web:{self.slug}] {seed}: редирект вне белого списка ({f.netloc}{f.path}), пропуск", flush=True)
+            self._errors.append(f"{seed}: redirect outside whitelist ({f.netloc}{f.path})")
+            print(f"[web:{self.slug}] {seed}: redirect outside whitelist ({f.netloc}{f.path}), skipping", flush=True)
             return "error"
         extracted = (trafilatura.extract(body, url=final_url) or "").strip()
         if len(extracted) < self.min_chars:
-            # анти-цель коннектора: SPA-оболочки и админ-панели отдают пустой wrapper
-            print(f"[web:{self.slug}] {final_url}: пустая страница (вероятно SPA-оболочка), пропуск", flush=True)
+            # the connector's anti-goal: SPA shells and admin panels return an empty wrapper
+            print(f"[web:{self.slug}] {final_url}: empty page (probably an SPA shell), skipping", flush=True)
             return "empty"
         title = self._title(trafilatura, body)
         page = urllib.parse.urlsplit(final_url)
@@ -240,14 +240,14 @@ class WebPagesSource(Source):
     # ------------------------------------------------------------------ sync
 
     def sync(self) -> None:
-        # ЛЕНИВЫЙ импорт: пакет sources импортируется на старте индексатора, и
-        # отсутствующая trafilatura не должна ронять весь индексатор — источник
-        # деградирует мягко (app.py ловит исключение sync() и пропускает цикл).
+        # LAZY import: the sources package is imported at indexer startup, and
+        # missing trafilatura must not crash the whole indexer — the source
+        # degrades softly (app.py catches the sync() exception and skips the cycle).
         try:
             import trafilatura
         except ImportError:
             raise RuntimeError(
-                "trafilatura не установлен — источник web пропускается (отдельный слой образа, см. indexer/Dockerfile)"
+                "trafilatura is not installed — web source skipped (separate image layer, see indexer/Dockerfile)"
             ) from None
         self._docs = []
         self._errors = []
@@ -256,25 +256,25 @@ class WebPagesSource(Source):
         for seed in self.seeds:
             counts[self._process_seed(seed, trafilatura)] += 1
         print(
-            f"[web:{self.slug}] загружено {counts['ok']}, пустых {counts['empty']}, "
-            f"robots {counts['robots']}, удалённых {counts['gone']}, ошибок {counts['error']}",
+            f"[web:{self.slug}] fetched {counts['ok']}, empty {counts['empty']}, "
+            f"robots {counts['robots']}, removed {counts['gone']}, errors {counts['error']}",
             flush=True,
         )
 
     def documents(self) -> Iterator[Doc]:
         yield from self._docs
         if self._errors:
-            # временные сбои блокируют prune цикла (app.py: complete=False), поэтому
-            # 5xx или протухшие креды не снимают уже проиндексированные страницы.
-            # 404/410 ошибками не считаются: их страницы намеренно не отдаются.
+            # temporary failures block the cycle's prune (app.py: complete=False), so
+            # 5xx or expired credentials do not remove already indexed pages.
+            # 404/410 are not counted as errors: their pages are intentionally not returned.
             preview = "; ".join(self._errors[:10])
-            more = f"; и ещё {len(self._errors) - 10}" if len(self._errors) > 10 else ""
-            raise RuntimeError(f"web: {len(self._errors)} стр. с временными ошибками: {preview}{more}")
+            more = f"; and {len(self._errors) - 10} more" if len(self._errors) > 10 else ""
+            raise RuntimeError(f"web: {len(self._errors)} pages with temporary errors: {preview}{more}")
 
 
 @register_source("web")
 def create(env: dict) -> WebPagesSource | None:
-    """Гейт: нет RAG_WEB_URLS — источника нет."""
+    """Gate: no RAG_WEB_URLS — no source."""
     urls = [u.strip() for u in (env.get("RAG_WEB_URLS") or "").split(",") if u.strip()]
     if not urls:
         return None
@@ -284,5 +284,5 @@ def create(env: dict) -> WebPagesSource | None:
     try:
         min_chars = int((env.get("RAG_WEB_MIN_CHARS") or "").strip() or 200)
     except ValueError:
-        pass  # мусорное значение — дефолт
+        pass  # junk value — default
     return WebPagesSource(urls, user, password, min_chars)

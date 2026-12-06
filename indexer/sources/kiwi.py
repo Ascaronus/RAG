@@ -1,20 +1,20 @@
-"""Коннектор Kiwi TCMS (tcms.example.com, 17.2) — чтение TestCase и TestRun.
+"""Kiwi TCMS connector (tcms.example.com, 17.2) — reads TestCase and TestRun.
 
-Транспорт: JSON-RPC 2.0 на POST /json-rpc/ (эталон поведения — qa/tcms.py в
-your-org/qa-automation, их qa.config не копируем, requests не тянем —
-только urllib + http.cookiejar).
+Transport: JSON-RPC 2.0 via POST /json-rpc/ (behavioral reference — qa/tcms.py in
+your-org/qa-automation; we do not copy their qa.config, do not pull in requests —
+only urllib + http.cookiejar).
 
-Особенности 17.2, проверенные на живом инстансе:
-- авторизация только вызовом Auth.login(user, password); дальше Django держит
-  сессионную cookie (CookieJar). Basic auth инстанс не принимает; неавторизованный
-  вызов -> ошибка -32098 Authentication failed;
-- params — позиционный список; именованные параметры отклоняются с -32602;
-- методов TestCaseRun.* и TestRun.store_* нет (-32601), исполнения читают через
+Quirks of 17.2, verified on the live instance:
+- authorization only via the Auth.login(user, password) call; after that Django holds
+  a session cookie (CookieJar). The instance does not accept Basic auth; an unauthenticated
+  call -> error -32098 Authentication failed;
+- params — a positional list; named parameters are rejected with -32602;
+- there are no TestCaseRun.* and TestRun.store_* methods (-32601), executions are read via
   TestExecution.filter/get;
-- Cloudflare-tunnel обрывается 502/503/504 — ретраи только read-методов.
+- the Cloudflare tunnel drops with 502/503/504 — retries only for read methods.
 
-env: KIWI_URL (по умолчанию https://tcms.example.com), KIWI_USER, KIWI_PASSWORD.
-Без user/password источник не создаётся. Пароль в логи и исключения не попадает.
+env: KIWI_URL (default https://tcms.example.com), KIWI_USER, KIWI_PASSWORD.
+Without user/password the source is not created. The password never enters logs or exceptions.
 """
 import json
 import time
@@ -29,18 +29,18 @@ from .registry import register_source
 
 DEFAULT_URL = "https://tcms.example.com"
 REQUEST_TIMEOUT = 30
-MAX_DOC_CHARS = 40000   # защита от раздутого state.json: текст сверх — не храним
+MAX_DOC_CHARS = 40000   # protection against a bloated state.json: text beyond this — not stored
 
 AUTH_REQUIRED_CODE = -32098
 METHOD_NOT_FOUND_CODE = -32601
-READ_SUFFIXES = (".filter", ".get")   # только их можно повторять
+READ_SUFFIXES = (".filter", ".get")   # only these can be retried
 ATTEMPTS_FOR_READS = 3
 RETRY_BACKOFF_SECONDS = (1.0, 3.0)
-RETRYABLE_STATUS = (502, 503, 504)   # оборванный Cloudflare-tunnel
+RETRYABLE_STATUS = (502, 503, 504)   # dropped Cloudflare tunnel
 
 
 class KiwiRpcError(RuntimeError):
-    """Ошибка RPC: транспорт, HTTP или error в ответе JSON-RPC."""
+    """RPC error: transport, HTTP, or error in the JSON-RPC response."""
 
     def __init__(self, message: str, code: int | None = None):
         super().__init__(message)
@@ -50,8 +50,8 @@ class KiwiRpcError(RuntimeError):
 class KiwiSource(Source):
     name = "kiwi"
     kind = "testcase"
-    # один источник отдаёт документы двух kind-ов; индексатору нужен один state-ключ,
-    # поэтому files хранит TestCase под "TC-<id>" и TestRun под "TR-<id>"
+    # one source yields documents of two kinds; the indexer needs one state key,
+    # so files store TestCase under "TC-<id>" and TestRun under "TR-<id>"
     multi_kind = True
 
     def __init__(self, base_url: str, user: str, password: str):
@@ -59,7 +59,7 @@ class KiwiSource(Source):
         self.host = urllib.parse.urlparse(self.base).netloc
         self.slug = self.host
         self.user = user
-        self.password = password  # только в памяти; в логи/исключения не попадает
+        self.password = password  # memory only; never enters logs/exceptions
         self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
         self._request_id = 0
         self._logged_in = False
@@ -75,8 +75,8 @@ class KiwiSource(Source):
             "jsonrpc": "2.0",
             "id": self._request_id,
             "method": method,
-            # id обязателен: без него TCMS считает запрос уведомлением и
-            # отвечает 204 с пустым телом; params — позиционный список
+            # id is required: without it TCMS treats the request as a notification and
+            # responds 204 with an empty body; params — a positional list
             "params": params,
         }
         req = urllib.request.Request(
@@ -92,27 +92,27 @@ class KiwiSource(Source):
         except urllib.error.HTTPError as e:
             if e.code in RETRYABLE_STATUS:
                 raise KiwiRpcError(f"Kiwi {method}: HTTP {e.code} (gateway)") from None
-            # тело Kiwi может содержать echo параметров — печатаем только код
+            # Kiwi's body may contain an echo of the params — we print only the code
             raise KiwiRpcError(f"Kiwi {method}: HTTP {e.code}") from None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise KiwiRpcError(f"Kiwi {method}: {getattr(e, 'reason', e)}") from None
         if status == 204:
-            raise KiwiRpcError(f"Kiwi {method}: 204 без тела")
+            raise KiwiRpcError(f"Kiwi {method}: 204 without body")
         try:
             data = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
-            raise KiwiRpcError(f"Kiwi {method}: ответ не JSON (len={len(raw)})") from None
+            raise KiwiRpcError(f"Kiwi {method}: response is not JSON (len={len(raw)})") from None
         error = data.get("error")
         if error:
             code = error.get("code")
-            raise KiwiRpcError(f"Kiwi {method}: {error.get('message') or 'без описания'}", code)
+            raise KiwiRpcError(f"Kiwi {method}: {error.get('message') or 'no description'}", code)
         return data.get("result")
 
     def call(self, method: str, *params: Any) -> Any:
-        """Позиционный вызов RPC-метода.
+        """Positional call of an RPC method.
 
-        При -32098 (сессионная cookie протухла) перелогинимся один раз и повторяем
-        вызов; read-методы дополнительно ретраются после gateway-ошибок tunnel'а.
+        On -32098 (the session cookie has expired) we re-login once and retry
+        the call; read methods are additionally retried after tunnel gateway errors.
         """
         if not self._logged_in and method != "Auth.login":
             self.login()
@@ -132,32 +132,32 @@ class KiwiSource(Source):
                 if e.code is not None or attempt >= attempts:
                     raise
                 delay = RETRY_BACKOFF_SECONDS[min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
-                print(f"[kiwi:{self.slug}] {e} — повтор {attempt + 1}/{attempts} через {delay:.0f} c", flush=True)
+                print(f"[kiwi:{self.slug}] {e} — retry {attempt + 1}/{attempts} in {delay:.0f}s", flush=True)
                 time.sleep(delay)
 
     def rows(self, model: str, query: dict | None = None) -> list[dict]:
-        """<Model>.filter списком; пустой query обязателен — это {}."""
+        """<Model>.filter as a list; an empty query is required — it is {}."""
         return self.call(f"{model}.filter", query or {}) or []
 
     def login(self) -> None:
-        """Auth.login — токен в ответе не нужен, важна сессионная cookie."""
+        """Auth.login — the token in the response is not needed, the session cookie matters."""
         self._round_trip("Auth.login", [self.user, self.password])
         self._logged_in = True
 
     # ------------------------------------------------------------- sync
 
     def sync(self) -> None:
-        """Справочники + TestCase + TestRun. Один набор запросов на цикл."""
-        # справочники id -> name для space/meta; дёргаются редко и они маленькие
+        """Lookups + TestCase + TestRun. One set of requests per cycle."""
+        # id -> name lookups for space/meta; rarely called and small
         for model in ("Product", "Category", "Priority", "TestPlan", "Build", "TestExecutionStatus"):
             try:
                 self._lookup[model] = {r["id"]: r.get("name", "") for r in self.rows(model) if isinstance(r, dict)}
             except KiwiRpcError as e:
-                print(f"[kiwi:{self.slug}] справочник {model}: {e}", flush=True)
+                print(f"[kiwi:{self.slug}] lookup {model}: {e}", flush=True)
                 self._lookup[model] = {}
         self._cases = [r for r in self.rows("TestCase") if isinstance(r, dict)]
         self._runs = [r for r in self.rows("TestRun") if isinstance(r, dict)]
-        print(f"[kiwi:{self.slug}] кейсов {len(self._cases)}, ранов {len(self._runs)}", flush=True)
+        print(f"[kiwi:{self.slug}] cases {len(self._cases)}, runs {len(self._runs)}", flush=True)
 
     # ---------------------------------------------------------- documents
 
@@ -179,14 +179,14 @@ class KiwiSource(Source):
         priority = self._name("Priority", case.get("priority"))
         parts = [
             f"TC-{cid} — {summary}",
-            f"Категория: {category or '—'} | Приоритет: {priority or '—'}",
-            f"Автоматизирован: {'да' if case.get('is_automated') else 'нет'}"
-            f" | Активен: {'да' if case.get('is_active') else 'нет'}"
-            f" | Подтверждён: {'да' if case.get('is_confirmed') else 'нет'}",
+            f"Category: {category or '—'} | Priority: {priority or '—'}",
+            f"Automated: {'yes' if case.get('is_automated') else 'no'}"
+            f" | Active: {'yes' if case.get('is_active') else 'no'}"
+            f" | Confirmed: {'yes' if case.get('is_confirmed') else 'no'}",
         ]
         for label, key in (
-            ("Текст кейса", "text"), ("Скрипт", "script"),
-            ("Подготовка", "setup"), ("Шаги", "action"), ("Ожидаемый результат", "expected"),
+            ("Case text", "text"), ("Script", "script"),
+            ("Setup", "setup"), ("Steps", "action"), ("Expected result", "expected"),
         ):
             value = (case.get(key) or "").strip()
             if value:
@@ -202,7 +202,7 @@ class KiwiSource(Source):
                 "is_automated": case.get("is_automated"),
                 "is_active": case.get("is_active"),
                 "is_confirmed": case.get("is_confirmed"),
-                # в Kiwi 17 поля case_status нет — берём, если инстанс его вернёт
+                # Kiwi 17 has no case_status field — we take it if the instance returns it
                 "case_status": case.get("case_status"),
                 "priority": priority,
                 "category": category,
@@ -218,13 +218,13 @@ class KiwiSource(Source):
         build = self._name("Build", run.get("build"))
         parts = [
             f"TR-{rid} — {summary}",
-            f"План: {plan or '—'} | Сборка: {build or '—'}"
-            f" | Продукт: {self._name('Product', run.get('product')) or '—'}",
+            f"Plan: {plan or '—'} | Build: {build or '—'}"
+            f" | Product: {self._name('Product', run.get('product')) or '—'}",
         ]
         notes = (run.get("notes") or "").strip()
         if notes:
-            parts.append(f"Заметки:\n{notes}")
-        # статусы исполнений: в 17.2 это TestExecution.*, пробуем оба варианта фильтра
+            parts.append(f"Notes:\n{notes}")
+        # execution statuses: in 17.2 these are TestExecution.*, we try both filter variants
         statuses: dict[str, int] = {}
         for query in ({"run": rid}, {"run__id": rid}):
             try:
@@ -234,11 +234,11 @@ class KiwiSource(Source):
                 break
             except KiwiRpcError as e:
                 if e.code in (METHOD_NOT_FOUND_CODE, -32602, -32001):
-                    continue  # попробуем другой вариант фильтра
+                    continue  # try the other filter variant
                 print(f"[kiwi:{self.slug}] TestExecution run={rid}: {e}", flush=True)
                 break
         if statuses:
-            parts.append("Статусы исполнений: " + ", ".join(f"{k}: {v}" for k, v in sorted(statuses.items())))
+            parts.append("Execution statuses: " + ", ".join(f"{k}: {v}" for k, v in sorted(statuses.items())))
         return Doc(
             id=f"TR-{rid}",
             title=summary,
@@ -258,7 +258,7 @@ class KiwiSource(Source):
 
 @register_source("kiwi")
 def create(env: dict) -> KiwiSource | None:
-    """Гейт: нет KIWI_USER или KIWI_PASSWORD — источника нет."""
+    """Gate: no KIWI_USER or KIWI_PASSWORD — no source."""
     user = (env.get("KIWI_USER") or "").strip()
     password = (env.get("KIWI_PASSWORD") or "").strip()
     if not user or not password:

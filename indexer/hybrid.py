@@ -1,87 +1,87 @@
-"""Lexical-канал гибридного поиска: детерминированный BM25-sparse без ML-кода.
+"""Lexical channel of hybrid search: deterministic BM25-sparse without ML code.
 
-Зачем отдельная коллекция (`code_lex`), а не sparse-вектор внутри `code`:
-Qdrant 1.16.0 не позволяет добавить sparse-вектор в уже созданную коллекцию.
-Проверено на стенде (probes/fmt*-probe.sh, коллекции-зонды `probe_fmt`,
+Why a separate collection (`code_lex`) instead of a sparse vector inside `code`:
+Qdrant 1.16.0 does not allow adding a sparse vector to an already created collection.
+Verified on staging (probes/fmt*-probe.sh, probe collections `probe_fmt`,
 `probe_lex`):
 
-- `PUT /collections/code/indexes` с `type: sparse` -> 400;
-- `vectors.create` на существующей коллекции -> 400 `Wrong input: VectorsConfig`;
-- `sparse_vectors` на существующей коллекции -> 409 `Collection already exists`;
-- upsert точки с неизвестным именем вектора -> `Not existing vector name error`.
+- `PUT /collections/code/indexes` with `type: sparse` -> 400;
+- `vectors.create` on an existing collection -> 400 `Wrong input: VectorsConfig`;
+- `sparse_vectors` on an existing collection -> 409 `Collection already exists`;
+- upsert of a point with an unknown vector name -> `Not existing vector name error`.
 
-Поэтому гибрид аддитивный: `code` (dense) не трогаем, lexical-канал живёт в своей
-коллекции с теми же id чанков. Слияние рангов (RRF) считает API: нативный
-`fusion`/`prefetch` на этой сборке не работает (prefetch без top-level query ->
-`Bad request: A query is needed to merge the prefetches`, а с top-level query
-скоры не меняются — проверено probes/fmt3-probe.sh).
+So the hybrid is additive: `code` (dense) is left untouched, the lexical channel lives
+in its own collection with the same chunk ids. Rank fusion (RRF) is computed by the API:
+native `fusion`/`prefetch` does not work on this build (prefetch without a top-level
+query -> `Bad request: A query is needed to merge the prefetches`, and with a top-level
+query scores do not change - verified with probes/fmt3-probe.sh).
 
-Формат запроса в коллекцию с именованным sparse-вектором (проверено на стенде
-probes/lex-probe.sh, ответы Qdrant печатались целиком):
+Request format for a collection with a named sparse vector (verified on staging
+probes/lex-probe.sh, Qdrant responses were printed in full):
 
     POST /collections/code_lex/points/search
       {"vector": {"name": "sparse", "vector": {"indices": [...], "values": [...]}},
        "limit": N, "filter": {...}, "with_payload": [...]}
 
-Варианты `{"vector": {...}, "using": "sparse"}` -> 400 `data did not match any
+Variants `{"vector": {...}, "using": "sparse"}` -> 400 `data did not match any
 variant of untagged enum NamedVectorStruct`; `{"sparse": ...}`, `{"query": ...}`
-в `/points/search` -> 400 `missing field vector`. В `/points/query` большинство
-форм принимается, НО там modifier не применяется: скор = чистое скалярное
-произведение, idf пропадает. Поэтому lexical-канал ходит именно в `/points/search`.
+in `/points/search` -> 400 `missing field vector`. In `/points/query` most forms
+are accepted, BUT the modifier is not applied there: score = pure scalar product,
+idf is lost. So the lexical channel goes to exactly `/points/search`.
 
-Эмпирически подтверждено на этой сборке (probe_lex):
-- `modifier: "idf"` действительно домножает вклад термина: редкий термин (1 точка
-  из 4) даёт 1.204 против 0.105 у частого при одинаковом tf; вклады терминов
-  складываются (0.105 + 1.204 = 1.309);
-- длина документа проходит через значения точки: короткая точка со значением
-  1.571 бьёт длинную со 1.080 (1.618 против 1.112), то есть doc-side BM25 работает;
-- payload-фильтры (в т.ч. `range` по `token_count`) на sparse-поиске работают;
-- конфиг читается как `config.params.sparse_vectors.<name>.modifier` (у sparse-
-  коллекции ключ `sparse_vectors`, а не `vectors`).
+Empirically confirmed on this build (probe_lex):
+- `modifier: "idf"` really does multiply the term contribution: a rare term (1 point
+  out of 4) gives 1.204 vs 0.105 for a frequent one at the same tf; term contributions
+  add up (0.105 + 1.204 = 1.309);
+- document length passes through the point values: a short point with value 1.571
+  beats a long one with 1.080 (1.618 vs 1.112), i.e. doc-side BM25 works;
+- payload filters (incl. `range` on `token_count`) work on sparse search;
+- config is read as `config.params.sparse_vectors.<name>.modifier` (a sparse
+  collection has the `sparse_vectors` key, not `vectors`).
 
-Алгоритм обязан совпадать в индексаторе и в API бит в бит: словарь BM25 строится
-по хэшу термина, поэтому любое расхождение делает lexical-канал мусором. Копия
-модуля в `api/` обязательна (образы строятся раздельно), контроль совпадения —
-probes/lex-check.sh сравнивает md5 двух копий.
+The algorithm must match bit for bit between the indexer and the API: the BM25
+vocabulary is built by term hash, so any divergence makes the lexical channel
+garbage. A copy of the module in `api/` is mandatory (images are built separately),
+consistency is controlled by probes/lex-check.sh comparing the md5 of the two copies.
 """
 import hashlib
 import os
 import re
 
-# ID термина = старшие 8 байт sha256(term) mod 2^31: стабильно между процессами
-# и запусками (в отличие от встроенного hash() Python, который солится).
+# Term ID = top 8 bytes of sha256(term) mod 2^31: stable across processes
+# and runs (unlike Python's built-in hash(), which is salted).
 TERM_ID_MOD = 2 ** 31
 
-# 2+ символа: одиночные буквы и цифры только размывают словарь.
+# 2+ chars: single letters and digits only dilute the vocabulary.
 TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
 
-# Параметры BM25. k1/b — классика; REF_LEN фиксирован, а не считается по корпусу:
-# чанки ограничены окном модели (<=139 токенов), медиана ~98, поэтому опорная
-# длина константа убирает зависимость весов от момента индексации.
+# BM25 parameters. k1/b are classic; REF_LEN is fixed, not computed over the corpus:
+# chunks are bounded by the model window (<=139 tokens), median ~98, so a constant
+# reference length removes the weights' dependence on the indexing moment.
 K1 = 1.2
 B = 0.75
 REF_LEN = 96.0
 
-# Имя sparse-вектора в коллекции code_lex.
+# Name of the sparse vector in the code_lex collection.
 LEX_VECTOR = "sparse"
-# modifier=idf: Qdrant сам домножает вклад термина на его idf по статистике
-# коллекции. Значения в точке — чистая tf-составляющая BM25, значения запроса —
-# единицы. Так idf не нужно считать на API (а значит, не гонять scroll по всему
-# корпусу на 0.4 CPU). На этой сборке допустимы только `none` и `idf`
+# modifier=idf: Qdrant itself multiplies the term contribution by its idf from the
+# collection statistics. Point values are the pure tf component of BM25, query values
+# are ones. So idf does not need to be computed on the API (which means no scroll over
+# the whole corpus on 0.4 CPU). On this build only `none` and `idf` are allowed
 # (`ScoreF` -> 400 unknown variant, probes/lex-probe.sh).
 LEX_MODIFIER = "idf"
 
 
 def tokenize(text: str) -> list[str]:
-    r"""Слова в нижнем регистре (кириллица/латиница/цифры — через \w UNICODE)."""
+    r"""Lowercased words (Cyrillic/Latin/digits via \w UNICODE)."""
     return [t.lower() for t in TOKEN_RE.findall(text)]
 
 
 def terms(text: str) -> list[str]:
-    """Униграммы плюс биграммы смежных слов.
+    """Unigrams plus bigrams of adjacent words.
 
-    Биграммы держат связки вида `test_login` или «оформить заказ»: без них
-    двухсловный запрос распадается на два частотных шума и тащит мусор.
+    Bigrams keep collocations like `test_login` or "place an order": without them
+    a two-word query falls apart into two frequent noise tokens and drags junk in.
     """
     toks = tokenize(text)
     out = list(toks)
@@ -95,7 +95,7 @@ def term_id(term: str) -> int:
 
 
 def tf_map(text: str) -> dict[int, int]:
-    """Текст -> {id термина: частота}. Порядок не важен, значения >= 1."""
+    """Text -> {term id: frequency}. Order does not matter, values >= 1."""
     counts: dict[int, int] = {}
     for t in terms(text):
         tid = term_id(t)
@@ -104,11 +104,11 @@ def tf_map(text: str) -> dict[int, int]:
 
 
 def doc_vector(text: str) -> dict:
-    """BM25 tf-составляющая документа в формате sparse-вектора Qdrant.
+    """BM25 tf component of the document in Qdrant sparse vector format.
 
-    Значение = tf*(k1+1)/(tf + k1*(1-b+b*dl/REF_LEN)). Длина документа входит
-    через значения точки, поэтому удлинённые чанки не выигрывают lexical-канал
-    просто за счёт объёма (проверено probes/lex-probe.sh).
+    Value = tf*(k1+1)/(tf + k1*(1-b+b*dl/REF_LEN)). Document length enters through
+    the point values, so lengthened chunks do not win the lexical channel just by
+    volume (verified with probes/lex-probe.sh).
     """
     tf = tf_map(text)
     if not tf:
@@ -123,11 +123,11 @@ def doc_vector(text: str) -> dict:
 
 
 def query_vector(text: str) -> dict:
-    """Запрос -> sparse-вектор с единичными весами.
+    """Query -> sparse vector with unit weights.
 
-    Единичные веса, а не tf запроса: idf (idf-модификатор коллекции) и tf
-    документа уже учитываются, а повтор слова в запросе не должен удваивать
-    вклад в скор.
+    Unit weights, not the query tf: idf (the collection idf modifier) and document
+    tf are already accounted for, and a repeated word in the query should not double
+    its contribution to the score.
     """
     tf = tf_map(text)
     if not tf:
@@ -136,22 +136,22 @@ def query_vector(text: str) -> dict:
 
 
 def lex_collection_body() -> dict:
-    """Тело PUT /collections для lexical-коллекции (sparse, modifier=idf)."""
+    """PUT /collections body for the lexical collection (sparse, modifier=idf)."""
     return {"sparse_vectors": {LEX_VECTOR: {"modifier": LEX_MODIFIER}}}
 
 
 def lex_sparse(name: str, vec: dict) -> dict:
-    """Именованный sparse-вектор в форме, которую принимает /points/search.
+    """Named sparse vector in the form /points/search accepts.
 
-    `{"vector": vec, "using": name}` эта сборка отвергает (NamedVectorStruct), а
-    /points/query игнорирует modifier=idf — поэтому только именованная структура.
+    `{"vector": vec, "using": name}` is rejected by this build (NamedVectorStruct),
+    and /points/query ignores modifier=idf - so only the named structure works.
     """
     return {"name": name, "vector": vec}
 
 
 def lex_search_body(name: str, vec: dict, limit: int, flt: dict | None = None,
                     with_payload=True) -> dict:
-    """Готовое тело POST /collections/<lex>/points/search."""
+    """Ready body for POST /collections/<lex>/points/search."""
     body = {"vector": lex_sparse(name, vec), "limit": limit}
     if flt:
         body["filter"] = flt
@@ -161,10 +161,10 @@ def lex_search_body(name: str, vec: dict, limit: int, flt: dict | None = None,
 
 
 def lex_sparse_params(info: dict) -> dict:
-    """Из GET /collections/<name> -> конфиг sparse-векторов ({} если их нет).
+    """From GET /collections/<name> -> sparse vectors config ({} if there are none).
 
-    У sparse-коллекции Qdrant кладёт конфиг в `config.params.sparse_vectors`,
-    а не в `vectors` (проверено probes/lex-probe.sh).
+    Qdrant puts the config of a sparse collection in `config.params.sparse_vectors`,
+    not in `vectors` (verified with probes/lex-probe.sh).
     """
     params = ((info.get("result") or info).get("config", {})
               .get("params", {})) or {}
@@ -173,22 +173,22 @@ def lex_sparse_params(info: dict) -> dict:
 
 def rrf_scores(dense_ids: list[str], lex_ids: list[str], k: int | tuple[int, int] = 60,
                weights: tuple[float, float] = (1.0, 1.0)) -> dict:
-    """Reciprocal Rank Fusion: {id: sum w/(k+rank) по каналам}.
+    """Reciprocal Rank Fusion: {id: sum w/(k+rank) over the channels}.
 
-    Ранг (место в выдаче), а не скор: у dense-косинуса и BM25 разные шкалы,
-    суммировать их нельзя, а ранги сопоставимы. k гасит разницу в топ-рангах.
+    Rank (place in the results), not score: dense cosine and BM25 use different
+    scales and cannot be summed, but ranks are comparable. k damps the top-rank gap.
 
-    weights = (dense, lex). Без веса lexical-канал затапливает dense: его hit
-    ранга 1 (1/61 = 0.0164) обходит dense ранга 4 (1/64 = 0.0156), и чистый
-    dense-топ вытесняется из выдачи — замерено golden set (regress G-01, G-06,
-    G-24 при mrr 0.272 -> 0.223). Вес <1 делает lex дополнением: он поднимает
-    документы, которые dense тоже увидел, и остаётся ниже dense-хвоста для
-    чисто лексических находок.
+    weights = (dense, lex). Without a weight the lexical channel floods dense: its
+    rank-1 hit (1/61 = 0.0164) beats a dense rank-4 (1/64 = 0.0156), and the pure
+    dense top is pushed out of the results - measured on the golden set (regress
+    G-01, G-06, G-24 at mrr 0.272 -> 0.223). A weight <1 makes lex a complement:
+    it boosts documents dense also saw and stays below the dense tail for purely
+    lexical finds.
 
-    k принимает и пару (k_dense, k_lex): каналы по-разному выглядят у топ-ранга,
-    и малая константа у dense (20 вместо 60) поднимает вес dense-топа над
-    лексическим голосом. Замер на golden set при wlex=2.0: mrr@5 0.382 -> 0.408
-    только за счёт k_dense=20 при k_lex=60.
+    k also accepts a pair (k_dense, k_lex): the channels look different near the top
+    rank, and a small constant for dense (20 instead of 60) lifts the dense top above
+    the lexical vote. Golden set measurement at wlex=2.0: mrr@5 0.382 -> 0.408
+    purely due to k_dense=20 at k_lex=60.
     """
     ks = (k, k) if isinstance(k, int) else (k[0], k[1])
     out: dict[str, float] = {}
@@ -201,37 +201,37 @@ def rrf_scores(dense_ids: list[str], lex_ids: list[str], k: int | tuple[int, int
 
 
 # ---------------------------------------------------------------------------
-# Бонус за совпадение пути/заголовка документа с запросом (шаг после RRF).
+# Bonus for a match between the document path/title and the query (step after RRF).
 #
-# Почему отдельный шаг: BM25 строится по тексту чанка, путь файла в code_lex не
-# индексируется. Когда запрос называет модуль («пароль», «заказ», «login»),
-# файлы этого модуля релевантнее чужого текста со похожей фразой, и dense этого
-# не видит: 17 из 21 промаха golden set — ожидаемый файл есть в выборке, но на
-# 9..68 месте dense, а в топ-5 сидит чужой файл.
+# Why a separate step: BM25 is built over the chunk text, the file path is not
+# indexed in code_lex. When the query names a module ("password", "order",
+# "login"), files of that module are more relevant than foreign text with a similar
+# phrase, and dense does not see it: 17 of 21 golden set misses have the expected
+# file in the sample, but at dense rank 9..68, while a foreign file sits in top-5.
 #
-# Формула — множитель к score, а не прибавка: прибавка сравнивается с
-# RRF-скором, который сам падает как 1/rank, и на хвостах выборки любая
-# константа становится всесильной. Множитель ограничен сверху (cap): pb=2.0 без
-# потолка дал +12 кейсов, но и −5 регрессов — совпадение по пути перекрывало
-# честное dense-попадание ранга 1..5. С cap=1.0 и порогом в 2 совпадения
-# выигрыш сохраняется, регрессов нет (mrr@5 0.246 -> 0.408, hit@5 0.417 -> 0.583).
+# The formula is a multiplier on score, not an addition: an addition is compared
+# with the RRF score, which itself falls as 1/rank, and in the sample tails any
+# constant becomes all-powerful. The multiplier is capped: pb=2.0 without a cap
+# gave +12 cases, but also -5 regressions - a path match overrode honest dense
+# hits at rank 1..5. With cap=1.0 and a threshold of 2 matches the gain is kept,
+# no regressions (mrr@5 0.246 -> 0.408, hit@5 0.417 -> 0.583).
 # ---------------------------------------------------------------------------
 
-# Термин короче 3 символов — шум: api, db, ru есть в пути почти каждого файла.
+# A term shorter than 3 chars is noise: api, db, ru are in almost every path.
 PATH_TERM_MIN_LEN = 3
 
-# Из заголовка берётся не больше N терминов: у youtrack/kiwi title — длинный
-# текст, его хвост раздувает пересечение с запросом.
+# Take no more than N terms from the title: youtrack/kiwi title is a long text,
+# its tail inflates the intersection with the query.
 PATH_TITLE_TERMS = 12
 
-# `\w` не разбивает подчёркивание: путь `qa/rate_limit.py` даёт один термин
-# `rate_limit`, и запрос «rate limit login attempts» в него не попадает (кейс
-# G-03). Режим 1 (по умолчанию) дополнительно разбирает snake_case и camelCase;
-# режим 0 оставляет прежнее поведение.
+# `\w` does not split on underscore: the path `qa/rate_limit.py` gives one term
+# `rate_limit`, and the query "rate limit login attempts" does not hit it (case
+# G-03). Mode 1 (default) additionally splits snake_case and camelCase;
+# mode 0 keeps the previous behavior.
 PATH_TOKEN_MODE = int(os.environ.get("RAG_PATH_TOKENS", "1"))
 
-# Расширения файлов признаком модуля не являются: py/ts/md есть у каждого
-# второго файла, и совпадение по ним только портит порядок.
+# File extensions are not a module signal: py/ts/md are in every second file,
+# and matching on them only hurts the ranking.
 PATH_EXT_STOP = {
     "py", "pyc", "pyo", "pyw", "tsx", "jsx", "mjs", "cjs", "json", "md",
     "yml", "yaml", "toml", "sql", "sh", "ps1", "html", "css", "scss",
@@ -241,12 +241,12 @@ PATH_EXT_STOP = {
 PATH_EXT_STOP_ON = os.environ.get("RAG_PATH_EXT_STOP", "1") != "0"
 
 PATH_SEP_RE = re.compile(r"[^0-9A-Za-z\u0400-\u04FF]+")
-# Границы camelCase: loginRateLimit -> login, Rate, Limit (и HTTPResponse -> HTTP, Response).
+# camelCase boundaries: loginRateLimit -> login, Rate, Limit (HTTPResponse -> HTTP, Response).
 CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 def tokenize_path(text: str) -> list[str]:
-    """Термины пути: целые фрагменты плюс разбор `_` и camelCase."""
+    """Path terms: whole fragments plus `_` and camelCase splitting."""
     if not PATH_TOKEN_MODE:
         return tokenize(text or "")
     out: list[str] = []
@@ -260,11 +260,11 @@ def tokenize_path(text: str) -> list[str]:
 
 
 def path_terms(path: str, title: str = "", use_title: bool = True) -> set:
-    """Термины пути (плюс заголовка), по которым судят принадлежность модулю.
+    """Path terms (plus title) used to judge membership in a module.
 
-    Title участвует, потому что у youtrack/kiwi путь — только идентификатор
-    (TB-11), а смысл задачи живёт в заголовке. Замер: с title средний mrr@5
-    по сетке конфигураций 0.283 -> 0.352.
+    Title participates because for youtrack/kiwi the path is only an identifier
+    (TB-11), and the task meaning lives in the title. Measured: with title the
+    average mrr@5 over the configuration grid is 0.283 -> 0.352.
     """
     toks = tokenize_path(path or "")
     if use_title:
@@ -277,11 +277,11 @@ def path_terms(path: str, title: str = "", use_title: bool = True) -> set:
 def path_bonus(score: float, query_terms: set, path: str, title: str = "",
                weight: float = 1.0, cap: float = 1.0, min_terms: int = 2,
                use_title: bool = True) -> tuple[float, float]:
-    """Множитель релевантности за совпадения пути с запросом -> (score, boost).
+    """Relevance multiplier for path matches with the query -> (score, boost).
 
-    Порог min_terms отсекает одиночные совпадения: одно короткое слово вида
-    «test» есть у десятков файлов и только портит порядок (замер: min_terms=2
-    против 1 поднимает средний mrr@5 0.303 -> 0.330).
+    The min_terms threshold cuts single matches: one short word like "test" is
+    in dozens of files and only hurts the ranking (measured: min_terms=2 vs 1
+    lifts the average mrr@5 from 0.303 to 0.330).
     """
     if weight <= 0 or not query_terms:
         return score, 1.0

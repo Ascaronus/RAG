@@ -1,19 +1,19 @@
-"""Реестр внешних источников.
+"""The registry of external sources.
 
-Гейт простой: нет кредов в env — фабрика возвращает None, источника в этом цикле
-просто нет, стек не падает. Индексатор вызывает `create_source(name, os.environ)`
-для каждого зарегистрированного имени.
+The gate is simple: no credentials in env — the factory returns None, the source
+simply does not exist in this cycle, the stack does not fall. The indexer calls
+`create_source(name, os.environ)` for each registered name.
 """
 from typing import Callable
 
 from .base import Source
 
-# name -> фабрика(env) -> Source | None
+# name -> factory(env) -> Source | None
 _REGISTRY: dict[str, Callable[[dict], Source | None]] = {}
 
 
 def register_source(name: str):
-    """Декоратор фабрики источника: @register_source("youtrack")."""
+    """Source factory decorator: @register_source("youtrack")."""
     def deco(factory: Callable[[dict], "Source | None"]):
         _REGISTRY[name] = factory
         return factory
@@ -21,7 +21,7 @@ def register_source(name: str):
 
 
 def create_source(name: str, env: dict) -> "Source | None":
-    """Создать источник по имени; None — если имя неизвестно или env не задан."""
+    """Create a source by name; None — if the name is unknown or env is not set."""
     factory = _REGISTRY.get(name)
     if factory is None:
         return None
@@ -29,5 +29,5 @@ def create_source(name: str, env: dict) -> "Source | None":
 
 
 def source_names() -> list[str]:
-    """Имена всех зарегистрированных источников (порядок регистрации)."""
+    """Names of all registered sources (registration order)."""
     return list(_REGISTRY)

@@ -1,21 +1,21 @@
 name: tamir-rag
 
-# Контракт ресурсов: не более 2.5 CPU суммой и не более 10 GiB RAM суммой
+# Resource contract: no more than 2.5 CPU total and no more than 10 GiB RAM total
 # (qdrant 2048 + indexer 4096 + api 3584 + mcp 512 = 10240 MiB).
 # qdrant 0.8 + api 0.5 + indexer 1.0 + mcp 0.2 = 2.5 CPU
-# Потолки подняты 06.12.2026 (прежний контракт: 2.2 CPU / 7680 MiB) под замер
-# альтернативной модели эмбеддингов; сама модель по итогам свипа не менялась.
-# Индексатор поднят с 0.3 до 0.8: замер на стенде показал, что он единственный
-# упирался в квоту (0.30/0.30 ядра, 100 throttling-периодов за 10 с, полная
-# переиндекс ~1100 чанков шла 23 мин). Остальные контейнеры используют
-# 0.01-0.23% при нулевом троттлинге, поэтому их потолки снижены без потерь.
+# Ceilings raised on 06.12.2026 (previous contract: 2.2 CPU / 7680 MiB) for a measurement
+# of an alternative embedding model; the model itself was not changed after the sweep.
+# The indexer was raised from 0.3 to 0.8: a staging measurement showed it was the only one
+# hitting the quota (0.30/0.30 cores, 100 throttling periods per 10 s, a full
+# re-index of ~1100 chunks took 23 min). The other containers use
+# 0.01-0.23% with zero throttling, so their ceilings were lowered without loss.
 services:
   qdrant:
     image: qdrant/qdrant:v1.16.0
     container_name: rag-qdrant
     restart: unless-stopped
-    # Порт наружу не публикуется: Qdrant доступен только внутри tamir-rag-net.
-    # Для отладки: docker exec rag-qdrant ... или временный проброс.
+    # The port is not exposed: Qdrant is only accessible inside tamir-rag-net.
+    # For debugging: docker exec rag-qdrant ... or a temporary port-forward.
     environment:
       QDRANT__service__api_key: ${QDRANT_API_KEY}
       QDRANT__service__api_key_header_name: api-key
@@ -41,10 +41,10 @@ services:
     env_file: .env
     environment:
       OMP_NUM_THREADS: "1"
-      # fastembed>=0.8 по умолчанию кладёт модель в /tmp/fastembed_cache; без этой
-      # переменной volume-кэш бесполезен и модель скачивается при каждом recreate
+      # fastembed>=0.8 puts the model in /tmp/fastembed_cache by default; without this
+      # variable the volume cache is useless and the model is downloaded on every recreate
       FASTEMBED_CACHE_PATH: /root/.cache/fastembed
-      # внешние источники (этап 4): значения только из .env; пусто — источник отключён
+      # external sources (stage 4): values only from .env; empty — source disabled
       YOUTRACK_URL: ${YOUTRACK_URL:-}
       YOUTRACK_TOKEN: ${YOUTRACK_TOKEN:-}
       YOUTRACK_PROJECT: ${YOUTRACK_PROJECT:-}
@@ -52,14 +52,14 @@ services:
       KIWI_URL: ${KIWI_URL:-}
       KIWI_USER: ${KIWI_USER:-}
       KIWI_PASSWORD: ${KIWI_PASSWORD:-}
-      # веб-коннектор: белый список URL и опциональный Basic-auth; пусто — источник отключён
+      # web connector: URL whitelist and optional Basic-auth; empty — source disabled
       RAG_WEB_URLS: ${RAG_WEB_URLS:-}
       RAG_WEB_USER: ${RAG_WEB_USER:-}
       RAG_WEB_PASSWORD: ${RAG_WEB_PASSWORD:-}
       RAG_WEB_MIN_CHARS: ${RAG_WEB_MIN_CHARS:-200}
     volumes:
       - rag-embed-cache:/root/.cache/fastembed
-      # клоны репозиториев и state.json переживают пересоздание контейнера
+      # repo clones and state.json survive container recreation
       - rag-repos:/repos
     networks: [tamir-rag-net]
     depends_on:
@@ -76,7 +76,7 @@ services:
     container_name: rag-api
     restart: unless-stopped
     ports:
-      # только loopback хоста: доступ из LAN — через SSH-туннель или Tailscale
+      # host loopback only: access from the LAN — via SSH tunnel or Tailscale
       - "127.0.0.1:8080:8080"
     env_file: .env
     environment:
@@ -84,7 +84,7 @@ services:
       FASTEMBED_CACHE_PATH: /root/.cache/fastembed
     volumes:
       - rag-embed-cache:/root/.cache/fastembed
-      - rag-repos:/repos:ro  # per-source статистика в /status
+      - rag-repos:/repos:ro  # per-source stats in /status
     networks: [tamir-rag-net]
     depends_on:
       qdrant:
@@ -100,8 +100,8 @@ services:
     container_name: rag-mcp
     restart: unless-stopped
     ports:
-      # публикация на адрес из RAG_BIND_IP (например Tailscale IP стенда);
-      # без переменной — только loopback
+      # publish on the address from RAG_BIND_IP (e.g. the staging Tailscale IP);
+      # without the variable — loopback only
       - "${RAG_BIND_IP:-127.0.0.1}:8081:8081"
     env_file: .env
     networks: [tamir-rag-net]

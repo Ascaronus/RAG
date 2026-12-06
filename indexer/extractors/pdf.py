@@ -1,8 +1,8 @@
-"""Извлечение текста из PDF: pypdf -> текст постранично.
+"""Text extraction from PDF: pypdf -> text page by page.
 
-Импорт pypdf — ЛЕНИВЫЙ: его отсутствие не роняет индексатор (ExtractorUnavailable,
-отдельный слой образа, см. indexer/Dockerfile). Суммарный текст короче MIN_CHARS —
-детерминированный пропуск (NoTextLayer): OCR вне объёма задачи TB-49.
+The pypdf import is LAZY: its absence does not crash the indexer (ExtractorUnavailable,
+a separate image layer, see indexer/Dockerfile). The total text is shorter than MIN_CHARS —
+a deterministic skip (NoTextLayer): OCR is out of scope for task TB-49.
 """
 import io
 
@@ -10,30 +10,30 @@ from . import MIN_CHARS, ExtractorError, ExtractorUnavailable, NoTextLayer
 
 
 def extract_pdf(body: bytes) -> str:
-    """Байты PDF -> склеенный текст всех страниц (разделитель — пустая строка).
+    """PDF bytes -> concatenated text of all pages (separator is a blank line).
 
-    Исключения:
-        ExtractorUnavailable — pypdf не установлен;
-        ExtractorError       — PDF зашифрован или битый (нечитаемый);
-        NoTextLayer          — суммарный текст короче MIN_CHARS (скан без текстового слоя).
+    Exceptions:
+        ExtractorUnavailable — pypdf is not installed;
+        ExtractorError       — the PDF is encrypted or corrupt (unreadable);
+        NoTextLayer          — the total text is shorter than MIN_CHARS (a scan without a text layer).
     """
     try:
         from pypdf import PdfReader
     except ImportError:
         raise ExtractorUnavailable(
-            "pypdf не установлен — отдельный слой образа, см. indexer/Dockerfile"
+            "pypdf is not installed — a separate image layer, see indexer/Dockerfile"
         ) from None
     try:
         reader = PdfReader(io.BytesIO(body))
         if reader.is_encrypted:
-            raise ExtractorError("PDF зашифрован")
+            raise ExtractorError("PDF is encrypted")
         pages = [page.extract_text() or "" for page in reader.pages]
     except ExtractorError:
         raise
     except Exception as e:
-        # Любое исключение библиотеки (PdfReadError, разбор, потоки контента) — файл битый
-        raise ExtractorError(f"PDF нечитаемый: {e}") from None
+        # Any library exception (PdfReadError, parsing, content streams) — the file is corrupt
+        raise ExtractorError(f"PDF unreadable: {e}") from None
     text = "\n\n".join(pages).strip()
     if len(text) < MIN_CHARS:
-        raise NoTextLayer("PDF без текстового слоя (скан) — OCR вне объёма")
+        raise NoTextLayer("PDF without a text layer (scan) — OCR is out of scope")
     return text

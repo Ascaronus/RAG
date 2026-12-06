@@ -1,29 +1,30 @@
-"""Контракт внешнего источника (см. CHANGE-PLAN.md).
+"""The contract of an external source (see CHANGE-PLAN.md).
 
-Источник — это адаптер к внешней системе (YouTrack, Kiwi TCMS): он умеет один раз
-за цикл загрузить данные (`sync`) и отдать готовые документы (`documents`).
-Чанкование, эмбеддинги, upsert и state — на стороне индексатора (`app.py`),
-чтобы все источники шли по одной модели корректности: embed -> upsert -> delete.
+A source is an adapter to an external system (YouTrack, Kiwi TCMS): it can load
+data once per cycle (`sync`) and return ready documents (`documents`).
+Chunking, embeddings, upsert and state are on the indexer side (`app.py`),
+so all sources follow one correctness model: embed -> upsert -> delete.
 """
 from dataclasses import dataclass, field
 import os
 from typing import Iterator
 
-# example.com за Cloudflare, и WAF зоны отдаёт 403 (ошибка 1010) запросам с signature
-# вида `Python-urllib/3.x`. Коннекторы представляются честно — своим именем, —
-# чтобы серверный обход своих же сервисов (curl с этим UA проходит) не резался.
-# Значение можно переопределить через RAG_USER_AGENT (например, под другую зону).
+# example.com is behind Cloudflare, and the zone's WAF returns 403 (error 1010) to requests
+# with a signature like `Python-urllib/3.x`. Connectors present themselves honestly — under
+# their own name — so that server-side browsing of their own services (curl with this UA
+# gets through) is not cut off. The value can be overridden via RAG_USER_AGENT (e.g. for
+# another zone).
 USER_AGENT = (os.environ.get("RAG_USER_AGENT") or "").strip() or \
     "tamir-rag-indexer/1.0 (+retrieval-only; contact: ops@example.com)"
 
 
 @dataclass
 class Doc:
-    """Один документ источника: задача, тест-кейс, тест-ран.
+    """One source document: an issue, a test case, a test run.
 
-    `id` — стабильный идентификатор сущности (`TM-12`, `TC-123`): он же попадает
-    в payload как `path`, он же ключ в state.json. `text` — полный текст, который
-    индексатор порежет чанкером на куски ~6 КБ.
+    `id` is a stable entity identifier (`TM-12`, `TC-123`): it also goes into
+    the payload as `path`, and it is also the key in state.json. `text` is the
+    full text, which the indexer will cut into ~6 KB pieces with the chunker.
     """
     id: str
     title: str
@@ -35,17 +36,17 @@ class Doc:
 
 
 class Source:
-    """Базовый класс коннектора. Никаких внешних зависимостей, только stdlib."""
+    """Base connector class. No external dependencies, stdlib only."""
 
-    name: str = ""   # "youtrack" | "kiwi" — ключ state.json и payload.source
-    kind: str = ""   # kind по умолчанию для документов этого источника
-    slug: str = ""   # короткий идентификатор источника для payload.repo и state-ключа
+    name: str = ""   # "youtrack" | "kiwi" — the state.json key and payload.source
+    kind: str = ""   # default kind for documents of this source
+    slug: str = ""   # short source identifier for payload.repo and the state key
 
     def sync(self) -> None:
-        """Загрузка данных источника. Вызывается индексатором ОДИН раз за цикл."""
+        """Load the source's data. Called by the indexer ONCE per cycle."""
         raise NotImplementedError
 
     def documents(self) -> Iterator[Doc]:
-        """Готовые документы после sync(). Порядок не важен."""
+        """Ready documents after sync(). Order does not matter."""
         raise NotImplementedError
-        yield  # pragma: no cover — делает метод генератором для подклассов
+        yield  # pragma: no cover — makes the method a generator for subclasses

@@ -1,18 +1,20 @@
-"""TAMIR RAG API: retrieval-only поиск по индексу (никакой генерации).
+"""TAMIR RAG API: retrieval-only search over the index (no generation).
 
-Гибрид (этап 6): dense-канал (cosine по MiniLM в коллекции `code`) плюс
-lexical-канал (BM25-sparse в коллекции `code_lex`), слияние — RRF на этой
-стороне. sparse-форматы и детерминированный словарь BM25 берёт модуль
-`hybrid.py` — та же копия, что и в индексаторе (md5 совпадает), иначе id
-термина запроса не совпадут с id в индексе и lexical-канал станет мусором.
+Hybrid (stage 6): a dense channel (cosine over MiniLM in the `code` collection) plus
+a lexical channel (BM25-sparse in the `code_lex` collection), merged — RRF on
+this side. The sparse formats and the deterministic BM25 dictionary live in the
+`hybrid.py` module — the same copy as in the indexer (md5 matches), otherwise the
+ids of the query terms will not match the ids in the index and the lexical
+channel becomes garbage.
 
-Топология аддитивная: `code` не трогается; если `code_lex` нет или её конфиг
-отличается от ожидаемого, lexical-канал просто выключается, dense работает.
+The topology is additive: `code` is not touched; if `code_lex` is missing or its
+config differs from the expected one, the lexical channel is simply disabled and
+dense works.
 
-Контракт (живой стенд): GET /health без ключа; POST /status, POST /search с
-заголовком `x-api-key`. Бюджет контекста <= 2048 реальных BPE-токенов
-(tiktoken o200k_base), Top-K по умолчанию 3. Эмбеддинги на CPU, образ получает
-0.4 ядра.
+Contract (live staging): GET /health without a key; POST /status, POST /search with
+the `x-api-key` header. Context budget <= 2048 real BPE tokens
+(tiktoken o200k_base), Top-K defaults to 3. Embeddings on CPU, the image gets
+0.4 cores.
 """
 import json
 import math
@@ -31,61 +33,61 @@ COLLECTION = os.environ.get("RAG_COLLECTION", "code")
 LEX_COLLECTION = os.environ.get("RAG_LEX_COLLECTION", "code_lex")
 LEX_LIMIT = int(os.environ.get("RAG_LEX_LIMIT", "30"))
 RRF_K = int(os.environ.get("RAG_RRF_K", "60"))
-# Ранговая константа считается отдельно по каналам (hybrid.rrf_scores принимает
-# пару). Смысл: у dense-канала соседние места различаются по смыслу слабее, чем
-# у BM25, поэтому общей константы не хватает. Golden set при wlex=2.0:
-# k_dense=20/k_lex=60 -> mrr@5 0.382, общая k=60 -> 0.360.
+# The rank constant is computed per channel (hybrid.rrf_scores takes a pair).
+# The point: the dense channel's neighbouring places differ in meaning less than
+# BM25's, so a single constant is not enough. Golden set at wlex=2.0:
+# k_dense=20/k_lex=60 -> mrr@5 0.382, shared k=60 -> 0.360.
 RRF_K_DENSE = int(os.environ.get("RAG_RRF_K_DENSE", str(RRF_K)))
 RRF_K_LEX = int(os.environ.get("RAG_RRF_K_LEX", str(RRF_K)))
 LEX_ENABLED = os.environ.get("RAG_LEX_ENABLED", "1").strip().lower() not in ("0", "off", "false")
-# Вес lexical-канала в RRF. Без веса (1.0) lex затапливает dense: его rank 1
-# (1/61 = 0.0164) обходит dense rank 4 (1/64 = 0.0156) — golden set показал
-# падение mrr 0.272 -> 0.223. 0.6 оставляет lex усилителем, а не хозяином.
+# Weight of the lexical channel in RRF. Without a weight (1.0) lex floods dense: its rank 1
+# (1/61 = 0.0164) beats dense rank 4 (1/64 = 0.0156) — the golden set showed
+# an mrr drop 0.272 -> 0.223. 0.6 keeps lex as a booster, not the master.
 LEX_WEIGHT = float(os.environ.get("RAG_LEX_WEIGHT", "0.6"))
-# По умолчанию hybrid НЕ включаем: на golden set-е lexical-канал хуже dense при
-# любом весе (mrr 0.216..0.226 против 0.269), поэтому dense — базовый режим,
-# а lexical включают точечно (`hybrid: true` в запросе) под точные идентификаторы.
+# By default hybrid is NOT enabled: on the golden set the lexical channel is worse than dense
+# at any weight (mrr 0.216..0.226 vs 0.269), so dense is the base mode,
+# and lexical is enabled pointwise (`hybrid: true` in the request) for exact identifiers.
 LEX_DEFAULT = os.environ.get("RAG_LEX_DEFAULT", "0").strip().lower() not in ("0", "off", "false")
 
-# Бонус за совпадение пути/заголовка файла с запросом (hybrid.path_bonus).
-# Путь в BM25 не индексируется, а dense не различает «тот же модуль» и чужой
-# файл с похожей фразой: 17 из 21 промаха golden set — ожидаемый файл в
-# выборке, но на 9..68 месте. Множитель ограничен потолком, иначе он перекрывает
-# честное dense-попадание ранга 1..5 (pb=2.0 без потолка: +12 кейсов и −5
-# регрессов; pb=1.0 cap=1.0 порог 2: +13 кейсов, регрессов нет).
-# 0 = режим выключен, поведение прежнее.
+# Bonus for the file path/title matching the query (hybrid.path_bonus).
+# The path is not indexed in BM25, and dense does not distinguish "the same module" from a
+# foreign file with a similar phrase: 17 of 21 golden-set misses — the expected file is in
+# the selection, but at place 9..68. The multiplier is capped, otherwise it would override
+# a fair dense hit at rank 1..5 (pb=2.0 without a cap: +12 cases and −5
+# regressions; pb=1.0 cap=1.0 threshold 2: +13 cases, no regressions).
+# 0 = mode disabled, behavior unchanged.
 PATH_BONUS = float(os.environ.get("RAG_PATH_BONUS", "0"))
 PATH_BONUS_CAP = float(os.environ.get("RAG_PATH_BONUS_CAP", "1.0"))
 PATH_BONUS_MIN_TERMS = max(1, int(os.environ.get("RAG_PATH_BONUS_MIN_TERMS", "2")))
 PATH_BONUS_TITLE = os.environ.get("RAG_PATH_BONUS_TITLE", "1").strip().lower() not in ("0", "off", "false")
 RAG_REPOS = [r.strip() for r in os.environ.get("RAG_REPOS", "").split(",") if r.strip()]
 
-# Контракт: эмбеддинги на CPU, весь RAG <= 2.2 CPU; api получает 0.4 ядра.
+# Contract: embeddings on CPU, the whole RAG <= 2.2 CPU; api gets 0.4 cores.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
 
-# Бюджет контекста считается реальным BPE-токенайзером (тот же o200k_base, что и
-# token_count в payload чанков). Токенайзер только режет текст — генерации нет.
+# The context budget is computed by a real BPE tokenizer (the same o200k_base as
+# token_count in the chunk payloads). The tokenizer only cuts text — there is no generation.
 TOKENIZER_NAME = os.environ.get("RAG_TOKENIZER", "o200k_base")
 MAX_CONTEXT_TOKENS = int(os.environ.get("RAG_MAX_CONTEXT_TOKENS", "2048"))
 
-# Ширина dense-выборки из Qdrant до дедупликации «один чанк на документ».
-# 3 (историческое top_k*3) давало меньше документов в Top-K, чем просили: после
-# дедупликации оставалось 2-3 записи при top_k=5. Дефолт 8 подобран по golden set.
+# Width of the dense selection from Qdrant before the "one chunk per document" dedup.
+# 3 (the historical top_k*3) gave fewer documents in Top-K than requested: after
+# dedup there were only 2-3 records at top_k=5. The default 8 was tuned on the golden set.
 SEARCH_FETCH_MULT = max(1, int(os.environ.get("RAG_SEARCH_FETCH_MULT", "8")))
 SEARCH_FETCH_MIN = max(8, int(os.environ.get("RAG_SEARCH_FETCH_MIN", "64")))
 
-# Подозрительные пути (подстроки, без регистра), которые выкидываются из выдачи до
-# Top-K. Аудит корпуса (eval/): 312 чанков (2.6%) — это агентские артефакты (.opencode/,
-# */skills/*), а не знание о продукте; при этом они регулярно забирают верхние места у
-# посторонних запросов. Вырезается на стороне запроса, а не удалением точек: коллекция
-# остаётся нетронутой (только аддитивные операции), режим включается одной переменной.
-# Пустая строка = режим выключен.
+# Suspicious paths (substrings, case-insensitive) that are dropped from the results before
+# Top-K. Corpus audit (eval/): 312 chunks (2.6%) are agent artifacts (.opencode/,
+# */skills/*), not product knowledge; yet they regularly take the top places for
+# unrelated queries. Cut on the request side, not by removing points: the collection
+# stays untouched (only additive operations), the mode is enabled with one variable.
+# Empty string = mode disabled.
 JUNK_PATHS = [s.strip().lower() for s in os.environ.get("RAG_JUNK_PATHS", "").split(",") if s.strip()]
 
 
 def r_ok(candidate: str) -> bool:
-    """Кандидат в ключи: непустой и не заглушка из примера."""
+    """Key candidate: non-empty and not the example placeholder."""
     c = candidate.strip().lower()
     return bool(c) and "change-me" not in c and "changeme" not in c
 
@@ -97,8 +99,8 @@ if r_ok(RAG_API_KEY):
 if not API_KEYS:
     raise RuntimeError("not_configured: set RAG_API_KEYS or RAG_API_KEY")
 
-# Приватность публичного репозитория: ключи наружу не печатаем — ни в ответах,
-# ни в логах (тексты ошибок Qdrant прокидываем в ответ, они могут содержать URL).
+# Public-repository privacy: keys are not printed anywhere — not in responses,
+# not in logs (Qdrant error texts are passed through to the response, they may contain URLs).
 SECRET_ENV = tuple(
     s
     for s in (
@@ -157,27 +159,27 @@ def qdrant_error(e: urllib.error.HTTPError) -> str:
     return redact(f"qdrant {e.code}: {e.read().decode(errors='replace')[:400]}")
 
 
-# ---------------- lexical-канал ----------------
+# ---------------- lexical channel ----------------
 #
-# Словарь BM25 (униграммы+биграммы, term_id = sha256 % 2^31) — в hybrid.py.
-# Значения в точке — tf-составляющая BM25 с фиксированным REF_LEN, значения
-# запроса — единицы, idf применяет сам Qdrant через modifier:"idf". Проверено
-# на сборке 1.16.0 (probes/lex-probe.sh): редкий термин 1.204 против 0.105 у
-# частого при равном tf; длина документа работает через значения точки.
+# The BM25 dictionary (unigrams+bigrams, term_id = sha256 % 2^31) — in hybrid.py.
+# The point values are the tf component of BM25 with a fixed REF_LEN, the query
+# values are ones, idf is applied by Qdrant itself via modifier:"idf". Verified
+# on build 1.16.0 (probes/lex-probe.sh): a rare term 1.204 vs 0.105 for a
+# frequent one at equal tf; document length works through the point values.
 #
-# Запрос идёт строго в /points/search именованным вектором: /points/query на
-# этой сборке не применяет modifier (idf пропадает), а `{"vector":..., "using":
-# ...}` отвергается (NamedVectorStruct) — см. docstring hybrid.py.
+# The query goes strictly to /points/search with a named vector: /points/query on
+# this build does not apply the modifier (idf disappears), and `{"vector":..., "using":
+# ...}` is rejected (NamedVectorStruct) — see the hybrid.py docstring.
 
 _lex_ok: bool | None = None
 
 
 def lex_available() -> bool:
-    """Коллекция существует И конфиг sparse-вектора совпадает с нашим.
+    """The collection exists AND its sparse-vector config matches ours.
 
-    Совпадение конфига обязательно: без modifier:"idf" BM25-скоры молча
-    искажаются, и сравнивать их с dense-рангами нельзя. Кэш сбрасывается при
-    ошибке запроса, чтобы канал умел возвращаться после пересоздания коллекции.
+    A config match is mandatory: without modifier:"idf" the BM25 scores are silently
+    distorted, and they cannot be compared with dense ranks. The cache is reset on
+    a request error, so the channel can come back after the collection is recreated.
     """
     global _lex_ok
     if not LEX_ENABLED:
@@ -203,7 +205,7 @@ def lex_points_count() -> int | None:
 
 
 def lexical_hits(query: str, flt: dict | None, limit: int) -> list[dict]:
-    """Точки `code_lex`, ранжированные BM25 (idf применяет Qdrant)."""
+    """`code_lex` points, ranked by BM25 (idf is applied by Qdrant)."""
     vec = hybrid.query_vector(query)
     if not vec.get("indices"):
         return []
@@ -211,7 +213,7 @@ def lexical_hits(query: str, flt: dict | None, limit: int) -> list[dict]:
     try:
         res = qdrant(f"/collections/{LEX_COLLECTION}/points/search", "POST", body)
     except urllib.error.HTTPError:
-        _lex_ok = False  # формат/конфиг разъехались — переключаемся на dense
+        _lex_ok = False  # format/config diverged — switch to dense
         return []
     out = []
     for h in res.get("result", []):
@@ -225,18 +227,18 @@ class SearchRequest(BaseModel):
     top_k: int = 3
     max_tokens: int | None = None
     filters: dict | None = None
-    hybrid: bool | None = None  # None = режим по умолчанию (RAG_LEX_DEFAULT)
+    hybrid: bool | None = None  # None = default mode (RAG_LEX_DEFAULT)
 
 
 def _qdrant_filter(req: SearchRequest) -> dict | None:
-    """Ограничение индекса: только разрешённые репозитории + пользовательские фильтры."""
+    """Index constraint: only allowed repositories + user filters."""
     must: list[dict] = []
     flt = req.filters or {}
     if RAG_REPOS and not flt.get("repo"):
-        # Allow-list репозиториев относится только к git-точкам: у внешних
-        # коннекторов payload.repo = хост (youtrack.example.com), и голый
-        # `repo any RAG_REPOS` молча выбрасывал бы все точки YouTrack/Kiwi
-        # из выдачи (замер: filter source=youtrack -> 0 hits).
+        # The repository allow-list applies only to git points: for external
+        # connectors payload.repo = host (youtrack.example.com), and a bare
+        # `repo any RAG_REPOS` would silently drop all YouTrack/Kiwi points
+        # from the results (measurement: filter source=youtrack -> 0 hits).
         must.append({"should": [
             {"key": "repo", "match": {"any": RAG_REPOS}},
             {"must_not": {"key": "source", "match": {"value": "git"}}},
@@ -244,14 +246,14 @@ def _qdrant_filter(req: SearchRequest) -> dict | None:
     if flt.get("repo"):
         must.append({"key": "repo", "match": {"any": [flt["repo"]] if isinstance(flt["repo"], str) else flt["repo"]}})
     if flt.get("path_prefix"):
-        # путь в payload — обычный keyword, поэтому префикс = match(text), а не not keyword-подстрока
+        # the path in the payload is a plain keyword, so a prefix = match(text), not a not-keyword substring
         must.append({"key": "path", "match": {"text": flt["path_prefix"]}})
     if flt.get("source"):
         must.append({"key": "source", "match": {"any": [flt["source"]] if isinstance(flt["source"], str) else flt["source"]}})
     if flt.get("kind"):
         must.append({"key": "kind", "match": {"any": [flt["kind"]] if isinstance(flt["kind"], str) else flt["kind"]}})
     if flt.get("max_tokens") is not None:
-        # payload-индекс `token_count` (integer) — чанки в окне модели
+        # the `token_count` payload index (integer) — chunks within the model window
         must.append({"key": "token_count", "range": {"lte": int(flt["max_tokens"])}})
     return {"must": must} if must else None
 
@@ -281,8 +283,8 @@ def status(request: Request):
     except urllib.error.HTTPError as e:
         raise HTTPException(status_code=502, detail=qdrant_error(e))
     try:
-        # Qdrant >= 1.12: POST /collections/{name}/facet с ключом "key"
-        # (варианты /facets + facet_name в 1.16.0 дают 404).
+        # Qdrant >= 1.12: POST /collections/{name}/facet with the "key" field
+        # (the /facets + facet_name variants in 1.16.0 give 404).
         facets = qdrant(f"/collections/{COLLECTION}/facet", "POST",
                         {"key": "repo", "exact": True, "limit": 20})
         out["by_repo"] = {f["value"]: f["count"]
@@ -292,7 +294,7 @@ def status(request: Request):
         out["by_source"] = {f["value"]: f["count"]
                             for f in facets.get("result", {}).get("hits", [])}
     except Exception:
-        out["by_repo"] = None  # фацеты не критичны: статус не должен падать из-за них
+        out["by_repo"] = None  # facets are not critical: status must not fail because of them
     lex = {"collection": LEX_COLLECTION, "enabled": lex_available(),
            "points": lex_points_count(), "rrf_k": RRF_K, "lex_weight": LEX_WEIGHT,
            "lex_limit": LEX_LIMIT, "lex_default": LEX_DEFAULT,
@@ -301,15 +303,15 @@ def status(request: Request):
     out["search"] = {
         "fetch_mult": SEARCH_FETCH_MULT,
         "fetch_min": SEARCH_FETCH_MIN,
-        "dedupe": "document",  # один чанк на (repo, path) в Top-K
-        "junk_paths": JUNK_PATHS,  # пусто = фильтр мусорных путей выключен
+        "dedupe": "document",  # one chunk per (repo, path) in Top-K
+        "junk_paths": JUNK_PATHS,  # empty = the junk-path filter is disabled
         "rrf_k_dense": RRF_K_DENSE,
         "rrf_k_lex": RRF_K_LEX,
         "path_bonus": PATH_BONUS,
         "path_bonus_cap": PATH_BONUS_CAP,
         "path_bonus_min_terms": PATH_BONUS_MIN_TERMS,
         "path_bonus_title": PATH_BONUS_TITLE,
-        # разбор терминов пути: 1 = snake_case/camelCase разбиваются, 0 = целиком
+        # path term parsing: 1 = snake_case/camelCase are split, 0 = whole
         "path_tokens": hybrid.PATH_TOKEN_MODE,
         "path_ext_stop": int(hybrid.PATH_EXT_STOP_ON),
     }
@@ -346,7 +348,7 @@ def _hit(pid: str, payload: dict) -> dict:
 
 
 def _doc_key(item: dict) -> str:
-    """Один чанк на документ в Top-K: документ = (repo, path) или id чанка."""
+    """One chunk per document in Top-K: document = (repo, path) or the chunk id."""
     if item["repo"] and item["path"]:
         return f"{item['repo']}|{item['path']}"
     return item["id"]
@@ -367,15 +369,15 @@ def _dedupe(items: list[dict], limit: int) -> list[dict]:
 
 
 def hydrate_texts(items: dict[str, dict]) -> int:
-    """Дозаполняет текст у точек, пришедших только из lexical-канала.
+    """Backfills text for points that came only from the lexical channel.
 
-    В `code_lex` текстов нет (там только sparse-векторы), поэтому лексические
-    находки попадали в Top-K пустыми фрагментами: на golden set 14 из 29 выдачи
-    приходили без текста, и бюджет токенов их не считал. Один пакетный
-    `points/get` дешевле, чем дублировать тексты в lex-коллекции, и оставляет
-    инвариант `code_lex` subset `code` по id.
+    There is no text in `code_lex` (only sparse vectors), so lexical finds got
+    into Top-K with empty fragments: on the golden set 14 of 29 results came
+    without text, and the token budget did not count them. One batched
+    `points/get` is cheaper than duplicating texts in the lex collection, and it
+    keeps the invariant that `code_lex` is a subset of `code` by id.
 
-    Возвращает число заполненных точек.
+    Returns the number of filled points.
     """
     need = [pid for pid, it in items.items() if not it["text"]]
     if not need:
@@ -386,7 +388,7 @@ def hydrate_texts(items: dict[str, dict]) -> int:
     try:
         res = qdrant(f"/collections/{COLLECTION}/points", "POST", body)
     except urllib.error.HTTPError:
-        return 0  # тексты не критичны: лучше пустой фрагмент, чем ошибка поиска
+        return 0  # texts are not critical: an empty fragment is better than a search error
     filled = 0
     for p in res.get("result", []):
         it = items.get(str(p.get("id")))
@@ -414,12 +416,12 @@ def search(request: Request, req: SearchRequest):
     budget = min(req.max_tokens or MAX_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
     flt = _qdrant_filter(req)
 
-    # 1) dense-канал: cosine по MiniLM (окно модели 128 токенов, см. probes/)
+    # 1) dense channel: cosine over MiniLM (model window 128 tokens, see probes/)
     vector = list(get_model().embed([req.query]))[0]
-    # Выборка берётся с запасом: ниже Top-K сворачивается в «один чанк на
-    # документ» (дедуп по repo+path), и узкая выборка после дедупликации даёт
-    # меньше документов, чем Top-K. Замер по golden set: 3x -> 8x поднимает
-    # MRR, подробнее в eval/. Ширина настраивается без пересборки образа.
+    # The selection is taken with a margin: below Top-K it collapses into "one chunk
+    # per document" (dedup by repo+path), and a narrow selection after dedup gives
+    # fewer documents than Top-K. Golden-set measurement: 3x -> 8x raises
+    # MRR, details in eval/. The width is tunable without rebuilding the image.
     fetch = min(max(top_k * SEARCH_FETCH_MULT, SEARCH_FETCH_MIN), 256)
     body: dict = {"vector": [float(x) for x in vector], "limit": fetch, "with_payload": True}
     if flt:
@@ -438,7 +440,7 @@ def search(request: Request, req: SearchRequest):
         dense_ids.append(pid)
         by_id[pid] = item
 
-    # 2) lexical-канал: BM25 по `code_lex`, те же фильтры, те же id чанков
+    # 2) lexical channel: BM25 over `code_lex`, same filters, same chunk ids
     want_hybrid = req.hybrid if req.hybrid is not None else LEX_DEFAULT
     hybrid_on = want_hybrid and lex_available()
     lex_ids: list[str] = []
@@ -450,17 +452,17 @@ def search(request: Request, req: SearchRequest):
             item["lex_score"] = round(h["lex_score"], 6)
             lex_ids.append(pid)
 
-    # 3) слияние RRF: скорые шкалы каналов несопоставимы (cosine 0..1 против
-    # BM25), поэтому складываем места: rrf = sum w/(k_channel + rank).
+    # 3) RRF merge: the channels' score scales are incomparable (cosine 0..1 vs
+    # BM25), so we sum the ranks: rrf = sum w/(k_channel + rank).
     rrf = hybrid.rrf_scores(dense_ids, lex_ids, (RRF_K_DENSE, RRF_K_LEX),
                             (1.0, LEX_WEIGHT))
     for pid, item in by_id.items():
         item["rrf"] = rrf.get(pid, 0.0)
 
-    # 3b) бонус за принадлежность модулю: пересечение терминов запроса с путём
-    # (и заголовком) файла как ограниченный сверху множитель RRF-скора. Путь в
-    # BM25 не индексируется, dense «свой файл» от чужого не отличает. Выключен
-    # при RAG_PATH_BONUS=0 (дефолт). Работает и в dense-only режиме.
+    # 3b) module-membership bonus: the intersection of the query terms with the file
+    # path (and title) as a cap-limited multiplier of the RRF score. The path is
+    # not indexed in BM25, dense does not tell "own file" from a foreign one. Disabled
+    # at RAG_PATH_BONUS=0 (default). Works in dense-only mode too.
     if PATH_BONUS > 0:
         qterms = set(hybrid.tokenize(req.query))
         for item in by_id.values():
@@ -471,12 +473,12 @@ def search(request: Request, req: SearchRequest):
     merged = sorted(by_id.values(), key=lambda x: -x["rrf"])
     hybrid_used = bool(lex_ids)
 
-    # 3c) тексты лексических находок: в `code_lex` текстов нет, поэтому до
-    # бюджета токенов тянем их одним пакетным points/get из `code`. Иначе в
-    # Top-K стоят пустые фрагменты, которые ещё и бюджет не учитывает.
+    # 3c) texts of the lexical finds: there is no text in `code_lex`, so before the
+    # token budget we pull them with one batched points/get from `code`. Otherwise
+    # empty fragments sit in Top-K, which the budget does not even count.
     hydrated = hydrate_texts(by_id)
 
-    # 4) бюджет контекста по реальным BPE-токенам (не символам)
+    # 4) context budget in real BPE tokens (not characters)
     if JUNK_PATHS:
         before = len(merged)
         merged = [x for x in merged
@@ -492,7 +494,7 @@ def search(request: Request, req: SearchRequest):
         if out and used + tokens > budget:
             continue
         if not out and tokens > budget:
-            # самый релевантный чанк не влезает целиком — берём префикс до бюджета
+            # the most relevant chunk does not fit whole — we take the prefix up to the budget
             ids = enc.encode_ordinary(h["text"])[:budget]
             h = {**h, "text": enc.decode(ids), "truncated": True}
             tokens = len(ids)

@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Замер качества retrieval по golden set'у (dense / hybrid / гибрид по широкой выборке).
+"""Retrieval quality measurement against the golden set (dense / hybrid / hybrid over a wide selection).
 
-История: предыдущая версия harness'а читала из ответа API ключ `hits`, хотя `/search`
-возвращает `results`, и отправляла `source: "any"` как фильтр (API ищет значение
-"any" в payload.source и получает пустоту). Оба бага занижали метрики до нуля, поэтому
-цифры из старого harness'а не воспроизводились. Сейчас:
+History: the previous version of the harness read the `hits` key from the API response, although `/search`
+returns `results`, and sent `source: "any"` as a filter (the API looks for the value
+"any" in payload.source and gets nothing). Both bugs drove the metrics to zero, so the
+numbers from the old harness were not reproducible. Now:
 
-  * ответ читается по ключу `results`;
-  * `source` = None / "any" означает «без фильтра», настоящие значения: git/youtrack/kiwi;
-  * сравнение идёт по идентичности документа: для git это путь в репозитории, для
-    YouTrack/Kiwi — ключ документа в payload.path (TB-12) с запасным матчингом по URL.
+  * the response is read by the `results` key;
+  * `source` = None / "any" means "no filter", real values: git/youtrack/kiwi;
+  * comparison is by document identity: for git this is the path in the repository, for
+    YouTrack/Kiwi — the document key in payload.path (TB-12) with fallback matching by URL.
 
-Метрики: recall@1/3/5/<top_k>, MRR, число промахов; разбивка по языку запроса.
-Это нужно, чтобы режимы (dense/гибрид, ширина выборки) выбирались по цифрам.
+Metrics: recall@1/3/5/<top_k>, MRR, number of misses; breakdown by query language.
+This is needed so that modes (dense/hybrid, selection width) are chosen by the numbers.
 
-    RAG_KEY=... python3 gs_eval.py                 # dense (режим по умолчанию)
-    RAG_KEY=... GS_HYBRID=1 python3 gs_eval.py     # гибрид
-    RAG_KEY=... GS_TOPK=5 python3 gs_eval.py       # другой Top-K
+    RAG_KEY=... python3 gs_eval.py                 # dense (default mode)
+    RAG_KEY=... GS_HYBRID=1 python3 gs_eval.py     # hybrid
+    RAG_KEY=... GS_TOPK=5 python3 gs_eval.py       # different Top-K
 """
 import json
 import os
@@ -41,7 +41,7 @@ def search(query, source=None):
     body = {"query": query, "top_k": TOP_K, "max_tokens": BUDGET}
     if HYBRID in ("0", "1"):
         body["hybrid"] = HYBRID == "1"
-    # "any"/None в golden set'е = «без фильтра»; API фильтрует по точному значению
+    # "any"/None in the golden set = "no filter"; the API filters by exact value
     if source in REAL_SOURCES:
         body["filters"] = {"source": source}
     req = urllib.request.Request(
@@ -54,11 +54,11 @@ def search(query, source=None):
 
 
 def match(hit, want: str) -> bool:
-    """Ожидаемый источник == документ этого хита (идентичность, а не подстрока).
+    """Expected source == this hit's document (identity, not substring).
 
-    GS_STRICT=1 отключает запасные варианты (совпадение по source и по хвосту URL): тогда
-    засчитывается только точный payload.path. Нужно, чтобы понять, не завышает ли
-    свободный матчинг метрики.
+    GS_STRICT=1 disables fallback variants (matching by source and by URL tail): then
+    only an exact payload.path counts. Needed to understand whether the
+    loose matching inflates the metrics.
     """
     path = hit.get("path") or ""
     url = hit.get("url") or ""
@@ -71,9 +71,9 @@ def match(hit, want: str) -> bool:
     if want in REAL_SOURCES and (hit.get("source") or "") == want:
         return True
     if want.endswith(DOC_EXT):
-        # путь из golden set'а может быть относительным или полным
+        # the path from the golden set may be relative or full
         return path.endswith("/" + want) or want.endswith("/" + path)
-    # внешние документы (TB-12 / TC-3): id в path или в конце URL
+    # external documents (TB-12 / TC-3): id in path or at the end of URL
     return url.endswith("/" + want) or url.endswith("-" + want)
 
 
@@ -90,11 +90,11 @@ def evaluate(cases, dump=False):
         try:
             res = search(c["query"], c.get("source"))
             hits = res.get("results", [])
-        except Exception as exc:  # сетевой/API сбой — тоже промах, но помеченный
+        except Exception as exc:  # network/API failure — also a miss, but marked
             per[c["id"]] = {"rank": None, "n": 0, "error": str(exc)}
             continue
         per[c["id"]] = {"rank": rank(hits, c.get("expect", [])), "n": len(hits)}
-        if dump:  # что именно выдал поиск — чтобы проверить, что матчинг не врёт
+        if dump:  # what exactly search returned — to check that matching is not lying
             per[c["id"]]["top"] = [
                 f"{h.get('source')}:{(h.get('path') or '')[-46:]}" for h in hits[:3]
             ]
@@ -120,8 +120,8 @@ def main():
     mode = {"1": "hybrid", "0": "dense"}.get(HYBRID, "default")
     if STRICT:
         mode += "+strict"
-    print(f"golden set: {os.path.basename(SET_PATH)}, кейсов {len(cases)}, "
-          f"top_k={TOP_K}, режим={mode}, budget={BUDGET}")
+    print(f"golden set: {os.path.basename(SET_PATH)}, cases {len(cases)}, "
+          f"top_k={TOP_K}, mode={mode}, budget={BUDGET}")
     per = evaluate(cases, dump=os.environ.get("GS_DUMP", "0") == "1")
     print(json.dumps(stats(cases, per), ensure_ascii=False))
     if os.environ.get("GS_VERBOSE", "1") != "0":

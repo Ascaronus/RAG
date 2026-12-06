@@ -1,28 +1,28 @@
-"""Коннектор вложений YouTrack: файлы задач -> текст -> Doc (источник "youtrack-att").
+"""YouTrack attachments connector: issue files -> text -> Doc (source "youtrack-att").
 
-Скачивает из вложений задач PDF/Office-документы (ТЗ, спецификации, договоры,
-тест-спреды) и отдаёт индексатору как текст. Прочие типы (скриншоты PNG и т.п.)
-пропускаются: OCR сканов и изображений — вне объёма задачи.
+Downloads PDF/Office documents (specs, specifications, contracts,
+test spreadsheets) from issue attachments and hands them to the indexer as text. Other types (PNG screenshots, etc.)
+are skipped: OCR of scans and images — out of scope for this task.
 
-- Гейт: RAG_YT_ATTACHMENTS (1/on/true/yes) + YOUTRACK_TOKEN — без них источник
-  не создаётся (как у youtrack/kiwi/web). YOUTRACK_URL/YOUTRACK_PROJECT/
-  YOUTRACK_QUERY — те же, что у коннектора youtrack (тот же API, тот же проект).
-- Извлечение — слой `extractors` (pypdf/python-docx/openpyxl/python-pptx,
-  отдельный слой образа): PDF без текстового слоя (скан) — детерминированный
-  пропуск с логом; битый файл — пропуск с логом; отсутствующая библиотека
-  деградирует мягко (пропуск + сводный лог, ленивый импорт внутри экстрактора).
-- URL вложений подписаны и живёт недолго: скачиваются сразу в цикле и НЕ
-  сохраняются в payload и логи (в логах — только номер задачи и имя файла).
-- Инкрементальность — на стороне индексатора: sha256 извлечённого текста
-  (state.json ключ `youtrack-att:<host>`). Временные сбои (сеть, 5xx при
-  скачивании) в конце documents() поднимают исключение — prune цикла
-  блокируется, транзитная ошибка не снимает уже проиндексированные вложения;
-  404/410 — вложение намеренно не отдаётся, его точки снимаются.
-- Sweep в app.py фильтрует и по source: slug источника = хост и совпадает с
-  youtrack-коннектором, без фильтра source один свип сносил бы точки другого.
-- Секреты скрабит индексатор (scrub_secrets в app.py) до чанкования.
+- Gate: RAG_YT_ATTACHMENTS (1/on/true/yes) + YOUTRACK_TOKEN — without them the source
+  is not created (like youtrack/kiwi/web). YOUTRACK_URL/YOUTRACK_PROJECT/
+  YOUTRACK_QUERY — the same as the youtrack connector (same API, same project).
+- Extraction — the `extractors` layer (pypdf/python-docx/openpyxl/python-pptx,
+  a separate image layer): a PDF without a text layer (scan) — a deterministic
+  skip with a log; a corrupt file — skip with a log; a missing library
+  degrades softly (skip + summary log, lazy import inside the extractor).
+- Attachment URLs are signed and do not live long: they are downloaded immediately in the cycle and NOT
+  saved into payload and logs (logs contain only the issue number and file name).
+- Incrementality — on the indexer side: sha256 of the extracted text
+  (state.json key `youtrack-att:<host>`). Temporary failures (network, 5xx during
+  download) raise an exception at the end of documents() — the cycle's prune
+  is blocked, a transient error does not remove already indexed attachments;
+  404/410 — the attachment is intentionally not returned, its points are removed.
+- The sweep in app.py filters by source too: the source's slug = host and matches the
+  youtrack connector, without a source filter one sweep would remove the other's points.
+- Secrets are scrubbed by the indexer (scrub_secrets in app.py) before chunking.
 
-env: RAG_YT_ATTACHMENTS (пусто — источник выключен), YOUTRACK_URL,
+env: RAG_YT_ATTACHMENTS (empty — source disabled), YOUTRACK_URL,
 YOUTRACK_TOKEN, YOUTRACK_PROJECT, YOUTRACK_QUERY.
 """
 import json
@@ -47,20 +47,20 @@ from .base import USER_AGENT, Doc, Source
 from .registry import register_source
 from .youtrack import DEFAULT_PROJECT, DEFAULT_URL
 
-REQUEST_TIMEOUT = 30         # API-выборка задач
-DOWNLOAD_TIMEOUT = 60        # скачивание файла
-MAX_DOC_CHARS = 40000        # защита state.json: тот же предел, что у kiwi/web
-MAX_ATT_BYTES = 8 * 1024 * 1024  # здравый предел вложения (как у веб-коннектора)
+REQUEST_TIMEOUT = 30         # API issue selection
+DOWNLOAD_TIMEOUT = 60        # file download
+MAX_DOC_CHARS = 40000        # state.json protection: same limit as kiwi/web
+MAX_ATT_BYTES = 8 * 1024 * 1024  # sane attachment limit (like the web connector)
 ATTEMPTS = 3
-RETRY_BACKOFF_SECONDS = (1.0, 3.0)   # как у kiwi/web
-RETRYABLE_STATUS = (502, 503, 504)   # оборванный gateway
-GONE_STATUS = (404, 410)             # вложение удалено — его точки снимет индексатор
-PAGE_SIZE = 50                # max на запрос REST v1 (как в youtrack.py)
-MAX_ISSUES = 2000             # страховка от бесконечной пагинации (как в youtrack.py)
+RETRY_BACKOFF_SECONDS = (1.0, 3.0)   # same as kiwi/web
+RETRYABLE_STATUS = (502, 503, 504)   # dropped gateway
+GONE_STATUS = (404, 410)             # attachment removed — its points will be removed by the indexer
+PAGE_SIZE = 50                # max per REST v1 request (like in youtrack.py)
+MAX_ISSUES = 2000             # insurance against infinite pagination (like in youtrack.py)
 ENABLE_VALUES = {"1", "on", "true", "yes"}
 
-# Разворачиваем ровно то, что нужно: номер задачи, проект и вложения
-# (id/имя/mime/размер/url — url подписанный, живёт недолго, в payload не кладём).
+# We expand exactly what is needed: issue number, project, and attachments
+# (id/name/mime/size/url — url is signed, does not live long, not put into payload).
 FIELDS_ATT = (
     "id,numberInProject,project(name,shortName),"
     "attachments(id,name,mimeType,size,url)"
@@ -68,15 +68,15 @@ FIELDS_ATT = (
 
 
 class _Gone(Exception):
-    """Вложение удалено (404/410) — детерминированный пропуск."""
+    """Attachment removed (404/410) — deterministic skip."""
 
 
 class _TooBig(Exception):
-    """Файл больше предела — детерминированный пропуск."""
+    """File larger than the limit — deterministic skip."""
 
 
 class _Transient(Exception):
-    """Временный сбой скачивания (сеть/5xx после ретраев) — блокирует prune."""
+    """Temporary download failure (network/5xx after retries) — blocks prune."""
 
 
 class YouTrackAttSource(Source):
@@ -86,21 +86,21 @@ class YouTrackAttSource(Source):
     def __init__(self, base_url: str, token: str, project: str, query: str = ""):
         self.base = base_url.rstrip("/")
         self.host = urllib.parse.urlparse(self.base).netloc
-        # slug = хост, тот же что у youtrack-коннектора: sweep app.py различает
-        # источники по паре payload.source (фильтр добавлен туда же).
+        # slug = host, the same as the youtrack connector: app.py's sweep distinguishes
+        # sources by the payload.source pair (the filter is added there too).
         self.slug = self.host
         self.project = project
-        self.token = token  # только в памяти; в логи/исключения/payload не попадает
+        self.token = token  # memory only; never enters logs/exceptions/payload
         self.query = (query or f"project:{self.project}").strip()
-        self._items: list[tuple[str, str, dict]] = []  # (номер, space, attachment)
+        self._items: list[tuple[str, str, dict]] = []  # (number, space, attachment)
         self._docs: list[Doc] = []
         self._errors: list[str] = []
 
     # ------------------------------------------------------------- HTTP
 
     def _get(self, path: str, params: dict):
-        """GET к REST API задач; ошибка — RuntimeError только с кодом/причиной
-        (тело YouTrack иногда содержит echo запроса — не печатаем его вовсе)."""
+        """GET to the issues REST API; error — RuntimeError only with code/reason
+        (YouTrack's body sometimes contains an echo of the request — we do not print it at all)."""
         url = f"{self.base}{path}?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(
             url,
@@ -121,16 +121,16 @@ class YouTrackAttSource(Source):
         try:
             return json.loads(raw) if raw else {}
         except json.JSONDecodeError:
-            raise RuntimeError(f"YouTrack {path}: ответ не JSON (len={len(raw)})") from None
+            raise RuntimeError(f"YouTrack {path}: response is not JSON (len={len(raw)})") from None
 
     def _retry_log(self, item: str, attempt: int, reason) -> None:
         delay = RETRY_BACKOFF_SECONDS[min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
-        print(f"[youtrack-att:{self.slug}] {item}: {reason} — повтор {attempt + 1}/{ATTEMPTS} через {delay:.0f} c", flush=True)
+        print(f"[youtrack-att:{self.slug}] {item}: {reason} — retry {attempt + 1}/{ATTEMPTS} in {delay:.0f}s", flush=True)
         time.sleep(delay)
 
     def _download(self, item: str, url: str) -> bytes:
-        """Скачивание тела вложения. URL подписанный — в логи не попадает:
-        логируем только метку `item` (номер задачи/имя файла)."""
+        """Download the attachment body. The URL is signed — it does not enter logs:
+        we log only the `item` label (issue number/file name)."""
         attempt = 0
         while True:
             attempt += 1
@@ -142,14 +142,14 @@ class YouTrackAttSource(Source):
                 with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as r:
                     body = r.read(MAX_ATT_BYTES + 1)
                 if len(body) > MAX_ATT_BYTES:
-                    raise _TooBig(f"больше предела {MAX_ATT_BYTES // (1024 * 1024)} MiB")
+                    raise _TooBig(f"larger than limit {MAX_ATT_BYTES // (1024 * 1024)} MiB")
                 return body
             except _TooBig:
                 raise
             except urllib.error.HTTPError as e:
-                # тело не читаем: в нём может быть эхо параметров — важен только код
+                # we do not read the body: it may contain an echo of the params — only the code matters
                 if e.code in GONE_STATUS:
-                    raise _Gone(f"HTTP {e.code} — вложение удалено") from None
+                    raise _Gone(f"HTTP {e.code} — attachment removed") from None
                 if e.code in RETRYABLE_STATUS and attempt < ATTEMPTS:
                     self._retry_log(item, attempt, f"HTTP {e.code}")
                     continue
@@ -158,13 +158,13 @@ class YouTrackAttSource(Source):
                 if attempt < ATTEMPTS:
                     self._retry_log(item, attempt, getattr(e, "reason", e))
                     continue
-                raise _Transient(f"сетевой сбой: {getattr(e, 'reason', e)}") from None
+                raise _Transient(f"network failure: {getattr(e, 'reason', e)}") from None
 
     # -------------------------------------------------------------- sync
 
     def _number(self, issue: dict) -> str:
-        """Человекочитаемый номер задачи: на этой сборке readableNumber в fields
-        не разворачивается — собираем как в youtrack.py (<shortName>-<number>)."""
+        """Human-readable issue number: on this build readableNumber is not expanded
+        in fields — we build it like in youtrack.py (<shortName>-<number>)."""
         number = issue.get("readableNumber") or ""
         if not number:
             project = issue.get("project") or {}
@@ -182,8 +182,8 @@ class YouTrackAttSource(Source):
         return url
 
     def sync(self) -> None:
-        """Выборка задач с вложениями, скачивание и извлечение — всё за один вызов
-        (как у веб-коннектора: documents() только отдаёт prepared-доки)."""
+        """Selecting issues with attachments, downloading and extraction — all in one call
+        (like the web connector: documents() only returns prepared docs)."""
         self._items = []
         self._docs = []
         self._errors = []
@@ -200,14 +200,14 @@ class YouTrackAttSource(Source):
             if not isinstance(page, list):
                 msg = page.get("error") or page.get("message") or str(page)[:200]
                 raise RuntimeError(f"YouTrack /api/issues: {msg}")
-            # Защита от сборки, которая игнорирует start: она возвращает одну и ту
-            # же выборку на каждый запрос (проверено: $skip/$top работают, start/max
-            # нет). Идентичная страница второй раз — выборка получена полностью,
-            # дальше крутить пагинацию бессмысленно (40 одинаковых запросов за цикл).
+            # Protection against a build that ignores start: it returns the same selection
+            # on every request (verified: $skip/$top work, start/max do not). An identical
+            # page a second time — the selection was fetched completely, spinning pagination
+            # further is pointless (40 identical requests per cycle).
             ids = {str(i.get("id")) for i in page if isinstance(i, dict)}
             if prev_ids is not None and ids == prev_ids and page:
-                print(f"[youtrack-att:{self.slug}] сервер вернул идентичную страницу "
-                      f"— пагинация не поддерживается сборкой, стоп", flush=True)
+                print(f"[youtrack-att:{self.slug}] server returned an identical page "
+                      f"— pagination not supported by the build, stopping", flush=True)
                 break
             prev_ids = ids
             issues.extend(page)
@@ -215,7 +215,7 @@ class YouTrackAttSource(Source):
                 break
             start += PAGE_SIZE
 
-        seen: set[tuple[str, str]] = set()  # (номер, id вложения) — пагинация может пересекаться
+        seen: set[tuple[str, str]] = set()  # (number, attachment id) — pagination may overlap
         for issue in issues:
             if not isinstance(issue, dict):
                 continue
@@ -231,7 +231,7 @@ class YouTrackAttSource(Source):
                 seen.add(key)
                 self._items.append((number, space, att))
         with_att = len({n for n, _, _ in self._items})
-        print(f"[youtrack-att:{self.slug}] задач с вложениями: {with_att}, файлов: {len(self._items)}", flush=True)
+        print(f"[youtrack-att:{self.slug}] issues with attachments: {with_att}, files: {len(self._items)}", flush=True)
 
         counts = {"ok": 0, "scan": 0, "empty": 0, "gone": 0, "big": 0,
                   "unreadable": 0, "unsupported": 0, "noextractor": 0, "error": 0}
@@ -245,7 +245,7 @@ class YouTrackAttSource(Source):
             ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
             if ext not in SUPPORTED_EXTS:
                 counts["unsupported"] += 1
-                skipped_types[ext or "(без расширения)"] = skipped_types.get(ext or "(без расширения)", 0) + 1
+                skipped_types[ext or "(no extension)"] = skipped_types.get(ext or "(no extension)", 0) + 1
                 continue
             if ext not in avail:
                 counts["noextractor"] += 1
@@ -254,35 +254,35 @@ class YouTrackAttSource(Source):
             size = att.get("size")
             if isinstance(size, (int, float)) and size > MAX_ATT_BYTES:
                 counts["big"] += 1
-                print(f"[youtrack-att:{self.slug}] {item}: больше предела {MAX_ATT_BYTES // (1024 * 1024)} MiB — пропуск", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: larger than limit {MAX_ATT_BYTES // (1024 * 1024)} MiB — skipping", flush=True)
                 continue
 
             url = self._att_url(att)
             if not url:
                 counts["unreadable"] += 1
-                print(f"[youtrack-att:{self.slug}] {item}: у вложения нет url — пропуск", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: attachment has no url — skipping", flush=True)
                 continue
             try:
                 body = self._download(item, url)
             except _Gone as e:
                 counts["gone"] += 1
-                print(f"[youtrack-att:{self.slug}] {item}: {e}, точки будут сняты", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: {e}, points will be removed", flush=True)
                 continue
             except _TooBig as e:
                 counts["big"] += 1
-                print(f"[youtrack-att:{self.slug}] {item}: {e} — пропуск", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: {e} — skipping", flush=True)
                 continue
             except _Transient as e:
                 counts["error"] += 1
                 self._errors.append(f"{item}: {e}")
-                print(f"[youtrack-att:{self.slug}] {item}: {e} — временная ошибка", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: {e} — temporary error", flush=True)
                 continue
 
             try:
                 text = extract(body, name).strip()
             except NoTextLayer as e:
                 counts["scan"] += 1
-                print(f"[youtrack-att:{self.slug}] {item}: {e} — пропуск", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: {e} — skipping", flush=True)
                 continue
             except ExtractorUnavailable as e:
                 counts["noextractor"] += 1
@@ -291,11 +291,11 @@ class YouTrackAttSource(Source):
                 continue
             except ExtractorError as e:
                 counts["unreadable"] += 1
-                print(f"[youtrack-att:{self.slug}] {item}: файл не читается ({e}) — пропуск", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: file unreadable ({e}) — skipping", flush=True)
                 continue
             if len(text) < MIN_CHARS:
                 counts["empty"] += 1
-                print(f"[youtrack-att:{self.slug}] {item}: пустой документ — пропуск", flush=True)
+                print(f"[youtrack-att:{self.slug}] {item}: empty document — skipping", flush=True)
                 continue
 
             parts = [f"{number} — {name}", text]
@@ -320,34 +320,34 @@ class YouTrackAttSource(Source):
             counts["ok"] += 1
 
         summary = (
-            f"[youtrack-att:{self.slug}] проиндексировано {counts['ok']}, сканов {counts['scan']}, "
-            f"пустых {counts['empty']}, удалённых {counts['gone']}, oversized {counts['big']}, "
-            f"нечитаемых {counts['unreadable']}, других типов {counts['unsupported']}, "
-            f"без экстрактора {counts['noextractor']}, ошибок {counts['error']}"
+            f"[youtrack-att:{self.slug}] indexed {counts['ok']}, scans {counts['scan']}, "
+            f"empty {counts['empty']}, removed {counts['gone']}, oversized {counts['big']}, "
+            f"unreadable {counts['unreadable']}, other types {counts['unsupported']}, "
+            f"no extractor {counts['noextractor']}, errors {counts['error']}"
         )
         print(summary, flush=True)
         if skipped_types:
             detail = ", ".join(f"{k}×{v}" for k, v in sorted(skipped_types.items()))
-            print(f"[youtrack-att:{self.slug}] пропущенные типы (OCR вне объёма): {detail}", flush=True)
+            print(f"[youtrack-att:{self.slug}] skipped types (OCR out of scope): {detail}", flush=True)
         if noextractor:
             detail = ", ".join(f"{k}×{v}" for k, v in sorted(noextractor.items()))
-            print(f"[youtrack-att:{self.slug}] нет библиотеки экстрактора: {detail} — мягкая деградация", flush=True)
+            print(f"[youtrack-att:{self.slug}] no extractor library: {detail} — soft degradation", flush=True)
 
     def documents(self) -> Iterator[Doc]:
         yield from self._docs
         if self._errors:
-            # временные сбои блокируют prune цикла (app.py: complete=False), поэтому
-            # сетевой сбой или протухшая сессия не снимают уже проиндексированные вложения.
-            # 404/410 ошибками не считаются: их точки снимаются намеренно.
+            # temporary failures block the cycle's prune (app.py: complete=False), so
+            # a network failure or expired session does not remove already indexed attachments.
+            # 404/410 are not counted as errors: their points are intentionally removed.
             preview = "; ".join(self._errors[:10])
             raise RuntimeError(
-                f"временных сбоев при скачивании вложений: {len(self._errors)} ({preview})"
+                f"transient attachment download failures: {len(self._errors)} ({preview})"
             )
 
 
 @register_source("youtrack-att")
 def create(env: dict) -> YouTrackAttSource | None:
-    """Гейт: RAG_YT_ATTACHMENTS не включён или нет YOUTRACK_TOKEN — источника нет."""
+    """Gate: RAG_YT_ATTACHMENTS not enabled or no YOUTRACK_TOKEN — no source."""
     toggle = (env.get("RAG_YT_ATTACHMENTS") or "").strip().lower()
     if toggle not in ENABLE_VALUES:
         return None

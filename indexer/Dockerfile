@@ -29,10 +29,10 @@ COPY requirements-extractors.txt .
 RUN pip install --no-cache-dir -r requirements-extractors.txt
 
 COPY app.py .
-# общий модуль lexical-канала (должен быть байт-в-байт тем же, что в ../api)
+# Shared lexical-channel module (must be byte-for-byte identical to the one in ../api)
 COPY hybrid.py .
-# слой экстракторов документов (TB-49): pdf/docx/xlsx/pptx, ленивые импорты
+# Document extractor layer (TB-49): pdf/docx/xlsx/pptx, lazy imports
 COPY extractors/ extractors/
-# пакет источников (этап 4): реестр + коннекторы youtrack/kiwi/web/youtrack-att
+# Sources package (stage 4): registry + youtrack/kiwi/web/youtrack-att connectors
 COPY sources/ sources/
 CMD ["python", "app.py"]

@@ -1,17 +1,17 @@
-"""cmp_live.py - сверяет выдачу живого /search с офлайн-симуляцией gs_diag.py.
+"""cmp_live.py - compares live /search results with the offline gs_diag.py simulation.
 
-Зачем: офлайн-модель ранжера (gs_diag.py) подменяет живой API в свипах параметров.
-Пока она не доказана, её метрикам верить нельзя. Этот скрипт прогоняет каждый кейс
-двумя способами - `POST /search` и ранжирование в памяти - и требует совпадения
-списка id по позициям. Если списки разъезжаются, причина в эмбеддингах или
-фильтрах, а не в модели.
+Why: the offline reranker model (gs_diag.py) substitutes for the live API in parameter sweeps.
+Until it is proven, its metrics cannot be trusted. This script runs each case
+two ways - `POST /search` and in-memory ranking - and requires the id list to
+match by position. If the lists diverge, the cause is in the embeddings or
+filters, not in the model.
 
-Запуск (внутри контейнера индексатора, где есть сеть и до API, и до Qdrant):
+Run (inside the indexer container, where there is network to both the API and Qdrant):
 
     python3 /tmp/cmp_live.py
 
-Переменные: RAG_BASE, RAG_KEY, GS_SET, DIAG_TOPK, DIAG_BUDGET, TUNE_CACHE, CMP_OUT.
-Ключ наружу не печатается.
+Variables: RAG_BASE, RAG_KEY, GS_SET, DIAG_TOPK, DIAG_BUDGET, TUNE_CACHE, CMP_OUT.
+The key is not printed anywhere.
 """
 import importlib.util
 import json
@@ -97,16 +97,16 @@ def main():
             lines.append(f"  {mark}#{i+1} live : {fa}")
             lines.append(f"     #{i+1} offl : {fb}")
         lines.append("")
-    head = [f"кейсов={len(cases)} одинаковая выдача={same} "
-            f"только_живой_попал={len(only_live)} {only_live}",
-            f"только_офлайн_попал={len(only_off)} {only_off}",
-            f"живой hit={lv_hit}/{len(cases)} hit@3={lv_hit3}   "
-            f"офлайн hit={off_hit}/{len(cases)} hit@3={off_hit3}"]
+    head = [f"cases={len(cases)} identical_results={same} "
+            f"only_live_hit={len(only_live)} {only_live}",
+            f"only_offline_hit={len(only_off)} {only_off}",
+            f"live hit={lv_hit}/{len(cases)} hit@3={lv_hit3}   "
+            f"offline hit={off_hit}/{len(cases)} hit@3={off_hit3}"]
     lines[0:0] = head
     with open(OUT, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     print("\n".join(head))
-    print(f"отчёт: {OUT}")
+    print(f"report: {OUT}")
 
 
 if __name__ == "__main__":
