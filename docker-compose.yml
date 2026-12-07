@@ -85,6 +85,9 @@ services:
     volumes:
       - rag-embed-cache:/root/.cache/fastembed
       - rag-repos:/repos:ro  # per-source stats in /status
+      # stage-2 reranker weights (TB-50): host directory, not in git; the stage
+      # is off unless RAG_RERANK is set (see .env.example / api/rerank.py)
+      - ./rerank-model:/app/rerank-model:ro
     networks: [tamir-rag-net]
     depends_on:
       qdrant:
