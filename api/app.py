@@ -26,6 +26,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 import hybrid
+import rerank as rerank_mod
 
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://qdrant:6333")
 QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY", "")
@@ -84,6 +85,27 @@ SEARCH_FETCH_MIN = max(8, int(os.environ.get("RAG_SEARCH_FETCH_MIN", "64")))
 # stays untouched (only additive operations), the mode is enabled with one variable.
 # Empty string = mode disabled.
 JUNK_PATHS = [s.strip().lower() for s in os.environ.get("RAG_JUNK_PATHS", "").split(",") if s.strip()]
+
+# --- Stage-2 reranker (TB-50) -------------------------------------------------
+# Optional cross-encoder pass over the top-N stage-1 candidates. OFF by default:
+# the offline sweep on the 48-case golden set showed the best blend config
+# (mmarco-int8, N=30, weight=3) at MRR 0.565 vs 0.522 baseline — inside the noise
+# band — at +2.2 s per request. The stage is enabled by env and measured live
+# before it stays on. Model: mmarco-mMiniLMv2-L12-H384-v1 ONNX int8 (Apache-2.0),
+# weights are not in git (built into the image or mounted, see api/rerank.py).
+RERANK_MODE = os.environ.get("RAG_RERANK", "none").strip().lower()  # none|blend|ce
+RERANK_N = max(0, int(os.environ.get("RAG_RERANK_N", "30")))
+RERANK_WEIGHT = float(os.environ.get("RAG_RERANK_WEIGHT", "3.0"))
+RERANK_MAXLEN = max(32, int(os.environ.get("RAG_RERANK_MAXLEN", "256")))
+_rerank_model: rerank_mod.CrossEncoder | None = None
+
+
+def get_reranker() -> rerank_mod.CrossEncoder:
+    """Lazily created cross-encoder session (one per process)."""
+    global _rerank_model
+    if _rerank_model is None:
+        _rerank_model = rerank_mod.CrossEncoder(max_length=RERANK_MAXLEN)
+    return _rerank_model
 
 
 def r_ok(candidate: str) -> bool:
@@ -314,6 +336,10 @@ def status(request: Request):
         # path term parsing: 1 = snake_case/camelCase are split, 0 = whole
         "path_tokens": hybrid.PATH_TOKEN_MODE,
         "path_ext_stop": int(hybrid.PATH_EXT_STOP_ON),
+        # stage-2 reranker (TB-50): mode none|blend|ce, top-N width, blend weight
+        "rerank_mode": RERANK_MODE,
+        "rerank_n": RERANK_N,
+        "rerank_weight": RERANK_WEIGHT,
     }
     return out
 
@@ -478,6 +504,16 @@ def search(request: Request, req: SearchRequest):
     # empty fragments sit in Top-K, which the budget does not even count.
     hydrated = hydrate_texts(by_id)
 
+    # 3d) stage-2 reranker (TB-50): re-order the top-N candidates by a multilingual
+    # cross-encoder. OFF by default (RAG_RERANK=none); blend mode multiplies the RRF
+    # score by the CE probability. Soft degradation: a model failure keeps the
+    # stage-1 order and is reported in the response, never breaks the search.
+    rerank_stats = {"mode": RERANK_MODE, "n": 0, "scored": 0, "error": None}
+    if RERANK_MODE != "none" and RERANK_N > 0:
+        merged, rerank_stats = rerank_mod.rerank(
+            req.query, merged, RERANK_N, RERANK_MODE, RERANK_WEIGHT,
+            model=get_reranker())
+
     # 4) context budget in real BPE tokens (not characters)
     if JUNK_PATHS:
         before = len(merged)
@@ -527,6 +563,7 @@ def search(request: Request, req: SearchRequest):
                 "url": h["url"],
                 "tokens": h["token_count"],
                 **({"truncated": True} if h.get("truncated") else {}),
+                **({"rerank": h["rerank_score"]} if h.get("rerank_score") is not None else {}),
             }
             for i, h in enumerate(out)
         ],
@@ -538,4 +575,5 @@ def search(request: Request, req: SearchRequest):
         "merged": len(merged),
         "junk_dropped": junk_dropped,
         "hydrated": hydrated,
+        "rerank": rerank_stats,
     }
