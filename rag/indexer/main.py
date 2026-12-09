@@ -1,4 +1,4 @@
-"""Git Indexer: GitHub -> chunks -> Qdrant. Incrementally, once per RAG_POLL_SECONDS.
+"""Git Indexer: GitHub -> chunks -> Qdrant. Incrementally, once per RAG_SYNC_INTERVAL_SEC.
 
 Correctness model (see CHANGE-PLAN.md):
 - the source of truth is the sha256 of the file content, not the git-diff; the commit only informs the payload;
@@ -14,6 +14,24 @@ Qdrant, load the embedding model, load the state, then the poll loop. The
 cycle logic lives in ``rag.indexer.sync``, the write path in
 ``rag.indexer.indexing``, the Qdrant layer in ``rag.indexer.store``.
 
+Schedule (plan item 20): the cycle interval is ``RAG_SYNC_INTERVAL_SEC``
+(falling back to the legacy ``RAG_POLL_SECONDS``). ``RAG_SYNC_WINDOW``
+("HH:MM-HH:MM", local time) restricts indexing to an activity window — outside
+it the loop sleeps until the window opens, reporting ``phase: window-paused``
+with ``sleep_seconds`` until the next cycle; the heartbeat is refreshed in
+chunks so the liveness signal never goes stale during a long sleep. A
+control-plane pause always wins over the window (``sync_all`` skips paused
+cycles). ``RAG_SYNC_ON_START=0`` defers the first cycle by one interval. The
+window arithmetic is pure and lives in ``rag.indexer.schedule``.
+
+Embedding models (plan item 34): ``RAG_EMBED_MODELS`` plans one collection per
+model (``code_<name>`` or an explicit name); every planned collection is
+ensured at startup and the model->collection map is printed. The sync loop
+itself keeps indexing with the default model into the default collection —
+per-collection writes, the ``/status`` section and the API collection parameter
+are the follow-up batch (the config layer in ``rag.indexer.models`` is ready
+for them).
+
 Observability (TB-55): every cycle gets a ``run_id`` (printed to the log so
 the error journal can be cross-referenced with the server log), the heartbeat
 file is written at the cycle start and end, and stale event files are pruned
@@ -21,34 +39,76 @@ at startup.
 """
 import sys
 import time
+from datetime import datetime
 
 from fastembed import TextEmbedding
 
 from rag import control, events
-from rag.indexer.settings import MODEL, POLL_SECONDS, RAG_REPOS
+from rag.indexer import models as embed_models
+from rag.indexer import schedule
+from rag.indexer.settings import RAG_REPOS, SYNC_INTERVAL_SEC, SYNC_ON_START, SYNC_WINDOW
 from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
 from rag.indexer.store import ensure_collection
 from rag.indexer.sync import sync_all
 
+# while window-paused the loop wakes this often: the heartbeat (the liveness
+# signal) must not go stale during a sleep that can last hours
+_WINDOW_WAKE_CHUNK_SEC = 60
+
 
 def main():
-    print(f"indexer start: repos={RAG_REPOS} model={MODEL} sources={source_names()}", flush=True)
+    entries = embed_models.active_models()
+    default = next(e for e in entries if e["default"])
+    plan = ", ".join(f"{e['name']}->{e['collection']}" for e in entries)
+    print(f"indexer start: repos={RAG_REPOS} model={default['model']} "
+          f"models=[{plan}] sources={source_names()}", flush=True)
     for _ in range(60):
         try:
-            ensure_collection()
+            # every planned collection exists before the first cycle (item 34):
+            # with the default single-model config this is exactly the old
+            # ensure_collection() call
+            for e in entries:
+                ensure_collection(e["collection"], e["dim"])
             break
         except Exception as e:
             print(f"qdrant wait: {e}", flush=True)
             time.sleep(5)
     else:
         sys.exit("Qdrant unavailable")
-    model = TextEmbedding(MODEL)
+    model = TextEmbedding(default["model"])
     print("model loaded", flush=True)
     events.prune_old()
     state = load_state()
     cycle = 0
+    # RAG_SYNC_ON_START=0: the first cycle waits one interval instead of firing
+    # immediately at startup (the window still has priority over this deferral)
+    defer_first = not SYNC_ON_START
     while True:
+        now = datetime.now()  # the activity window is local time
+        if not schedule.window_allows(now, SYNC_WINDOW):
+            wait = schedule.seconds_until_window_open(now, SYNC_WINDOW)
+            events.write_heartbeat({
+                "cycle": cycle,
+                "phase": "window-paused",
+                "run_id": events.current_run(),
+                "window": SYNC_WINDOW or None,
+                "paused": control.is_paused(),  # the pause has priority over the window
+                "sleep_seconds": wait,
+            })
+            time.sleep(min(wait, _WINDOW_WAKE_CHUNK_SEC))
+            continue
+        if defer_first:
+            defer_first = False
+            print("first cycle deferred (RAG_SYNC_ON_START=0)", flush=True)
+            events.write_heartbeat({
+                "cycle": cycle,
+                "phase": "idle",
+                "run_id": events.current_run(),
+                "sleep_seconds": SYNC_INTERVAL_SEC,
+            })
+            time.sleep(SYNC_INTERVAL_SEC)
+            continue
         cycle += 1
         run_id = events.new_run_id()
         events.set_run(run_id)
@@ -72,9 +132,9 @@ def main():
             "phase": "idle",
             "run_id": run_id,
             "paused": control.is_paused(),  # the panel sees the pause in the liveness signal
-            "sleep_seconds": POLL_SECONDS,
+            "sleep_seconds": SYNC_INTERVAL_SEC,
         })
-        time.sleep(POLL_SECONDS)
+        time.sleep(SYNC_INTERVAL_SEC)
 
 
 if __name__ == "__main__":
