@@ -1,4 +1,4 @@
-# TAMIR RAG web panel backend — build context is the repository ROOT
+# RAG web panel backend — build context is the repository ROOT
 # (docker compose: context: ., dockerfile: docker/web.Dockerfile).
 FROM python:3.12-slim
 

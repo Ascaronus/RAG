@@ -11,6 +11,10 @@ Endpoint map:
   journal views (query texts and error details need the sensitive right);
 - ``GET /overview`` - component availability + resource usage in one poll
   (services, stats, disk, indexer heartbeat, model state via the API);
+- ``GET /connection`` - endpoints + copyable client config snippets (any
+  authenticated user; full API keys only with the sensitive right);
+- ``GET /resources`` - per-service limits/usage/recommendations;
+  ``POST /resources`` - apply + persist a selection (manage role only);
 - ``GET /control/state`` — pause/trigger/ack/rerank + docker service status;
 - ``POST /control/pause`` / ``/control/sync`` / ``/control/rerank`` /
   ``/control/docker`` — manage role only, allow-listed, audited;
@@ -20,14 +24,27 @@ Roles and the sensitive right are enforced on the server (see auth.py); the
 frontend is untrusted by design.
 """
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from rag import __version__, control, events
-from rag.web import auth, dockerctl, events_view, proxy, settings
+from rag.web import auth, clients, dockerctl, events_view, proxy, resources, settings
 
-app = FastAPI(title="TAMIR RAG Web Panel", version=__version__)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Startup: re-apply the persisted resource selections (best-effort).
+
+    ``docker update`` does not survive container recreation, so the panel
+    re-applies resources.json on every start. Any failure is logged inside
+    resources.reapply_selected() and never blocks the application start."""
+    resources.reapply_selected()
+    yield
+
+
+app = FastAPI(title="RAG Web Panel", version=__version__, lifespan=lifespan)
 
 # --- login throttle (in-memory, per IP: 10 failures per 5 minutes) ----------------
 _FAILS: dict[str, list[float]] = {}
@@ -57,6 +74,12 @@ class RerankBody(BaseModel):
 class DockerBody(BaseModel):
     op: str                     # start | stop | restart | status
     service: str                # qdrant | indexer | api | mcp | web
+
+
+class ResourcesBody(BaseModel):
+    service: str                # qdrant | indexer | api | mcp | web
+    cpus: float | None = None   # at least one of cpus/memory_mb is required
+    memory_mb: float | None = None
 
 
 def _throttle(ip: str):
@@ -258,3 +281,50 @@ def control_docker(body: DockerBody, user: dict = Depends(auth.require_manage)):
 @app.get("/control/audit")
 def control_audit(limit: int = 200, user: dict = Depends(auth.require_manage)):
     return control.read_audit(limit=limit)
+
+
+# --- connection info and resource limits ----------------------------------------------------
+
+@app.get("/connection")
+def connection(user: dict = Depends(auth.require_user)):
+    """Endpoints + copyable client config snippets.
+
+    Any authenticated user may read it; the full API key values (and the real
+    key inside the curl snippets) are only included with the sensitive right -
+    without it the keys come back as previews and ``<KEY>`` placeholders."""
+    return clients.connection_response(user)
+
+
+@app.get("/resources")
+def resources_view(user: dict = Depends(auth.require_user)):
+    """Current limits/usage/recommendations per service + the saved selection."""
+    return resources.resources_response()
+
+
+@app.post("/resources")
+def resources_apply(body: ResourcesBody, user: dict = Depends(auth.require_manage)):
+    """Apply resource limits to a service (docker update) and persist them.
+
+    The selection is stored in the control volume (resources.json) and
+    re-applied on every panel start, so it survives container restarts."""
+    problem = resources.validate_selection(body.service, body.cpus, body.memory_mb)
+    if problem is not None:
+        status_code, detail = problem
+        _audit(user, "resources_apply", body.model_dump(), result="error")
+        raise HTTPException(status_code=status_code, detail=detail)
+    applied = {}
+    if body.cpus is not None:
+        applied["cpus"] = body.cpus
+    if body.memory_mb is not None:
+        applied["memory_mb"] = body.memory_mb
+    ok, out = dockerctl.docker(
+        resources.update_args(body.service, body.cpus, body.memory_mb))
+    if not ok:
+        _audit(user, "resources_apply", body.model_dump(), result="error")
+        raise HTTPException(status_code=502,
+                            detail=f"docker update failed: {out[:300]}")
+    selected = resources.save_selection(body.service, body.cpus,
+                                        body.memory_mb, user["user"])
+    _audit(user, "resources_apply", body.model_dump())
+    return {"ok": True, "service": body.service, "applied": applied,
+            "selected": selected}

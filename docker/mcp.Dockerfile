@@ -1,4 +1,4 @@
-# TAMIR RAG MCP server — build context is the repository ROOT (docker compose:
+# RAG MCP server — build context is the repository ROOT (docker compose:
 # context: ., dockerfile: docker/mcp.Dockerfile).
 FROM python:3.12-slim
 

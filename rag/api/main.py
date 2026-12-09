@@ -1,4 +1,4 @@
-"""TAMIR RAG API: retrieval-only search over the index (no generation).
+"""RAG API: retrieval-only search over the index (no generation).
 
 Hybrid (stage 6): a dense channel (cosine over MiniLM in the `code` collection)
 plus a lexical channel (BM25-sparse in the `code_lex` collection), merged — RRF
@@ -26,7 +26,7 @@ from fastapi import FastAPI
 from rag import __version__
 from rag.api.routes import health, metrics, search, status
 
-app = FastAPI(title="TAMIR RAG API", version=__version__)
+app = FastAPI(title="RAG API", version=__version__)
 app.include_router(health.router)
 app.include_router(status.router)
 app.include_router(search.router)

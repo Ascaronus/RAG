@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tamir-rag"
-version = "0.4.0"
+name = "rag-stack"
+dynamic = ["version"]
 description = "Retrieval-only RAG: dense + lexical hybrid search over code, tasks and test cases (no generation, no LLM)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -21,6 +21,11 @@ dev = [
     "httpx>=0.27",
     "tiktoken>=0.8",
 ]
+
+[tool.setuptools.dynamic]
+# The VERSION file at the repo root is the single source of truth for the
+# version; tests/test_version.py guards the consistency with rag.__version__.
+version = {file = ["VERSION"]}
 
 [tool.setuptools.packages.find]
 include = ["rag*"]

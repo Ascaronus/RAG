@@ -1,4 +1,4 @@
-# TAMIR RAG indexer — build context is the repository ROOT (docker compose:
+# RAG indexer — build context is the repository ROOT (docker compose:
 # context: ., dockerfile: docker/indexer.Dockerfile).
 FROM python:3.12-slim
 
