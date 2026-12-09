@@ -18,7 +18,7 @@ from rag.indexer.gitops import git, sync_repo
 from rag.indexer.indexing import index_document, index_file, sweep_orphans
 from rag.indexer.settings import MAX_FILE_KB, RAG_REPOS, REPOS_DIR
 from rag.indexer.sources import create_source, source_names
-from rag.indexer.state import save_state
+from rag.indexer.state import mark_attempt, mark_result, save_state
 from rag.indexer.store import delete_ids, ensure_lex_collection, lex_reconcile
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -29,9 +29,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     repo_dir = REPOS_DIR / slug.replace("/", "__")
+    mark_attempt(state, slug)
     try:
         _, commit = sync_repo(slug)
     except Exception as e:
+        mark_result(state, slug, "error", str(e))
+        save_state(state)
         print(f"[{slug}] git: {e}", flush=True)
         return
     st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
@@ -60,6 +63,9 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         or prev_files.get(p, {}).get("chunker") != CHUNKER_VERSION
     ]
     if st.get("commit") == commit and not stale_files and not changed:
+        # a check without changes is a success: it updates last_success_at (TB-55)
+        mark_result(state, slug, "ok")
+        save_state(state)
         return
     print(
         f"[{slug}] commit {commit[:8]}: files {len(tracked)}, reindexing {len(changed)}, "
@@ -68,10 +74,12 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     )
 
     done = 0
+    cycle_failures = 0
     for p in changed:
         try:
             new_ids = index_file(model, slug, commit, p, repo_dir)
         except Exception as e:
+            cycle_failures += 1
             failed = st.setdefault("failed", {})
             rec = failed.setdefault(p, {"count": 0})
             rec["count"] += 1
@@ -113,6 +121,10 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         "skipped_unchanged": len(tracked) - len(changed),
         "failed_files": len(st.get("failed", {})),
     }
+    # per-file failures do not fail the cycle, but they are not a full success
+    # either: "partial" updates the attempt only, never last_success_at (TB-55)
+    mark_result(state, slug, "partial" if cycle_failures else "ok",
+                f"{cycle_failures} file(s) failed in this cycle" if cycle_failures else None)
     save_state(state)
 
 
@@ -124,9 +136,12 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     (a network error halfway — the points are intact, their state is not touched).
     """
     key = f"{src.name}:{src.slug}"
+    mark_attempt(state, key)
     try:
         src.sync()
     except Exception as e:
+        mark_result(state, key, "error", str(e))
+        save_state(state)
         print(f"[{key}] sync failed (skipping this source in this cycle): {e}", flush=True)
         return
     st = state.setdefault(key, {"commit": "", "files": {}, "failed": {}, "stats": {}})
@@ -135,6 +150,8 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     seen: set[str] = set()
     skipped = 0
     complete = False
+    interrupted: str | None = None
+    cycle_failures = 0
     try:
         for doc in src.documents():
             seen.add(doc.id)
@@ -146,6 +163,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
             try:
                 new_ids = index_document(model, src, doc)
             except Exception as e:
+                cycle_failures += 1
                 failed = st.setdefault("failed", {})
                 rec = failed.setdefault(doc.id, {"count": 0})
                 rec["count"] += 1
@@ -166,6 +184,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
             st.get("failed", {}).pop(doc.id, None)
         complete = True
     except Exception as e:
+        interrupted = str(e)
         print(f"[{key}] documents() interrupted: {e} — no prune or sweep in this cycle", flush=True)
 
     if complete:
@@ -182,6 +201,15 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
         "skipped_unchanged": skipped,
         "failed": len(st.get("failed", {})),
     }
+    # an interrupted walk or per-document failures are a partial attempt: the
+    # success time is updated only by a fully successful cycle (TB-55)
+    if not complete:
+        mark_result(state, key, "partial", interrupted or "document walk interrupted")
+    elif cycle_failures:
+        mark_result(state, key, "partial",
+                    f"{cycle_failures} document(s) failed in this cycle")
+    else:
+        mark_result(state, key, "ok")
     save_state(state)
 
 
@@ -200,6 +228,8 @@ def sync_external(model: "TextEmbedding", state: dict):
         try:
             sync_source_index(model, state, src)
         except Exception as e:
+            mark_result(state, f"{src.name}:{src.slug}", "error", str(e))
+            save_state(state)
             print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
     # sources that were disabled (env removed): we clean their points from the index
     active = {f"{s.name}:{s.slug}" for s in enabled}
@@ -219,6 +249,8 @@ def sync_all(model: "TextEmbedding", state: dict):
         try:
             sync_repo_index(model, state, slug)
         except Exception as e:
+            mark_result(state, slug, "error", str(e))
+            save_state(state)
             print(f"[{slug}] cycle error: {e}", flush=True)
     sync_external(model, state)
     # repos removed from RAG_REPOS: we clean their points from the index

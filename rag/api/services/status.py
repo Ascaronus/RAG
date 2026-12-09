@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from rag import config, lexical
 from rag.api import deps, settings
-from rag.api.services import lexical_channel
+from rag.api.services import freshness, lexical_channel
 from rag.qdrant import QdrantError
 
 
@@ -68,4 +68,8 @@ def build_status() -> dict:
         "rerank_n": settings.RERANK_N,
         "rerank_weight": settings.RERANK_WEIGHT,
     }
+    # TB-55 freshness: per-source attempt/success times from the indexer's
+    # state.json (read-only mount). Additive: existing keys keep their meaning;
+    # null when the state is not readable — a missing measurement is not zero.
+    out["sources"] = freshness.sources_summary()
     return out
