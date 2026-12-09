@@ -95,7 +95,7 @@ eval/          # golden set и замеры качества поиска
 | Источник | Что индексируется | Коннектор |
 |---|---|---|
 | git | `your-org/qa-automation`, `your-org/app` | GitHub Contents API, клон в том `rag-repos` |
-| YouTrack | задачи проекта `SHORTNAME` (`youtrack.example.com`) | REST, Bearer-токен (`rag/indexer/sources/youtrack.py`) |
+| YouTrack | задачи проекта `YOUTRACK_PROJECT` (или произвольный фильтр `YOUTRACK_QUERY`) (`youtrack.example.com`) | REST, Bearer-токен (`rag/indexer/sources/youtrack.py`) |
 | Kiwi TCMS | тест-кейсы QA (`tcms.example.com`) | JSON-RPC 2.0 (`rag/indexer/sources/kiwi.py`) |
 | web | страницы белого списка `RAG_WEB_URLS` (обход только внутри хоста/префикса путей из списка) | trafilatura, Basic-auth, robots.txt (`rag/indexer/sources/web_pages.py`) |
 
