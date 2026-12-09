@@ -46,6 +46,27 @@ def service_status(service: str) -> dict:
             "status": out if ok else "unknown"}
 
 
+def container_limits(container: str) -> dict | None:
+    """Current resource limits of a container: {"cpus", "memory_mb"}.
+
+    ``docker inspect`` of ``.HostConfig.NanoCpus`` / ``.HostConfig.Memory``:
+    0 means "not set" (unlimited). Returns None when the container cannot be
+    inspected (missing or not running). Never raises."""
+    ok, out = docker(["inspect", "--format",
+                      "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}", container])
+    if not ok:
+        return None
+    parts = out.split()
+    if len(parts) != 2:
+        return None
+    try:
+        nano_cpus = int(parts[0])
+        memory = int(parts[1])
+    except ValueError:
+        return None
+    return {"cpus": nano_cpus / 1e9, "memory_mb": memory / 1048576}
+
+
 def service_action(op: str, service: str) -> dict:
     """Allow-listed start/stop/restart. Returns {"ok", "op", "service", "detail"}."""
     ok, reason = control.validate_docker_op(op, service)
