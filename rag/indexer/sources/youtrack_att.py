@@ -4,9 +4,10 @@ Downloads PDF/Office documents (specs, specifications, contracts,
 test spreadsheets) from issue attachments and hands them to the indexer as text. Other types (PNG screenshots, etc.)
 are skipped: OCR of scans and images — out of scope for this task.
 
-- Gate: RAG_YT_ATTACHMENTS (1/on/true/yes) + YOUTRACK_TOKEN — without them the source
-  is not created (like youtrack/kiwi/web). YOUTRACK_URL/YOUTRACK_PROJECT/
-  YOUTRACK_QUERY — the same as the youtrack connector (same API, same project).
+- Gate: RAG_YT_ATTACHMENTS (1/on/true/yes) + YOUTRACK_TOKEN + a scope
+  (YOUTRACK_PROJECT or YOUTRACK_QUERY) — without them the source is not created
+  (like youtrack/kiwi/web). YOUTRACK_URL/YOUTRACK_PROJECT/YOUTRACK_QUERY — the
+  same as the youtrack connector (same API, same project).
 - Extraction — the `extractors` layer (pypdf/python-docx/openpyxl/python-pptx,
   a separate image layer): a PDF without a text layer (scan) — a deterministic
   skip with a log; a corrupt file — skip with a log; a missing library
@@ -45,7 +46,7 @@ from rag.indexer.extractors import (
 
 from .base import USER_AGENT, Doc, Source
 from .registry import register_source
-from .youtrack import DEFAULT_PROJECT, DEFAULT_URL
+from .youtrack import DEFAULT_URL
 
 REQUEST_TIMEOUT = 30         # API issue selection
 DOWNLOAD_TIMEOUT = 60        # file download
@@ -347,14 +348,18 @@ class YouTrackAttSource(Source):
 
 @register_source("youtrack-att")
 def create(env: dict) -> YouTrackAttSource | None:
-    """Gate: RAG_YT_ATTACHMENTS not enabled or no YOUTRACK_TOKEN — no source."""
+    """Gate: RAG_YT_ATTACHMENTS not enabled, no YOUTRACK_TOKEN, or no scope — no source."""
     toggle = (env.get("RAG_YT_ATTACHMENTS") or "").strip().lower()
     if toggle not in ENABLE_VALUES:
         return None
     token = (env.get("YOUTRACK_TOKEN") or "").strip()
     if not token:
         return None
-    url = (env.get("YOUTRACK_URL") or "").strip() or DEFAULT_URL
-    project = (env.get("YOUTRACK_PROJECT") or "").strip() or DEFAULT_PROJECT
+    project = (env.get("YOUTRACK_PROJECT") or "").strip()
     query = (env.get("YOUTRACK_QUERY") or "").strip()
+    if not project and not query:
+        # same scope gate as youtrack: without a selection the source would
+        # fail with HTTP 400 invalid_query on every cycle
+        return None
+    url = (env.get("YOUTRACK_URL") or "").strip() or DEFAULT_URL
     return YouTrackAttSource(url, token, project, query)

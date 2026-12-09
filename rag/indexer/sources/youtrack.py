@@ -3,7 +3,9 @@
 env: YOUTRACK_URL (default https://youtrack.example.com), YOUTRACK_TOKEN —
 a permanent token, ONLY from the environment; without a token the source is not created.
 YOUTRACK_PROJECT (the project's shortName, e.g. `PROJ`) and YOUTRACK_QUERY (default
-"project:<project>") — what exactly to restrict the selection by.
+"project:<project>") — what exactly to restrict the selection by; a source without a
+scope (neither project nor query) is not created either — the placeholder query is
+never sent, it fails with HTTP 400 invalid_query on every cycle.
 Authentication — the `Authorization: Bearer <token>` header
 (on this build X-YouTrack-Access-Token does not work).
 
@@ -24,7 +26,6 @@ from .base import USER_AGENT, Doc, Source
 from .registry import register_source
 
 DEFAULT_URL = "https://youtrack.example.com"
-DEFAULT_PROJECT = "SHORTNAME"  # the project's shortName in YouTrack (issues look like NN-1); set your own
 REQUEST_TIMEOUT = 30
 PAGE_SIZE = 50          # max per REST v1 request
 MAX_ISSUES = 2000       # insurance against infinite pagination
@@ -143,6 +144,7 @@ class YouTrackSource(Source):
         issues: list[dict] = []
         start = 0
         query = self.query
+        prev_ids: set[str] | None = None
         while start < MAX_ISSUES:
             page = self._get(
                 "/api/issues",
@@ -152,6 +154,17 @@ class YouTrackSource(Source):
                 # YouTrack responds with an object with a message when the request is invalid
                 msg = page.get("error") or page.get("message") or str(page)[:200]
                 raise RuntimeError(f"YouTrack /api/issues: {msg}")
+            # Same protection as youtrack-att: a build that ignores start repeats the
+            # same selection on every request (verified: 40 identical requests per
+            # cycle for a 55-issue project). An identical page a second time — the
+            # selection was fetched completely, spinning pagination further is
+            # pointless.
+            ids = {str(i.get("id")) for i in page if isinstance(i, dict)}
+            if prev_ids is not None and ids == prev_ids and page:
+                print(f"[youtrack:{self.slug}] server returned an identical page "
+                      f"— pagination not supported by the build, stopping", flush=True)
+                break
+            prev_ids = ids
             issues.extend(page)
             if len(page) < PAGE_SIZE:
                 break
@@ -238,11 +251,16 @@ class YouTrackSource(Source):
 
 @register_source("youtrack")
 def create(env: dict) -> YouTrackSource | None:
-    """Gate: no YOUTRACK_TOKEN — no source."""
+    """Gate: no YOUTRACK_TOKEN, or no scope to select by — no source."""
     token = (env.get("YOUTRACK_TOKEN") or "").strip()
     if not token:
         return None
-    url = (env.get("YOUTRACK_URL") or "").strip() or DEFAULT_URL
-    project = (env.get("YOUTRACK_PROJECT") or "").strip() or DEFAULT_PROJECT
+    project = (env.get("YOUTRACK_PROJECT") or "").strip()
     query = (env.get("YOUTRACK_QUERY") or "").strip()
+    if not project and not query:
+        # without a scope the factory used to fall back to a placeholder project
+        # and send the literal `project:SHORTNAME` query: HTTP 400 invalid_query
+        # on every cycle; an unscoped source is simply not created instead
+        return None
+    url = (env.get("YOUTRACK_URL") or "").strip() or DEFAULT_URL
     return YouTrackSource(url, token, project, query)
