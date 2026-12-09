@@ -26,38 +26,46 @@ def qdrant(path: str, method: str = "GET", body: dict | None = None) -> dict:
     return CLIENT.request(path, method, body)
 
 
-def ensure_collection():
-    """Creates the collection; on a dimension mismatch it does NOT silently drop data."""
+def ensure_collection(name: str | None = None, dim: int | None = None):
+    """Creates the collection; on a dimension mismatch it does NOT silently drop data.
+
+    ``name``/``dim`` default to the configured collection (COLLECTION/DIM); the
+    multi-model plan (``RAG_EMBED_MODELS``, plan item 34) passes its own
+    collection and dimension per entry.
+    """
+    name = name or COLLECTION
+    dim = dim or DIM
     try:
-        info = qdrant(f"/collections/{COLLECTION}")["result"]
+        info = qdrant(f"/collections/{name}")["result"]
         vectors_cfg = (info.get("config", {}).get("params", {}) or {}).get("vectors") or {}
         size = vectors_cfg.get("size") if isinstance(vectors_cfg, dict) else None
-        if size is not None and size != DIM:
+        if size is not None and size != dim:
             if not ALLOW_RECREATE:
                 sys.exit(
-                    f"collection {COLLECTION}: dim {size} != {DIM}. This would delete the entire index. "
+                    f"collection {name}: dim {size} != {dim}. This would delete the entire index. "
                     "Take a snapshot and run with RAG_ALLOW_RECREATE=true if recreation is agreed."
                 )
-            snap = qdrant(f"/collections/{COLLECTION}/snapshots", "POST")
+            snap = qdrant(f"/collections/{name}/snapshots", "POST")
             print(f"snapshot before recreating: {snap.get('result', {}).get('name', 'n/a')}", flush=True)
-            qdrant(f"/collections/{COLLECTION}", "DELETE")
+            qdrant(f"/collections/{name}", "DELETE")
         else:
             # the collection already exists — still bring the payload indexes up to date (idempotent)
-            index_payload_fields()
+            index_payload_fields(name)
             return
     except RuntimeError as e:
         if "HTTP 404" not in str(e):
             raise
     qdrant(
-        f"/collections/{COLLECTION}",
+        f"/collections/{name}",
         "PUT",
-        {"vectors": {"size": DIM, "distance": "Cosine"}},
+        {"vectors": {"size": dim, "distance": "Cosine"}},
     )
-    index_payload_fields()
+    index_payload_fields(name)
 
 
-def index_payload_fields():
+def index_payload_fields(name: str | None = None):
     """Payload indexes per the contract; PUT is idempotent — it can run every cycle."""
+    name = name or COLLECTION
     for field, ftype in (
         ("repo", "keyword"), ("path", "keyword"), ("commit", "keyword"),
         ("kind", "keyword"), ("source", "keyword"), ("url", "keyword"),
@@ -67,7 +75,7 @@ def index_payload_fields():
         ("text", "text"),
     ):
         qdrant(
-            f"/collections/{COLLECTION}/index",
+            f"/collections/{name}/index",
             "PUT",
             {"field_name": field, "field_type": ftype},
         )

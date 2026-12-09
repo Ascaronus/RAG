@@ -16,8 +16,25 @@ from rag import config  # noqa: E402  (set OMP before any BLAS-loaded import)
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 RAG_REPOS = [r.strip() for r in os.environ.get("RAG_REPOS", "").split(",") if r.strip()]
 POLL_SECONDS = int(os.environ.get("RAG_POLL_SECONDS", "300"))
+
+# Indexing schedule (plan item 20): explicit cycle interval, activity window
+# ("HH:MM-HH:MM" local time, empty = always) and on-start control. The window
+# arithmetic lives in ``rag.indexer.schedule`` (pure, tested); a control-plane
+# pause always wins over the window (the pause is checked inside sync_all).
+from rag.indexer.schedule import resolve_interval_sec  # noqa: E402
+
+SYNC_INTERVAL_SEC = resolve_interval_sec(os.environ.get("RAG_SYNC_INTERVAL_SEC", ""), POLL_SECONDS)
+SYNC_WINDOW = os.environ.get("RAG_SYNC_WINDOW", "").strip()
+# unset/empty = default (run on start); only 0/false/no defer the first cycle
+SYNC_ON_START = os.environ.get("RAG_SYNC_ON_START", "").strip().lower() not in ("0", "false", "no")
+
 MAX_FILE_KB = int(os.environ.get("RAG_MAX_FILE_KB", "128"))
 REPOS_DIR = Path(os.environ.get("RAG_REPOS_DIR", "/repos"))
+# Content deduplication (plan item 35): identical normalized text is indexed
+# once per (key, path); duplicates are flagged in state.json, never embedded.
+# Kill switch for the rare corpus that legitimately carries copies.
+DEDUP_ENABLED = os.environ.get("RAG_DEDUP", "1").strip().lower() not in ("0", "false", "no", "")
+
 # Recreating the collection on a dimension mismatch — only with explicit consent.
 ALLOW_RECREATE = os.environ.get("RAG_ALLOW_RECREATE", "").strip().lower() in ("1", "true", "yes")
 

@@ -1,0 +1,83 @@
+# Helm chart: RAG stack
+
+Chart разворачивает весь стек RAG (Qdrant + indexer + API + MCP + web-панель)
+в Kubernetes. Это аналог `docker-compose.yml` для кластеров: один узел
+(single-node, k3s/rke2) — «из коробки», multi-node требует RWX-хранилища
+(см. ниже).
+
+## Установка
+
+```bash
+helm install rag ./deploy/k8s \
+  --namespace rag --create-namespace \
+  --set secrets.qdrantApiKey="$(openssl rand -hex 32)" \
+  --set secrets.apiKeys="$(openssl rand -hex 24)" \
+  --set secrets.webSessionSecret="$(openssl rand -hex 32)" \
+  --set config.repos="your-org/app,your-org/docs"
+```
+
+Образы сервисов берутся из GHCR (`ghcr.io/ascaronus/rag-*:<версия>`) — их
+публикует `.github/workflows/publish.yml` на каждый тег. Если registry
+закрыт или образы лежат в другом месте, задайте `imageRegistry`/`imageTag`
+и `imagePullSecrets`.
+
+## Ключевые значения
+
+| Значение | По умолчанию | Назначение |
+| --- | --- | --- |
+| `imageRegistry` | `ghcr.io/ascaronus` | registry образов сервисов |
+| `imageTag` | версия chart'а | тег образов |
+| `qdrant.image` | `qdrant/qdrant:v1.16.0` | образ Qdrant |
+| `qdrant.persistence.size` | `8Gi` | PVC под данные Qdrant |
+| `indexer.replicas` | `1` | больше 1 безопасно только с distributed indexing |
+| `persistence.size` | `10Gi` | общий PVC (репозитории, журнал, control plane) |
+| `persistence.accessMode` | `ReadWriteOnce` | на multi-node поставьте RWX-класс |
+| `secrets.existingSecret` | — | внешний Secret вместо генерируемого чартом |
+| `web.dockerSocket` | `false` | доступ к docker.sock для управления контейнерами |
+| `config.repos` | — | список `org/repo` для индексации |
+| `config.extra` | `{}` | произвольные переменные окружения всем сервисам |
+
+Полный список — в `values.yaml`.
+
+## Секреты
+
+Чарт создаёт один Secret со всеми ключами (`QDRANT_API_KEY`, `RAG_API_KEYS`,
+`RAG_WEB_SESSION_SECRET`, `RAG_WEB_USERS`, токены внешних источников).
+Альтернатива — `secrets.existingSecret`: ваш Secret (например, из External
+Secrets) с теми же именами ключей. Пустые значения секретов выключают
+соответствующий источник — та же семантика, что и в `.env`.
+
+## Хранилище
+
+Три каталога compose-томов (`rag-repos`, `rag-events`, `rag-control`)
+смонтированы как подкаталоги `repos/`, `events/`, `control/` одного PVC
+через `subPath`. Кэш модели эмбеддингов — `emptyDir` (перекачивается при
+перезапуске, не требует персистентности).
+
+`ReadWriteOnce` означает, что все поды должны работать на одном узле. На
+multi-node кластере укажите RWX-класс в `persistence.storageClass`
+(для `qdrant.persistence.storageClass` оставьте RWO: single-node реплика
+Qdrant — единственный поддерживаемый режим).
+
+## Что не перенесено из compose
+
+- **Reranker-веса** (`./rerank-model`): stage-2 выключен по умолчанию, для
+  включения добавьте PVC/init-контейнер с весами и смонтируйте в `/rerank-model`.
+- **Управление контейнерами** (`/var/run/docker.sock`): выключено
+  (`web.dockerSocket: false`) — это root-эквивалентный доступ к узлу.
+- **Привязка портов к loopback/Tailscale**: в кластере всё ClusterIP;
+  наружу выпускайте через Ingress/LoadBalancer сами и закрывайте аутентификацией.
+
+## Проверка
+
+```bash
+helm lint ./deploy/k8s
+helm template rag ./deploy/k8s   # отрендеренные манифесты
+```
+
+После установки — smoke test (печатаются в выводе `helm install`):
+
+```bash
+kubectl -n rag port-forward svc/rag-api 8080:8080
+curl -s http://127.0.0.1:8080/health
+```

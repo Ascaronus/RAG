@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rag.fullname" . }}-api
+  labels:
+    {{- include "rag.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  # Recreate: the shared RWO PVC must detach before the new pod attaches.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "rag.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        {{- include "rag.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: api
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: api
+          image: {{ include "rag.image" (dict "ctx" $ "service" "api") }}
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: {{ include "rag.fullname" . }}-config
+            - secretRef:
+                name: {{ include "rag.secretName" . }}
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: FASTEMBED_CACHE_PATH
+              value: /root/.cache/fastembed
+          ports:
+            - name: http
+              containerPort: {{ .Values.api.service.port }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: embed-cache
+              mountPath: /root/.cache/fastembed
+            - name: data
+              mountPath: /repos
+              subPath: repos
+              readOnly: true
+            - name: data
+              mountPath: /events
+              subPath: events
+            - name: data
+              mountPath: /control
+              subPath: control
+              readOnly: true
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+      volumes:
+        - name: embed-cache
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "rag.fullname" . }}-data
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

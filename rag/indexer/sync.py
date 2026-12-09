@@ -15,9 +15,10 @@ from typing import TYPE_CHECKING
 
 from rag import events
 from rag.chunking import CHUNKER_VERSION, indexable
+from rag.indexer.dedup import content_fingerprint, find_original
 from rag.indexer.gitops import git, sync_repo
 from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep_orphans
-from rag.indexer.settings import MAX_FILE_KB, RAG_REPOS, REPOS_DIR
+from rag.indexer.settings import DEDUP_ENABLED, MAX_FILE_KB, RAG_REPOS, REPOS_DIR
 from rag.indexer.sources import create_source, source_names
 from rag.indexer.state import mark_attempt, mark_result, save_state
 from rag.indexer.store import delete_ids, ensure_lex_collection, lex_reconcile
@@ -64,6 +65,21 @@ def _journal_upsert(op: str, source: str, path: str, chunks: int,
     })
 
 
+def _journal_duplicate(source: str, path: str, duplicate_of: str):
+    """Content duplicate (item 35): the normalized text is already indexed
+    under another (key, path); this copy was NOT embedded and stays out of the
+    index. ``duplicate_of`` is the ``"<key>/<path>"`` reference of the original
+    (e.g. ``"owner/repo/a.py"``, ``"youtrack:host/ISSUE-42"``).
+    """
+    events.append_event("indexing", {
+        "type": "doc_duplicate",
+        "run_id": events.current_run(),
+        "source": source,
+        "path": path,
+        "duplicate_of": duplicate_of,
+    })
+
+
 def _journal_progress(phase: str, processed: int, added: int, updated: int,
                       skipped: int, errors: int, total: int | None):
     """Progress of the current cycle. ``total`` is null when the volume of work
@@ -101,6 +117,9 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
 
     # walk the whole tree by content hash — git-diff is no longer the source of truth
     tracked: dict[str, str] = {}
+    # dedup keys (item 35) of the change candidates only: unchanged files are
+    # never re-scored, so their fingerprint is not needed this cycle
+    fingerprints: dict[str, str] = {}
     for rel in git(repo_dir, "ls-files").splitlines():
         if not indexable(rel):
             continue
@@ -108,7 +127,15 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         try:
             if fp.stat().st_size > MAX_FILE_KB * 1024:
                 continue
-            tracked[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+            raw = fp.read_bytes()
+            h = hashlib.sha256(raw).hexdigest()
+            tracked[rel] = h
+            prev_rec = prev_files.get(rel) or {}
+            if DEDUP_ENABLED and (prev_rec.get("hash") != h
+                                  or prev_rec.get("chunker") != CHUNKER_VERSION):
+                # fingerprint of the ORIGINAL text (same contract as the state
+                # hash): the scrubber does not participate in the dedup key
+                fingerprints[rel] = content_fingerprint(raw.decode("utf-8", errors="ignore"))
         except OSError:
             continue
 
@@ -136,6 +163,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     cycle_failures = 0
     added_count = 0
     updated_count = 0
+    duplicate_count = 0
     for p in changed:
         if control.is_paused():
             # a paused cycle stops at a saved batch boundary: the progress made
@@ -148,6 +176,29 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
                               len(changed) + len(stale_files))
             print(f"[{slug}] paused mid-cycle at {done}/{len(changed)}: state saved", flush=True)
             return
+        # content dedup (item 35): identical normalized text already indexed
+        # under another (key, path) — this copy is flagged and NOT embedded
+        if DEDUP_ENABLED:
+            csum = fingerprints.get(p)
+            dup_of = find_original(state, slug, p, csum) if csum else None
+            if dup_of:
+                old_ids = prev_files.get(p, {}).get("ids", [])
+                if old_ids:
+                    delete_ids(old_ids)
+                st["files"][p] = {
+                    "hash": tracked[p],
+                    "csum": csum,
+                    "chunker": CHUNKER_VERSION,
+                    "chunks": 0,
+                    "ids": [],
+                    "duplicate_of": dup_of,
+                }
+                st.get("failed", {}).pop(p, None)
+                duplicate_count += 1
+                done += 1
+                _journal_duplicate("git", p, dup_of)
+                print(f"[{slug}] {p}: duplicate of {dup_of} — not indexed", flush=True)
+                continue
         try:
             new_ids = index_file(model, slug, commit, p, repo_dir)
         except Exception as e:
@@ -168,12 +219,15 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         dropped = [i for i in old_ids if i not in set(new_ids)]
         if dropped:
             delete_ids(dropped)
-        st["files"][p] = {
+        rec = {
             "hash": tracked[p],
             "chunker": CHUNKER_VERSION,
             "chunks": len(new_ids),
             "ids": new_ids,
         }
+        if DEDUP_ENABLED and p in fingerprints:
+            rec["csum"] = fingerprints[p]  # the dedup key for the NEXT documents
+        st["files"][p] = rec
         st.get("failed", {}).pop(p, None)
         _journal_upsert(op, "git", p, len(new_ids),
                         title=p, url=git_blob_url(slug, commit, p))
@@ -202,6 +256,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         "chunks": sum(f.get("chunks", 0) for f in st["files"].values()),
         "skipped_unchanged": len(tracked) - len(changed),
         "failed_files": len(st.get("failed", {})),
+        "duplicates": duplicate_count,
     }
     # per-file failures do not fail the cycle, but they are not a full success
     # either: "partial" updates the attempt only, never last_success_at (TB-55)
@@ -244,6 +299,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     cycle_failures = 0
     added_count = 0
     updated_count = 0
+    duplicate_count = 0
     try:
         for doc in src.documents():
             if control.is_paused():
@@ -257,6 +313,28 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
             if prev.get("hash") == dhash and prev.get("chunker") == CHUNKER_VERSION:
                 skipped += 1
                 continue
+            # content dedup (item 35): identical normalized text already
+            # indexed under another (key, path) — flagged, NOT embedded
+            csum = content_fingerprint(doc.text) if DEDUP_ENABLED else ""
+            if DEDUP_ENABLED:
+                dup_of = find_original(state, key, doc.id, csum)
+                if dup_of:
+                    old_ids = prev.get("ids", [])
+                    if old_ids:
+                        delete_ids(old_ids)
+                    st["files"][doc.id] = {
+                        "hash": dhash,
+                        "csum": csum,
+                        "chunker": CHUNKER_VERSION,
+                        "chunks": 0,
+                        "ids": [],
+                        "duplicate_of": dup_of,
+                    }
+                    st.get("failed", {}).pop(doc.id, None)
+                    duplicate_count += 1
+                    _journal_duplicate(src.name, doc.id, dup_of)
+                    print(f"[{key}] {doc.id}: duplicate of {dup_of} — not indexed", flush=True)
+                    continue
             try:
                 new_ids = index_document(model, src, doc)
             except Exception as e:
@@ -277,12 +355,15 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
             dropped = [i for i in old_ids if i not in set(new_ids)]
             if dropped:
                 delete_ids(dropped)
-            st["files"][doc.id] = {
+            rec = {
                 "hash": dhash,
                 "chunker": CHUNKER_VERSION,
                 "chunks": len(new_ids),
                 "ids": new_ids,
             }
+            if DEDUP_ENABLED:
+                rec["csum"] = csum  # the dedup key for the NEXT documents
+            st["files"][doc.id] = rec
             st.get("failed", {}).pop(doc.id, None)
             _journal_upsert(op, src.name, doc.id, len(new_ids),
                             title=doc.title, url=doc.url)
@@ -307,6 +388,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
         "chunks": sum(f.get("chunks", 0) for f in st["files"].values()),
         "skipped_unchanged": skipped,
         "failed": len(st.get("failed", {})),
+        "duplicates": duplicate_count,
     }
     # an interrupted walk or per-document failures are a partial attempt: the
     # success time is updated only by a fully successful cycle (TB-55)

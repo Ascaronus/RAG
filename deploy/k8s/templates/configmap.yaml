@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rag.fullname" . }}-config
+  labels:
+    {{- include "rag.labels" . | nindent 4 }}
+data:
+  # in-cluster service addresses (override the shipped defaults)
+  QDRANT_URL: {{ printf "http://%s-qdrant:6333" (include "rag.fullname" .) | quote }}
+  RAG_API_URL: {{ printf "http://%s-api:8080" (include "rag.fullname" .) | quote }}
+  RAG_REPOS: {{ .Values.config.repos | quote }}
+  EMBED_MODEL: {{ .Values.config.embedModel | quote }}
+  EMBED_DIM: {{ .Values.config.embedDim | quote }}
+  RAG_CHUNK_TOKENS: {{ .Values.config.chunkTokens | quote }}
+  RAG_MAX_CONTEXT_TOKENS: {{ .Values.config.maxContextTokens | quote }}
+  {{- with .Values.config.youtrackUrl }}
+  YOUTRACK_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.youtrackProject }}
+  YOUTRACK_PROJECT: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.youtrackQuery }}
+  YOUTRACK_QUERY: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.kiwiUrl }}
+  KIWI_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.kiwiUser }}
+  KIWI_USER: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.webPagesUrls }}
+  RAG_WEB_URLS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.webPagesUser }}
+  RAG_WEB_USER: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gitlabUrl }}
+  GITLAB_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gitlabProjects }}
+  GITLAB_PROJECTS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.jiraUrl }}
+  JIRA_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.jiraProjects }}
+  JIRA_PROJECTS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.confluenceUrl }}
+  CONFLUENCE_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.confluenceSpaces }}
+  CONFLUENCE_SPACES: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.logPaths }}
+  RAG_LOG_PATHS: {{ . | quote }}
+  {{- end }}
+  {{- range $key, $value := .Values.config.extra }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}

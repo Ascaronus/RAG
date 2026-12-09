@@ -1,0 +1,25 @@
+RAG stack {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}"
+in namespace "{{ .Release.Namespace }}".
+
+Services (all ClusterIP by default):
+  {{ include "rag.fullname" . }}-qdrant:6333   vector store (internal only)
+  {{ include "rag.fullname" . }}-api:8080      REST API (/health, /search, /status, /metrics)
+  {{ include "rag.fullname" . }}-mcp:8081      MCP server (streamable HTTP /mcp)
+  {{ include "rag.fullname" . }}-web:8080      web panel backend
+
+Smoke test from your workstation:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "rag.fullname" . }}-api 8080:8080
+  curl -s http://127.0.0.1:8080/health
+
+The API requires the x-api-key header for /search, /status and /metrics
+(key from the Secret: kubectl -n {{ .Release.Namespace }} get secret
+{{ include "rag.secretName" . }} -o jsonpath='{.data.RAG_API_KEYS}' | base64 -d).
+
+First start: the indexer needs config.repos set (values.yaml), otherwise it
+has nothing to index. Give it a minute, then check
+kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "rag.fullname" . }}-indexer.
+
+Backups: scripts/backup.sh and scripts/restore.sh in the repository root
+(docker-compose deployments); on Kubernetes back up the two PVCs
+({{ include "rag.fullname" . }}-data and the Qdrant volumeClaimTemplate).

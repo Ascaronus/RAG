@@ -71,6 +71,39 @@ def test_indexer_status_missing_is_null(tmp_path, monkeypatch):
     assert st["last_run"] is None
 
 
+def test_metrics_tokens_and_cache_hits(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [
+        {"type": "search", "duration_ms": 10, "ok": True, "tokens": 100},
+        {"type": "search", "duration_ms": 20, "ok": True, "tokens": 300, "cached": True},
+        {"type": "search", "duration_ms": 30, "ok": False},  # no tokens field
+    ])
+    m = metrics.search_metrics()
+    one_h = m["1h"]
+    assert one_h["tokens_delivered"] == 400
+    assert one_h["tokens_avg"] == 200.0
+    assert one_h["cached_hits"] == 1
+
+
+def test_metrics_tokens_none_without_field(tmp_path, monkeypatch):
+    # events journaled before the tokens field existed: null, not zero
+    _seed(tmp_path, monkeypatch, [{"type": "search", "duration_ms": 10, "ok": True}])
+    m = metrics.search_metrics()
+    assert m["1h"]["tokens_delivered"] is None
+    assert m["1h"]["tokens_avg"] is None
+    assert m["1h"]["cached_hits"] == 0
+
+
+def test_prometheus_renders_tokens(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [
+        {"type": "search", "duration_ms": 10, "ok": True, "tokens": 150},
+    ])
+    text = metrics.to_prometheus()
+    assert "# TYPE rag_search_tokens_delivered gauge" in text
+    assert 'rag_search_tokens_delivered{period="1h"} 150.0' in text
+    assert 'rag_search_tokens_avg{period="1h"} 150.0' in text
+    assert 'rag_search_cache_hits_total{period="1h"} 0.0' in text
+
+
 def test_build_metrics_shape(tmp_path, monkeypatch):
     _seed(tmp_path, monkeypatch, [{"type": "search", "duration_ms": 5, "ok": True}])
     out = metrics.build_metrics()

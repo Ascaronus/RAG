@@ -1,0 +1,127 @@
+# Default values for the RAG stack chart.
+# The resource contract mirrors docker-compose.yml (2.7 CPU / ~10.5 GiB total).
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Built service images (published to GHCR on every version tag by
+# .github/workflows/publish.yml). The Qdrant image comes from Docker Hub.
+imageRegistry: ghcr.io/ascaronus
+# Defaults to the chart appVersion.
+imageTag: ""
+imagePullSecrets: []
+
+qdrant:
+  image: qdrant/qdrant:v1.16.0
+  persistence:
+    size: 8Gi
+    storageClass: ""
+  resources:
+    limits:
+      cpu: 800m
+      memory: 2048Mi
+
+indexer:
+  # single replica: two indexers writing one collection race each other
+  replicas: 1
+  resources:
+    limits:
+      cpu: "1"
+      memory: 4096Mi
+
+api:
+  service:
+    type: ClusterIP
+    port: 8080
+  resources:
+    limits:
+      cpu: 500m
+      memory: 3584Mi
+
+mcp:
+  service:
+    type: ClusterIP
+    port: 8081
+  resources:
+    limits:
+      cpu: 200m
+      memory: 512Mi
+
+web:
+  service:
+    type: ClusterIP
+    port: 8080
+  # Container control (start/stop/restart) goes through the docker socket.
+  # On Kubernetes that is node-level access — OFF by default. Enable only on
+  # a trusted single-node cluster and accept the risk (root-equivalent).
+  dockerSocket: false
+  resources:
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+# Shared persistence for the indexer (repo clones, state.json), the event
+# journal and the control plane — the compose analogue of the rag-repos,
+# rag-events and rag-control volumes (subdirectories repos/, events/,
+# control/ inside one PVC).
+# ReadWriteOnce: all writers must run on one node (single-node clusters and
+# k3s/rke2 out of the box; on multi-node use a RWX storage class).
+persistence:
+  accessMode: ReadWriteOnce
+  size: 10Gi
+  storageClass: ""
+
+# Secrets. Either set the values here (they land in a chart-managed Secret)
+# or point existingSecret at a Secret you manage (e.g. via External Secrets);
+# an existing Secret must carry the same keys: QDRANT_API_KEY, RAG_API_KEYS,
+# RAG_WEB_SESSION_SECRET, RAG_WEB_USERS (and the optional source tokens).
+secrets:
+  # Qdrant API key; generate any long random string
+  qdrantApiKey: ""
+  # Comma-separated API keys for /search, /status, /metrics
+  apiKeys: ""
+  # Session secret for the web panel (any long random string)
+  webSessionSecret: ""
+  # JSON: {"user": {"password_hash": "pbkdf2_sha256$...", "role": "manage"}}
+  # generate a hash: docker run --rm ghcr.io/ascaronus/rag-web:latest \
+  #   python -m rag.web.tools '<password>'
+  webUsers: ""
+  existingSecret: ""
+  # External source credentials (all optional — empty disables the source):
+  youtrackToken: ""
+  kiwiPassword: ""
+  webPagesPassword: ""
+  gitlabToken: ""
+  jiraToken: ""
+  confluenceToken: ""
+
+# Non-sensitive configuration (ConfigMap).
+config:
+  # comma-separated org/repo list, e.g. "your-org/app,your-org/docs"
+  repos: ""
+  embedModel: "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+  embedDim: "384"
+  chunkTokens: "96"
+  maxContextTokens: "2048"
+  # source endpoints (URLs are not secrets; tokens live in secrets)
+  youtrackUrl: ""
+  youtrackProject: ""
+  youtrackQuery: ""
+  kiwiUrl: ""
+  kiwiUser: ""
+  webPagesUrls: ""
+  webPagesUser: ""
+  gitlabUrl: ""
+  gitlabProjects: ""
+  jiraUrl: ""
+  jiraProjects: ""
+  confluenceUrl: ""
+  confluenceSpaces: ""
+  logPaths: ""
+  # extra env passed to every service (key: value); e.g. the indexer sync
+  # schedule (RAG_SYNC_INTERVAL_SEC, RAG_SYNC_WINDOW, RAG_SYNC_ON_START)
+  extra: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
