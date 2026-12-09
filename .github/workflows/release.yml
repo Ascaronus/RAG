@@ -1,0 +1,38 @@
+name: Release
+
+# On every version tag: build the tar and deb install packages and attach
+# them to a GitHub Release (the release is created if it does not exist).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build tar package
+        run: ./scripts/package.sh --format tar --out dist
+
+      - name: Build deb package
+        run: |
+          # dpkg-deb is present on the ubuntu runner; package.sh handles the rest.
+          ./scripts/package.sh --format deb --out dist
+
+      - name: Create release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Install packages for $GITHUB_REF_NAME (built from this tag).
+
+          - rag-<version>-linux.tar.gz: unpack, fill RAG_REPOS in .env, ./scripts/install.sh.
+          - rag_<version>_all.deb: dpkg -i, then cd /opt/rag && ./scripts/install.sh." \
+            --latest
