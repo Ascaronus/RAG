@@ -25,8 +25,12 @@ call; errors additionally produce an ``error`` event. The journal stores a
 scrubbed, truncated query PREVIEW and never the full text, keys or tokens.
 The ``request_id`` ties the response, the events and the server log together.
 """
+import copy
+import json
+import threading
 import time
 import uuid
+from collections import OrderedDict
 
 from fastapi import HTTPException
 
@@ -43,8 +47,64 @@ def _ms(started: float) -> float:
     return round((time.monotonic() - started) * 1000, 1)
 
 
+# ---------------- query cache ----------------
+#
+# Identical searches inside the TTL return the previous answer without
+# re-embedding and re-querying Qdrant (RAG_SEARCH_CACHE_TTL seconds; 0 =
+# disabled, the default). The cache is in-memory per API process: not shared
+# between replicas, not persisted across restarts. Serving a result that is a
+# few seconds stale right after a re-index is the accepted trade-off of an
+# opt-in cache; the indexer refreshes the index every few minutes anyway.
+
+_cache: "OrderedDict[tuple, tuple[float, dict]]" = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def _cache_key(req) -> tuple:
+    return (
+        req.query,
+        req.top_k,
+        req.max_tokens,
+        json.dumps(req.filters or {}, sort_keys=True, ensure_ascii=False),
+        req.hybrid,
+    )
+
+
+def cache_get(key: tuple, ttl: float):
+    """The cached result or None; an expired entry is dropped."""
+    if ttl <= 0:
+        return None
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _cache.get(key)
+        if entry is None:
+            return None
+        stored, result = entry
+        if now - stored > ttl:
+            _cache.pop(key, None)
+            return None
+        _cache.move_to_end(key)
+        return copy.deepcopy(result)
+
+
+def cache_put(key: tuple, result: dict, max_entries: int):
+    if max_entries <= 0:
+        return
+    with _cache_lock:
+        _cache[key] = (time.monotonic(), copy.deepcopy(result))
+        _cache.move_to_end(key)
+        while len(_cache) > max_entries:
+            _cache.popitem(last=False)
+
+
+def cache_clear():
+    with _cache_lock:
+        _cache.clear()
+
+
 def _journal_search(request_id: str, channel: str, req, duration_ms: float,
-                    result: dict | None, ok: bool, error: str | None):
+                    result: dict | None, ok: bool, error: str | None,
+                    cached_hit: bool = False):
     results = (result or {}).get("results") or []
     first = results[0] if results else {}
     events.append_event("api", {
@@ -58,6 +118,9 @@ def _journal_search(request_id: str, channel: str, req, duration_ms: float,
         "hybrid": bool((result or {}).get("hybrid")),
         "first_source": first.get("source"),
         "first_url": first.get("url"),
+        # tokens actually delivered as context (token-economy stats, /metrics)
+        "tokens": (result or {}).get("tokens"),
+        "cached": cached_hit,
         "ok": ok,
         "error": error,
     })
@@ -79,6 +142,15 @@ def run_search(req, channel: str = "api") -> dict:
     """Journal wrapper: one search event per call, whatever the outcome."""
     request_id = uuid.uuid4().hex[:12]
     started = time.monotonic()
+    cache_ttl = settings.SEARCH_CACHE_TTL
+    if cache_ttl > 0:
+        key = _cache_key(req)
+        cached = cache_get(key, cache_ttl)
+        if cached is not None:
+            cached["request_id"] = request_id
+            _journal_search(request_id, channel, req, _ms(started), cached,
+                            True, None, cached_hit=True)
+            return cached
     try:
         result = _run_search(req, request_id, channel)
     except HTTPException as e:
@@ -89,6 +161,11 @@ def run_search(req, channel: str = "api") -> dict:
         _journal_error("api", "search", e, request_id=request_id)
         raise
     _journal_search(request_id, channel, req, _ms(started), result, True, None)
+    if cache_ttl > 0:
+        # store BEFORE request_id is attached: the cached copy must not carry
+        # the first caller's id (cache_get deep-copies and the hit path
+        # assigns a fresh request_id anyway)
+        cache_put(key, result, settings.SEARCH_CACHE_MAX)
     # additive response field: ties the response to the journal and the log
     result["request_id"] = request_id
     return result

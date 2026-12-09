@@ -39,11 +39,17 @@ def search_metrics() -> dict:
         durs = sorted(e["duration_ms"] for e in evs
                       if isinstance(e.get("duration_ms"), (int, float)))
         failed = sum(1 for e in evs if e.get("ok") is False)
+        # token economy: tokens actually delivered as context (the search
+        # pipeline journals them); None when no event carries the field yet
+        toks = [e["tokens"] for e in evs if isinstance(e.get("tokens"), (int, float))]
         out[name] = {
             "count": len(evs),
             "error_rate": round(failed / len(evs), 4) if evs else None,
             "median_ms": round(median(durs), 1) if durs else None,
             "p95_ms": round(_p95(durs), 1) if durs else None,
+            "tokens_delivered": sum(toks) if toks else None,
+            "tokens_avg": round(sum(toks) / len(toks), 1) if toks else None,
+            "cached_hits": sum(1 for e in evs if e.get("cached")),
         }
     return out
 
@@ -86,12 +92,23 @@ def to_prometheus() -> str:
             samples.append((f"rag_search_duration_ms{{period=\"{period}\",quantile=\"0.5\"}}", p["median_ms"]))
         if p["p95_ms"] is not None:
             samples.append((f"rag_search_duration_ms{{period=\"{period}\",quantile=\"0.95\"}}", p["p95_ms"]))
+        if p.get("tokens_delivered") is not None:
+            samples.append((f"rag_search_tokens_delivered{{period=\"{period}\"}}", p["tokens_delivered"]))
+        if p.get("tokens_avg") is not None:
+            samples.append((f"rag_search_tokens_avg{{period=\"{period}\"}}", p["tokens_avg"]))
+        samples.append((f"rag_search_cache_hits_total{{period=\"{period}\"}}", p.get("cached_hits", 0)))
     lines.append("# HELP rag_search_requests_total Search requests by period")
     lines.append("# TYPE rag_search_requests_total gauge")
     lines.append("# HELP rag_search_errors_total Failed searches by period")
     lines.append("# TYPE rag_search_errors_total gauge")
     lines.append("# HELP rag_search_duration_ms Search duration percentiles by period")
     lines.append("# TYPE rag_search_duration_ms gauge")
+    lines.append("# HELP rag_search_tokens_delivered Context tokens delivered to callers by period")
+    lines.append("# TYPE rag_search_tokens_delivered gauge")
+    lines.append("# HELP rag_search_tokens_avg Average context tokens per search by period")
+    lines.append("# TYPE rag_search_tokens_avg gauge")
+    lines.append("# HELP rag_search_cache_hits_total Cache hits by period")
+    lines.append("# TYPE rag_search_cache_hits_total gauge")
     for name, value in samples:
         lines.append(f"{name} {float(value)}")
 

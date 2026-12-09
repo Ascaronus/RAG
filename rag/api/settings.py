@@ -55,6 +55,15 @@ RAG_REPOS = [r.strip() for r in os.environ.get("RAG_REPOS", "").split(",") if r.
 SEARCH_FETCH_MULT = max(1, int(os.environ.get("RAG_SEARCH_FETCH_MULT", "8")))
 SEARCH_FETCH_MIN = max(8, int(os.environ.get("RAG_SEARCH_FETCH_MIN", "64")))
 
+# ---------------- query cache ----------------
+# In-memory TTL cache of identical searches (seconds). 0 = disabled (default):
+# the index is refreshed every few minutes, so serving slightly stale results
+# is an opt-in trade-off. Per-process cache: not shared between replicas, not
+# persisted across restarts. The cache key covers query, top_k, max_tokens,
+# filters and the hybrid flag; errors are never cached.
+SEARCH_CACHE_TTL = float(os.environ.get("RAG_SEARCH_CACHE_TTL", "0"))
+SEARCH_CACHE_MAX = max(1, int(os.environ.get("RAG_SEARCH_CACHE_MAX", "128")))
+
 # Suspicious paths (substrings, case-insensitive) that are dropped from the results before
 # Top-K. Corpus audit (eval/): 312 chunks (2.6%) are agent artifacts (.opencode/,
 # */skills/*), not product knowledge; yet they regularly take the top places for
