@@ -64,6 +64,17 @@ SEARCH_FETCH_MIN = max(8, int(os.environ.get("RAG_SEARCH_FETCH_MIN", "64")))
 SEARCH_CACHE_TTL = float(os.environ.get("RAG_SEARCH_CACHE_TTL", "0"))
 SEARCH_CACHE_MAX = max(1, int(os.environ.get("RAG_SEARCH_CACHE_MAX", "128")))
 
+# ---------------- query expansion (TB-58 item 42) ----------------
+# Deterministic glossary-driven query expansion (rag/query_expansion.py): when
+# a dictionary term (key or variant, word-boundary, case-insensitive) occurs in
+# the query, the entry's other variants are appended before embedding and BM25.
+# OFF by default; the dictionary is optional (enabled without a dictionary is a
+# no-op passthrough). RAG_SYNONYMS_FILE wins over RAG_SYNONYMS when both are
+# set; the dictionary is cached at first use, so edits need an API restart.
+QUERY_EXPANSION = os.environ.get("RAG_QUERY_EXPANSION", "").strip().lower() in ("1", "true", "yes")
+SYNONYMS_FILE = os.environ.get("RAG_SYNONYMS_FILE", "")
+SYNONYMS = os.environ.get("RAG_SYNONYMS", "")
+
 # Suspicious paths (substrings, case-insensitive) that are dropped from the results before
 # Top-K. Corpus audit (eval/): 312 chunks (2.6%) are agent artifacts (.opencode/,
 # */skills/*), not product knowledge; yet they regularly take the top places for
