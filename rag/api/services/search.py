@@ -30,7 +30,7 @@ import uuid
 
 from fastapi import HTTPException
 
-from rag import config, events, lexical
+from rag import config, control, events, lexical
 from rag.api import deps, settings
 from rag.api.services import budget as budget_svc
 from rag.api.services import filters as filters_svc
@@ -186,10 +186,13 @@ def _run_search(req, request_id: str, channel: str) -> dict:
     # cross-encoder. OFF by default (RAG_RERANK=none); blend mode multiplies the RRF
     # score by the CE probability. Soft degradation: a model failure keeps the
     # stage-1 order and is reported in the response, never breaks the search.
-    rerank_stats = {"mode": settings.RERANK_MODE, "n": 0, "scored": 0, "error": None}
-    if settings.RERANK_MODE != "none" and settings.RERANK_N > 0:
+    # TB-55: the mode is resolved per request — the control file (panel toggle)
+    # overrides the env default; the env value stays the baseline.
+    rerank_mode = control.resolve_rerank_mode(settings.RERANK_MODE)
+    rerank_stats = {"mode": rerank_mode, "n": 0, "scored": 0, "error": None}
+    if rerank_mode != "none" and settings.RERANK_N > 0:
         merged, rerank_stats = rerank_svc.rerank(
-            req.query, merged, settings.RERANK_N, settings.RERANK_MODE, settings.RERANK_WEIGHT,
+            req.query, merged, settings.RERANK_N, rerank_mode, settings.RERANK_WEIGHT,
             model=deps.get_reranker())
 
     # 4) junk paths + context budget in real BPE tokens (not characters)
