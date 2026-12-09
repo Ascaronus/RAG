@@ -1,0 +1,18 @@
+# ClusterIP only: Qdrant is not exposed outside the cluster, same policy as
+# docker-compose (no published port). Debug via kubectl port-forward.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rag.fullname" . }}-qdrant
+  labels:
+    {{- include "rag.labels" . | nindent 4 }}
+    app.kubernetes.io/component: qdrant
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "rag.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: qdrant
+  ports:
+    - name: http
+      port: 6333
+      targetPort: http

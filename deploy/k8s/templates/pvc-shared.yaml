@@ -1,0 +1,18 @@
+# Shared data PVC: repos/ (git clones + state.json), events/ (journal),
+# control/ (pause/trigger commands + audit). Mounted by indexer (rw),
+# api (events rw, rest ro) and web (control rw, events ro) via subPath.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rag.fullname" . }}-data
+  labels:
+    {{- include "rag.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.persistence.accessMode }}
+  {{- with .Values.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}

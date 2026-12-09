@@ -1,0 +1,12 @@
+apiVersion: v2
+name: rag
+description: Retrieval-only vector search stack (Qdrant + indexer + API + MCP + web panel backend)
+type: application
+version: 0.1.0
+appVersion: "0.5.2"
+keywords:
+  - rag
+  - vector-search
+  - retrieval
+  - mcp
+license: MIT

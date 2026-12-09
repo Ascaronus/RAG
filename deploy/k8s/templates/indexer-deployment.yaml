@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "rag.fullname" . }}-indexer
+  labels:
+    {{- include "rag.labels" . | nindent 4 }}
+    app.kubernetes.io/component: indexer
+spec:
+  # >1 replica is unsafe: two indexers writing one collection race each other.
+  replicas: {{ .Values.indexer.replicas }}
+  # Recreate: the shared RWO PVC must detach before the new pod attaches.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "rag.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: indexer
+  template:
+    metadata:
+      labels:
+        {{- include "rag.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: indexer
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: indexer
+          image: {{ include "rag.image" (dict "ctx" $ "service" "indexer") }}
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: {{ include "rag.fullname" . }}-config
+            - secretRef:
+                name: {{ include "rag.secretName" . }}
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            # fastembed cache lives on the emptyDir volume below; without this
+            # variable the model is re-downloaded on every pod start
+            - name: FASTEMBED_CACHE_PATH
+              value: /root/.cache/fastembed
+          volumeMounts:
+            - name: embed-cache
+              mountPath: /root/.cache/fastembed
+            - name: data
+              mountPath: /repos
+              subPath: repos
+            - name: data
+              mountPath: /events
+              subPath: events
+            - name: data
+              mountPath: /control
+              subPath: control
+          resources:
+            {{- toYaml .Values.indexer.resources | nindent 12 }}
+      volumes:
+        # embedding model cache: re-downloadable, no persistence needed
+        - name: embed-cache
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "rag.fullname" . }}-data
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
