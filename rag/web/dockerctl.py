@@ -84,9 +84,12 @@ def all_stats() -> dict:
 
 
 def disk_usage() -> list:
-    """Host docker disk overview (docker system df). Never raises."""
+    """Host docker disk overview (docker system df). Never raises.
+
+    The CLI template field is TotalCount, not Total (the docker 27 CLI in
+    the web image rejects {{.Total}} for the df rows)."""
     ok, out = docker(["system", "df", "--format",
-                      "{{.Type}}|{{.Total}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}"])
+                      "{{.Type}}|{{.TotalCount}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}"])
     rows = []
     if ok:
         for line in out.splitlines():

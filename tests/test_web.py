@@ -265,6 +265,20 @@ def test_docker_status_service(client, monkeypatch):
     assert resp.json()["status"] == "running"
 
 
+def test_disk_usage_parses_cli_rows(monkeypatch):
+    # the CLI template fields of `docker system df` (TotalCount, not Total);
+    # a template error yields no rows, never an exception
+    monkeypatch.setattr(dockerctl, "docker", lambda args: (True,
+        "Images|26|21|17.73GB|766MB (4%)\n"
+        "Local Volumes|14|14|1.387GB|0B (0%)"))
+    rows = dockerctl.disk_usage()
+    assert rows[0] == {"type": "Images", "total": "26", "active": "21",
+                       "size": "17.73GB", "reclaimable": "766MB (4%)"}
+    assert len(rows) == 2
+    monkeypatch.setattr(dockerctl, "docker", lambda args: (False, "template parsing error"))
+    assert dockerctl.disk_usage() == []
+
+
 # --- misc ---------------------------------------------------------------------------------------
 
 def test_health_open(client):
