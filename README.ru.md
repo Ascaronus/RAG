@@ -194,20 +194,29 @@ Confluence, логи и выбранные веб-страницы, а зате�
 flowchart LR
     subgraph src [Источники]
         git[git-репозитории]
+        gl[GitLab]
         yt[YouTrack]
+        jira[Jira]
         kiwi[Kiwi TCMS]
+        conf[Confluence]
+        logs[лог-файлы]
         web[веб-страницы]
     end
 
     git --> idx
+    gl --> idx
     yt --> idx
+    jira --> idx
     kiwi --> idx
+    conf --> idx
+    logs --> idx
     web --> idx
 
-    idx[rag-indexer<br/>чанкинг + эмбеддинги] --> q[(rag-qdrant<br/>коллекции code и code_lex)]
+    idx[rag-indexer<br/>расписание, дедуп, чанкинг,<br/>эмбеддинги] --> q[(rag-qdrant<br/>коллекции code и code_lex)]
     idx --> ev[(rag-events<br/>журнал событий)]
+    idx -.-> hooks[webhooks / Telegram]
 
-    api[rag-api<br/>/search /status /metrics] --> q
+    api[rag-api<br/>/search /status /metrics/prometheus<br/>кэш, расширение, ранжер] --> q
     mcp[rag-mcp<br/>MCP-сервер] --> api
     panel[rag-web<br/>backend панели] --> api
     panel --> ctl[(rag-control<br/>команды и аудит)]
@@ -229,11 +238,15 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    rq[запрос + ключ API] --> dense[dense-канал<br/>векторный поиск]
-    rq --> lex[lexical-канал<br/>BM25 по code_lex]
+    rq[запрос + ключ API] --> cache{кэш запросов<br/>попадание?}
+    cache -->|да| resp
+    cache -->|нет| exp[расширение запроса<br/>словарь, опционально]
+    exp --> dense[dense-канал<br/>векторный поиск]
+    exp --> lex[lexical-канал<br/>BM25 по code_lex]
     dense --> rrf[слияние RRF<br/>+ бонус за путь/заголовок]
     lex --> rrf
-    rrf --> budget[бюджет 2048 токенов<br/>реальный токенайзер]
+    rrf --> rerank[ранжер stage-2<br/>cross-encoder, опционально]
+    rerank --> budget[бюджет токенов<br/>реальный токенайзер]
     budget --> resp[результаты:<br/>текст, адрес, ссылка]
 ```
 
@@ -262,7 +275,7 @@ flowchart LR
 rag/
   config.py qdrant.py lexical.py secrets.py chunking.py  # общие модули (одна копия)
   api/         # HTTP API поиска/статуса (FastAPI)
-  indexer/     # инкрементальный индексатор + sources/ (git/YouTrack/Kiwi/web)
+  indexer/     # инкрементальный индексатор + sources/ (git/GitLab/YouTrack/Jira/Kiwi/Confluence/logs/web)
   mcp/         # MCP-сервер (тонкий прокси к API)
   web/         # backend веб-панели (auth, control, агрегация) — API-only
 docker/        # Dockerfile'ы сервисов + закреплённые requirements
