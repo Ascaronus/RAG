@@ -143,9 +143,16 @@ eval/          # golden set и замеры качества поиска
 ### Ответ `POST /status`
 
 `{"collection", "points", "indexed", "embed_model", "embed_dim", "max_context_tokens",
-"by_repo", "by_source", "lexical", "search"}`. Репо́зитории — в `by_repo`
+"by_repo", "by_source", "lexical", "search", "sources"}`. Репо́зитории — в `by_repo`
 (`{"owner/repo": 8080, …}`), источники — в `by_source` (`{"git": …, "youtrack": …,
 "kiwi": …, "web": …}`). Ключа `repos` нет.
+
+`sources` (TB-55, additive) — по каждому источнику (git-репозиторий или `имя:slug`)
+время и результат последней попытки (`last_attempt_at`, `last_attempt_result`:
+`ok`/`partial`/`error`, `null` пока цикл идёт), время последней **полностью** успешной
+проверки (`last_success_at`; проверка без изменений — тоже успех; `null` до первого
+успеха) и последние `documents`/`chunks`/`failed`. Если state индексатора недоступен —
+`null` (отсутствующее измерение не ноль). Время — UTC ISO-8601.
 
 ### Транспорт MCP
 
