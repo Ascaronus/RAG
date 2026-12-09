@@ -76,3 +76,38 @@ def test_build_metrics_shape(tmp_path, monkeypatch):
     out = metrics.build_metrics()
     assert set(out) == {"search", "indexer"}
     assert "generated_at" in out["search"]
+
+
+def test_prometheus_renders_samples(tmp_path, monkeypatch):
+    ev.set_run("run-prom1")
+    _seed(tmp_path, monkeypatch, [
+        {"type": "search", "duration_ms": 100, "ok": True},
+        {"type": "search", "duration_ms": 300, "ok": False},
+    ], runs=[
+        {"type": "run_progress", "phase": "owner/repo", "processed": 10,
+         "added": 5, "updated": 3, "skipped": 2, "errors": 1, "total": 10},
+    ])
+    ev.write_heartbeat({"cycle": 7, "phase": "idle"})
+    text = metrics.to_prometheus()
+    assert "# TYPE rag_search_requests_total gauge" in text
+    assert 'rag_search_requests_total{period="1h"} 2' in text
+    assert 'rag_search_errors_total{period="1h"} 1' in text
+    assert 'rag_search_duration_ms{period="1h",quantile="0.5"} 200.0' in text
+    assert 'rag_search_duration_ms{period="1h",quantile="0.95"} 300.0' in text
+    assert "rag_indexer_last_run_added 5" in text
+    assert "rag_indexer_last_run_errors 1" in text
+    # heartbeat ts is parsed into a unix gauge
+    assert "rag_indexer_last_heartbeat_unix_seconds" in text
+    # every HELP line has a matching TYPE line
+    helps = {ln.split(" ")[2] for ln in text.splitlines() if ln.startswith("# HELP")}
+    types = {ln.split(" ")[2] for ln in text.splitlines() if ln.startswith("# TYPE")}
+    assert helps == types
+
+
+def test_prometheus_empty_still_valid(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path / "empty")
+    text = metrics.to_prometheus()
+    assert 'rag_search_requests_total{period="1h"} 0' in text
+    # no invented percentiles without samples
+    assert "quantile" not in text
+    assert text.endswith("\n")

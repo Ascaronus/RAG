@@ -60,3 +60,59 @@ def indexer_status() -> dict:
 
 def build_metrics() -> dict:
     return {"search": search_metrics(), "indexer": indexer_status()}
+
+
+# -- Prometheus exposition format -----------------------------------------
+#
+# The same numbers as build_metrics(), rendered as text exposition
+# (https://prometheus.io/docs/instrumenting/exposition_formats/) so a
+# Prometheus server can scrape /metrics/prometheus directly. Gauges, not
+# counters: the source is the event journal, and the journal is truncated
+# by retention — a monotonically growing counter would be a lie.
+
+
+def to_prometheus() -> str:
+    m = build_metrics()
+    lines: list[str] = []
+
+    # search requests per period
+    samples = []
+    for period in PERIODS_SECONDS:
+        p = m["search"][period]
+        samples.append((f"rag_search_requests_total{{period=\"{period}\"}}", p["count"]))
+        samples.append((f"rag_search_errors_total{{period=\"{period}\"}}",
+                        round(p["error_rate"] * p["count"]) if p["error_rate"] is not None else 0))
+        if p["median_ms"] is not None:
+            samples.append((f"rag_search_duration_ms{{period=\"{period}\",quantile=\"0.5\"}}", p["median_ms"]))
+        if p["p95_ms"] is not None:
+            samples.append((f"rag_search_duration_ms{{period=\"{period}\",quantile=\"0.95\"}}", p["p95_ms"]))
+    lines.append("# HELP rag_search_requests_total Search requests by period")
+    lines.append("# TYPE rag_search_requests_total gauge")
+    lines.append("# HELP rag_search_errors_total Failed searches by period")
+    lines.append("# TYPE rag_search_errors_total gauge")
+    lines.append("# HELP rag_search_duration_ms Search duration percentiles by period")
+    lines.append("# TYPE rag_search_duration_ms gauge")
+    for name, value in samples:
+        lines.append(f"{name} {float(value)}")
+
+    # indexer heartbeat / last run
+    hb = m["indexer"]["heartbeat"] or {}
+    ts = hb.get("timestamp") or hb.get("ts")
+    if isinstance(ts, str):
+        try:
+            epoch = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+            lines.append("# HELP rag_indexer_last_heartbeat_unix_seconds Last indexer heartbeat (unix time)")
+            lines.append("# TYPE rag_indexer_last_heartbeat_unix_seconds gauge")
+            lines.append(f"rag_indexer_last_heartbeat_unix_seconds {epoch!r}")
+        except ValueError:
+            pass
+    run = m["indexer"]["last_run"] or {}
+    for field in ("processed", "added", "updated", "skipped", "errors"):
+        value = run.get(field)
+        if isinstance(value, (int, float)):
+            lines.append(f"# HELP rag_indexer_last_run_{field} Documents {field} in the last indexer run")
+            lines.append(f"# TYPE rag_indexer_last_run_{field} gauge")
+            lines.append(f"rag_indexer_last_run_{field} {value}")
+
+    lines.append("")
+    return "\n".join(lines)
