@@ -1,0 +1,18 @@
+# Build context is the repository root; keep it small — the images only need
+# the rag/ package and docker/*-requirements.txt.
+.git
+.github
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+.env
+.env.*
+tests/
+eval/
+probes/
+docs/
+CHANGE-PLAN.md
+README.md
+docker-compose.yml

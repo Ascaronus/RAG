@@ -41,8 +41,10 @@ Empirically confirmed on this build (probe_lex):
 
 The algorithm must match bit for bit between the indexer and the API: the BM25
 vocabulary is built by term hash, so any divergence makes the lexical channel
-garbage. A copy of the module in `api/` is mandatory (images are built separately),
-consistency is controlled by probes/lex-check.sh comparing the md5 of the two copies.
+garbage. There is a single copy of this module in the shared `rag` package and
+both services import `rag.lexical` — divergence is impossible by construction
+(before the package split the module was duplicated in `api/` and `indexer/`
+and consistency was controlled by an md5 check).
 """
 import hashlib
 import os

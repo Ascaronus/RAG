@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tamir-rag"
+version = "0.4.0"
+description = "Retrieval-only RAG: dense + lexical hybrid search over code, tasks and test cases (no generation, no LLM)"
+readme = "README.md"
+requires-python = ">=3.11"
+
+# NOTE: runtime dependencies are pinned per service in the Dockerfiles
+# (docker/*.Dockerfile) — those pins are the deployment source of truth.
+# The optional "dev" extra below covers what the test suite needs to run
+# from a source checkout (CI and local development).
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "tiktoken>=0.8",
+]
+
+[tool.setuptools.packages.find]
+include = ["rag*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

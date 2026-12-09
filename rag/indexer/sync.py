@@ -1,0 +1,235 @@
+"""Per-cycle orchestration: git repos, external sources, cleanup, reconciliation.
+
+One cycle = ``sync_all``: ensure the lexical channel, sync every configured
+repository, sync every enabled external source, drop the state of repositories
+removed from the config, reconcile the lexical channels. Every step is wrapped
+so that one failing source never stops the others; the state is saved after
+each step batch.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from rag.chunking import CHUNKER_VERSION, indexable
+from rag.indexer.gitops import git, sync_repo
+from rag.indexer.indexing import index_document, index_file, sweep_orphans
+from rag.indexer.settings import MAX_FILE_KB, RAG_REPOS, REPOS_DIR
+from rag.indexer.sources import create_source, source_names
+from rag.indexer.state import save_state
+from rag.indexer.store import delete_ids, ensure_lex_collection, lex_reconcile
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from fastembed import TextEmbedding
+
+    from rag.indexer.sources.base import Source
+
+
+def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
+    repo_dir = REPOS_DIR / slug.replace("/", "__")
+    try:
+        _, commit = sync_repo(slug)
+    except Exception as e:
+        print(f"[{slug}] git: {e}", flush=True)
+        return
+    st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
+    prev_files = st.get("files", {})
+
+    # walk the whole tree by content hash — git-diff is no longer the source of truth
+    tracked: dict[str, str] = {}
+    for rel in git(repo_dir, "ls-files").splitlines():
+        if not indexable(rel):
+            continue
+        fp = repo_dir / rel
+        try:
+            if fp.stat().st_size > MAX_FILE_KB * 1024:
+                continue
+            tracked[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        except OSError:
+            continue
+
+    stale_files = [p for p in prev_files if p not in tracked]
+    # the source of truth is the content hash plus the chunker version: if the chunker
+    # changed, the content is the same but the chunks are different, so the file counts as changed again
+    changed = [
+        p
+        for p, h in tracked.items()
+        if prev_files.get(p, {}).get("hash") != h
+        or prev_files.get(p, {}).get("chunker") != CHUNKER_VERSION
+    ]
+    if st.get("commit") == commit and not stale_files and not changed:
+        return
+    print(
+        f"[{slug}] commit {commit[:8]}: files {len(tracked)}, reindexing {len(changed)}, "
+        f"removing {len(stale_files)}",
+        flush=True,
+    )
+
+    done = 0
+    for p in changed:
+        try:
+            new_ids = index_file(model, slug, commit, p, repo_dir)
+        except Exception as e:
+            failed = st.setdefault("failed", {})
+            rec = failed.setdefault(p, {"count": 0})
+            rec["count"] += 1
+            rec["last_error"] = str(e)[:300]
+            print(f"[{slug}] {p}: failure #{rec['count']} (old points intact): {e}", flush=True)
+            save_state(state)
+            continue
+        old_ids = prev_files.get(p, {}).get("ids", [])
+        dropped = [i for i in old_ids if i not in set(new_ids)]
+        if dropped:
+            delete_ids(dropped)
+        st["files"][p] = {
+            "hash": tracked[p],
+            "chunker": CHUNKER_VERSION,
+            "chunks": len(new_ids),
+            "ids": new_ids,
+        }
+        st.get("failed", {}).pop(p, None)
+        # progress is written in batches: the re-chunking cycle is long, a container restart
+        # must not reset what is already done. We count the files processed in this cycle:
+        # len(st["files"]) with an already loaded state is constant and % never gives 0
+        done += 1
+        if done % 25 == 0:
+            save_state(state)
+            print(f"[{slug}] progress {done}/{len(changed)}", flush=True)
+
+    # deleted / no-longer-indexable files: we clean their points after the main wave
+    for p in stale_files:
+        delete_ids(prev_files[p].get("ids", []))
+        st["files"].pop(p, None)
+
+    expected = {i for f in st["files"].values() for i in f.get("ids", [])}
+    sweep_orphans(slug, expected)
+
+    st["commit"] = commit  # informational: a file failure does not affect correctness
+    st["stats"] = {
+        "documents": len(st["files"]),
+        "chunks": sum(f.get("chunks", 0) for f in st["files"].values()),
+        "skipped_unchanged": len(tracked) - len(changed),
+        "failed_files": len(st.get("failed", {})),
+    }
+    save_state(state)
+
+
+def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
+    """One external source per cycle: sync -> documents -> embed/upsert -> prune.
+
+    The scheme is the same as git: sha256 of the document content, embed -> upsert -> delete;
+    there are no deletions of vanished documents until the document walk completes successfully
+    (a network error halfway — the points are intact, their state is not touched).
+    """
+    key = f"{src.name}:{src.slug}"
+    try:
+        src.sync()
+    except Exception as e:
+        print(f"[{key}] sync failed (skipping this source in this cycle): {e}", flush=True)
+        return
+    st = state.setdefault(key, {"commit": "", "files": {}, "failed": {}, "stats": {}})
+    prev_files = st.get("files", {})
+
+    seen: set[str] = set()
+    skipped = 0
+    complete = False
+    try:
+        for doc in src.documents():
+            seen.add(doc.id)
+            dhash = hashlib.sha256(doc.text.encode("utf-8", errors="ignore")).hexdigest()
+            prev = prev_files.get(doc.id, {})
+            if prev.get("hash") == dhash and prev.get("chunker") == CHUNKER_VERSION:
+                skipped += 1
+                continue
+            try:
+                new_ids = index_document(model, src, doc)
+            except Exception as e:
+                failed = st.setdefault("failed", {})
+                rec = failed.setdefault(doc.id, {"count": 0})
+                rec["count"] += 1
+                rec["last_error"] = str(e)[:300]
+                print(f"[{key}] {doc.id}: failure #{rec['count']} (old points intact): {e}", flush=True)
+                save_state(state)
+                continue
+            old_ids = prev_files.get(doc.id, {}).get("ids", [])
+            dropped = [i for i in old_ids if i not in set(new_ids)]
+            if dropped:
+                delete_ids(dropped)
+            st["files"][doc.id] = {
+                "hash": dhash,
+                "chunker": CHUNKER_VERSION,
+                "chunks": len(new_ids),
+                "ids": new_ids,
+            }
+            st.get("failed", {}).pop(doc.id, None)
+        complete = True
+    except Exception as e:
+        print(f"[{key}] documents() interrupted: {e} — no prune or sweep in this cycle", flush=True)
+
+    if complete:
+        # vanished documents (closed/deleted in the source) — we clean them after the main wave
+        for p in [p for p in prev_files if p not in seen]:
+            delete_ids(prev_files[p].get("ids", []))
+            st["files"].pop(p, None)
+        expected = {i for f in st["files"].values() for i in f.get("ids", [])}
+        sweep_orphans(src.slug, expected, src.name)
+
+    st["stats"] = {
+        "documents": len(st["files"]),
+        "chunks": sum(f.get("chunks", 0) for f in st["files"].values()),
+        "skipped_unchanged": skipped,
+        "failed": len(st.get("failed", {})),
+    }
+    save_state(state)
+
+
+def sync_external(model: "TextEmbedding", state: dict):
+    """External sources from the registry; without env creds create_source returns None."""
+    enabled = []
+    for name in source_names():
+        try:
+            src = create_source(name, os.environ)
+        except Exception as e:
+            print(f"[{name}] not created: {e}", flush=True)
+            continue
+        if src is None:
+            continue  # gate: no creds — no source
+        enabled.append(src)
+        try:
+            sync_source_index(model, state, src)
+        except Exception as e:
+            print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
+    # sources that were disabled (env removed): we clean their points from the index
+    active = {f"{s.name}:{s.slug}" for s in enabled}
+    for key in [k for k in list(state) if ":" in k and k not in active]:
+        try:
+            name, slug = key.split(":", 1)
+            sweep_orphans(slug, set(), name)
+            state.pop(key, None)
+            save_state(state)
+        except Exception as e:
+            print(f"[{key}] drop error: {e}", flush=True)
+
+
+def sync_all(model: "TextEmbedding", state: dict):
+    ensure_lex_collection()
+    for slug in RAG_REPOS:
+        try:
+            sync_repo_index(model, state, slug)
+        except Exception as e:
+            print(f"[{slug}] cycle error: {e}", flush=True)
+    sync_external(model, state)
+    # repos removed from RAG_REPOS: we clean their points from the index
+    for slug in [s for s in list(state) if ":" not in s and s not in RAG_REPOS]:
+        try:
+            sweep_orphans(slug, set())
+            state.pop(slug, None)
+            save_state(state)
+        except Exception as e:
+            print(f"[{slug}] drop error: {e}", flush=True)
+    try:
+        lex_reconcile()
+    except Exception as e:
+        print(f"[lex] channel reconciliation failed (dense channel intact): {str(e)[:200]}", flush=True)

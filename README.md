@@ -54,9 +54,9 @@
 | Сервис | Образ | Ресурсы | Назначение |
 |---|---|---|---|
 | `rag-qdrant` | `qdrant/qdrant:v1.16.0` | 0.8 CPU / 2048 MiB | Векторная БД (коллекции `code` и `code_lex`, порт наружу не публикуется, api-key) |
-| `rag-indexer` | `./indexer` | 1.0 CPU / 4096 MiB | Раз в 5 минут: git + YouTrack + Kiwi TCMS + веб-страницы (белый список), индексация только изменённого (FastEmbed, ONNX, CPU) |
-| `rag-api` | `./api` | 0.5 CPU / 3584 MiB | FastAPI: `POST /search`, `POST /status`, `GET /health` (только `127.0.0.1:8080`) |
-| `rag-mcp` | `./mcp` | 0.2 CPU / 512 MiB | MCP-сервер: тулзы `search_code`, `list_repos`; транспорт `streamable-http` (`127.0.0.1:8081`) или `stdio` |
+| `rag-indexer` | `docker/indexer.Dockerfile` | 1.0 CPU / 4096 MiB | Раз в 5 минут: git + YouTrack + Kiwi TCMS + веб-страницы (белый список), индексация только изменённого (FastEmbed, ONNX, CPU) |
+| `rag-api` | `docker/api.Dockerfile` | 0.5 CPU / 3584 MiB | FastAPI: `POST /search`, `POST /status`, `GET /health` (только `127.0.0.1:8080`) |
+| `rag-mcp` | `docker/mcp.Dockerfile` | 0.2 CPU / 512 MiB | MCP-сервер: тулзы `search_code`, `list_repos`; транспорт `streamable-http` (`127.0.0.1:8081`) или `stdio` |
 
 Суммарный потолок — **2.5 CPU и 10240 MiB (10 GiB) RAM**; на хосте рядом живут YouTrack, Kiwi TCMS,
 Postgres и GitHub-раннер, поэтому лимиты фиксированы. CPU-потолки выставлены по замеру
@@ -64,14 +64,38 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 06.12.2026: прежний контракт — 2.2 CPU / 7680 MiB; подъём проведён под сравнение
 альтернативной модели эмбеддингов, сама модель по итогам свипа не сменилась).
 
+## Структура репозитория
+
+Единый Python-пакет `rag/`: все сервисы делят один код, Docker-образы собираются
+из корня репозитория (`docker-compose.yml`: `context: .`, `dockerfile: docker/*.Dockerfile`).
+
+```
+rag/
+  config.py qdrant.py lexical.py secrets.py chunking.py  # общие модули (одна копия)
+  api/         # HTTP API поиска/статуса (FastAPI): main, routes/, services/
+  indexer/     # инкрементальный индексатор: main, sync, indexing, store, state,
+               # sources/ (git/YouTrack/Kiwi/web), extractors/ (PDF/Office)
+  mcp/         # MCP-сервер (тонкий прокси к API)
+  web/         # серверная часть веб-панели (auth, control, агрегация) — API-only
+docker/        # Dockerfile'ы сервисов + закреплённые requirements
+tests/         # pytest: чанкинг, секреты, lexical/RRF, фильтры, бюджет, HTTP-контракт
+eval/          # golden set и замеры качества поиска
+```
+
+Запуск сервисов: `uvicorn rag.api.main:app` (API), `python -m rag.indexer`
+(индексатор), `python -m rag.mcp` (MCP). Модуль lexical-канала — одна копия
+(`rag/lexical.py`): до разделения на пакеты он дублировался в `api/` и `indexer/`
+и согласованность проверялась сверкой md5; теперь расходимость невозможна
+по построению.
+
 ## Источники
 
 | Источник | Что индексируется | Коннектор |
 |---|---|---|
 | git | `your-org/qa-automation`, `your-org/app` | GitHub Contents API, клон в том `rag-repos` |
-| YouTrack | задачи проекта `SHORTNAME` (`youtrack.example.com`) | REST, Bearer-токен (`indexer/sources/youtrack.py`) |
-| Kiwi TCMS | тест-кейсы QA (`tcms.example.com`) | JSON-RPC 2.0 (`indexer/sources/kiwi.py`) |
-| web | страницы белого списка `RAG_WEB_URLS` (обход только внутри хоста/префикса путей из списка) | trafilatura, Basic-auth, robots.txt (`indexer/sources/web_pages.py`) |
+| YouTrack | задачи проекта `SHORTNAME` (`youtrack.example.com`) | REST, Bearer-токен (`rag/indexer/sources/youtrack.py`) |
+| Kiwi TCMS | тест-кейсы QA (`tcms.example.com`) | JSON-RPC 2.0 (`rag/indexer/sources/kiwi.py`) |
+| web | страницы белого списка `RAG_WEB_URLS` (обход только внутри хоста/префикса путей из списка) | trafilatura, Basic-auth, robots.txt (`rag/indexer/sources/web_pages.py`) |
 
 Источник включается только если заданы его переменные из `.env` — иначе стек работает без него.
 Секреты, `.env`, токены и бинарники не индексируются.
@@ -186,6 +210,18 @@ Postgres и GitHub-раннер, поэтому лимиты фиксирова�
 Как подключаться, какие тулзы использовать и какие ловушки у фильтров — в
 [`docs/AGENTS.md`](docs/AGENTS.md). Файл написан для агента (Claude / Codex / любой
 MCP-клиент) и рассчитан на то, что его положат к себе в проект как `AGENTS.md`.
+
+## Тесты
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+Тесты покрывают чистую логику: чанкинг и окно эмбеддингов, вырезание секретов,
+lexical-канал (RRF, path bonus), фильтры запроса, токен-бюджет, HTTP-контракт
+(ключи, валидация) — без Qdrant и модели. Интеграция с живым Qdrant и замеры
+качества — в `eval/`.
 
 ## Изменение качества
 

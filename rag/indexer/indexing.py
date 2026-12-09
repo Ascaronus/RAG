@@ -1,0 +1,153 @@
+"""The write path: document/file -> chunks -> embeddings -> upsert -> prune.
+
+The order is deliberate everywhere: first ALL the embeddings and the upsert,
+and only then the removal of the old chunks. On an embedding failure the file
+stays in the index in its previous state, its state is not updated, and the
+next wave will retry (content-addressed chunk ids: a retry does not spawn
+duplicates).
+"""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from rag.chunking import chunk_point_id, chunk_text, get_encoding
+from rag.indexer.files import read_file_chunks
+from rag.indexer.settings import COLLECTION, DIM
+from rag.indexer.store import delete_ids, qdrant, upsert_points
+from rag.secrets import scrub_secrets
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, fastembed is an image dependency
+    from fastembed import TextEmbedding
+
+    from rag.indexer.sources.base import Doc, Source
+
+
+def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_dir: Path) -> list[str]:
+    """Embed ALL chunks -> upsert -> only then remove the old IDs.
+
+    Returns the new IDs; an exception means "nothing was touched in state",
+    the file's old points stay in the index.
+    """
+    fhash, chunks = read_file_chunks(repo_dir, rel)
+    if fhash is None:
+        return []
+    prepared = []  # (id, text, vector, tokens)
+    enc = get_encoding()
+    for start in range(0, len(chunks), 8):
+        batch = chunks[start:start + 8]
+        vectors = list(model.embed(batch))
+        for vec, txt in zip(vectors, batch):
+            vec = [float(x) for x in vec]
+            if len(vec) != DIM:
+                raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
+            prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
+    # all embeddings were obtained — we can write
+    for start in range(0, len(prepared), 8):
+        points = [
+            {
+                "id": pid,
+                "vector": vec,
+                "payload": {
+                    "kind": "code",
+                    "source": "git",
+                    "repo": slug,
+                    "path": rel,
+                    "url": f"https://github.com/{slug}/blob/{commit}/{rel}",
+                    "commit": commit,
+                    "hash": hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest(),
+                    "chunk": i,
+                    "title": rel,
+                    "text": txt[:8000],
+                    # token count in the stored text — the API computes the budget by it
+                    "token_count": len(enc.encode_ordinary(txt[:8000])),
+                },
+            }
+            for i, (pid, txt, vec, _tc) in enumerate(prepared[start:start + 8], start=start)
+        ]
+        upsert_points(points)
+    return [pid for pid, _, _, _ in prepared]
+
+
+def index_document(model: "TextEmbedding", src: "Source", doc: "Doc") -> list[str]:
+    """External document -> chunks -> embeddings in batches of 8 -> upsert.
+
+    The order is the same as git: first all the embeddings, then the write; an exception means
+    "nothing was touched in the index", the document's old points remain.
+    """
+    # We scrub secrets before chunking — as on the git path: pages of an external site
+    # and tracker cards may contain secret-like values (DSNs, keys,
+    # curl -u). The hash in state.json is computed from the original text — the same pattern
+    # as in read_file_chunks: changing the scrubber does not require re-grinding the corpus.
+    text, scrubbed = scrub_secrets(doc.text)
+    if scrubbed:
+        print(f"[secret-scrub] {src.name}:{doc.id}: {scrubbed} values replaced with [REDACTED]", flush=True)
+    chunks = chunk_text(text, f"{src.name}:{doc.id}")
+    prepared = []  # (id, text, vector, tokens)
+    enc = get_encoding()
+    for start in range(0, len(chunks), 8):
+        batch = chunks[start:start + 8]
+        vectors = list(model.embed(batch))
+        for vec, txt in zip(vectors, batch):
+            vec = [float(x) for x in vec]
+            if len(vec) != DIM:
+                raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
+            prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
+    for start in range(0, len(prepared), 8):
+        points = [
+            {
+                "id": pid,
+                "vector": vec,
+                "payload": {
+                    "kind": doc.kind,
+                    "source": src.name,
+                    # repo is kept for filter compatibility: for external ones — the source slug
+                    "repo": src.slug,
+                    "space": doc.space,
+                    "path": doc.id,
+                    "url": doc.url,
+                    "commit": "",  # external sources have no commit
+                    "hash": hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest(),
+                    "chunk": i,
+                    "title": doc.title[:2000],
+                    "text": txt[:8000],
+                    "token_count": len(enc.encode_ordinary(txt[:8000])),
+                    "meta": doc.meta,
+                },
+            }
+            for i, (pid, txt, vec, _tc) in enumerate(prepared[start:start + 8], start=start)
+        ]
+        upsert_points(points)
+    return [pid for pid, _, _, _ in prepared]
+
+
+def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
+    """Removes the repo's points that are not in state (deleted files, secrets, filter resets).
+
+    source is an extra payload.source filter: for external sources the slug can
+    match (youtrack and youtrack-att are the same host), without this filter one
+    source's sweep would remove the other's points. For git points source is always "git" — the filter is not needed.
+    """
+    must = [{"key": "repo", "match": {"value": slug}}]
+    if source:
+        must.append({"key": "source", "match": {"value": source}})
+    stale, offset = [], None
+    while True:
+        body = {
+            "filter": {"must": must},
+            "limit": 256,
+            "with_payload": False,
+        }
+        if offset:
+            body["offset"] = offset
+        res = qdrant(f"/collections/{COLLECTION}/points/scroll", "POST", body).get("result", {})
+        for p in res.get("points", []):
+            if p["id"] not in expected_ids:
+                stale.append(p["id"])
+        offset = res.get("next_page_offset")
+        if not offset:
+            break
+    if stale:
+        print(f"[{slug}] sweep: removing {len(stale)} orphans", flush=True)
+        delete_ids(stale)

@@ -1,3 +1,5 @@
+# TAMIR RAG API — build context is the repository ROOT (docker compose:
+# context: ., dockerfile: docker/api.Dockerfile).
 FROM python:3.12-slim
 
 # The tokenizer's BPE files are warmed up at build time (tiktoken pulls them from azureedge);
@@ -12,14 +14,14 @@ RUN apt-get update \
  && python -c "import tiktoken; tiktoken.get_encoding('cl100k_base'); tiktoken.get_encoding('o200k_base')"
 
 WORKDIR /app
-COPY app.py .
-# Shared lexical-channel module (must be byte-for-byte identical to the one in ../indexer)
-COPY hybrid.py .
-# Stage-2 reranker (TB-50): optional cross-encoder pass, off by default.
-COPY rerank.py .
+# The single shared package (config/qdrant/lexical/secrets/chunking + api + indexer + mcp).
+# Copying the whole package keeps one source of truth; the heavy pip layers above
+# still cache independently of code changes.
+COPY rag/ rag/
 
-# Reranker weights (TB-50): NOT in git. Downloaded at build time from the pinned
-# HF repo (SugoLabs/mmarco-mMiniLMv2-L12-H384-v1, Apache-2.0). The download is
+# Stage-2 reranker (TB-50): optional cross-encoder pass, off by default.
+# Weights are NOT in git. Downloaded at build time from the pinned HF repo
+# (SugoLabs/mmarco-mMiniLMv2-L12-H384-v1, Apache-2.0). The download is
 # best-effort: if it fails the build still succeeds — the stage stays off
 # (RAG_RERANK=none) and the API degrades softly to the stage-1 order. To override
 # the location, mount a directory with tokenizer.json + model.onnx over
@@ -35,4 +37,4 @@ RUN mkdir -p /app/rerank-model \
       || (rm -rf /app/rerank-model && echo "reranker model download skipped — stage stays off"); }
 
 EXPOSE 8080
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["uvicorn", "rag.api.main:app", "--host", "0.0.0.0", "--port", "8080"]

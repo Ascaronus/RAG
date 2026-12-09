@@ -84,8 +84,9 @@ def search_code(query: str, repo: str = "", source: str = "", limit: int = 3,
     hybrid     — true adds a lexical (BM25) channel on top of the vector one.
     """
     payload = {"query": query, "top_k": max(1, min(limit, 20)), "max_tokens": max_tokens}
-    # The API expects filters in a nested `filters` object (see SearchRequest in api/app.py):
-    # top-level filters are silently dropped by pydantic, and search returns everything.
+    # The API expects filters in a nested `filters` object (see SearchRequest in
+    # rag/api/schemas.py): top-level filters are silently dropped by pydantic,
+    # and search returns everything.
     filters: dict = {}
     if repo:
         filters["repo"] = repo
