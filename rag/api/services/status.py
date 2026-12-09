@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 from rag import config, control, lexical
 from rag.api import deps, settings
-from rag.api.services import freshness, lexical_channel
+from rag.api.services import freshness, lexical_channel, rerank as rerank_svc
 from rag.qdrant import QdrantError
 
 
@@ -22,6 +22,7 @@ def build_status() -> dict:
             "indexed": info.get("indexed"),
             "embed_model": config.EMBED_MODEL,
             "embed_dim": config.EMBED_DIM,
+            "embed_model_loaded": deps.model_loaded(),
             "max_context_tokens": config.MAX_CONTEXT_TOKENS,
         }
     except QdrantError as e:
@@ -72,6 +73,12 @@ def build_status() -> dict:
         # the mode actually used by /search right now.
         "rerank_requested": control.read_rerank_override(),
         "rerank_effective": control.resolve_rerank_mode(settings.RERANK_MODE),
+        # TB-55: the ACTUAL model state; the stage is lazy, so "available"
+        # (files present) and "loaded" (session created) are different facts;
+        # last_error is the most recent load/inference failure, reset on success
+        "rerank_model_available": rerank_svc.model_available(),
+        "rerank_model_loaded": deps.rerank_loaded(),
+        "rerank_last_error": rerank_svc.last_error(),
     }
     # TB-55 freshness: per-source attempt/success times from the indexer's
     # state.json (read-only mount). Additive: existing keys keep their meaning;
