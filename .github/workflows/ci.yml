@@ -21,13 +21,13 @@ jobs:
         run: pytest
 
   docker:
-    # All three images must build from the root context: a broken Dockerfile
+    # All four images must build from the root context: a broken Dockerfile
     # or a missing package file fails here, not on the staging deploy.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        service: [api, indexer, mcp]
+        service: [api, indexer, mcp, web]
     steps:
       - uses: actions/checkout@v4
       - name: Build ${{ matrix.service }} image
