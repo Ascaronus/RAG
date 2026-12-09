@@ -29,6 +29,7 @@
 - [Наблюдаемость: журнал и метрики](#наблюдаемость-журнал-и-метрики)
 - [Control plane](#control-plane)
 - [FAQ](docs/FAQ.md)
+- [Интеграции: Ollama, LM Studio, OpenAI-compatible, MCP](docs/integrations.md)
 - [Агентам](#агентам)
 - [Разработка и тесты](#разработка-и-тесты)
 - [Участие в развитии](CONTRIBUTING.md) · [Безопасность](SECURITY.md) · [English](README.en.md)
@@ -148,6 +149,7 @@
 | Windows | [`scripts/install.ps1`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.ps1) | то же для PowerShell + Docker Desktop |
 | tar-пакет | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | архив стека для переноса на другой сервер; ставится тем же `install.sh`. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag-0.5.0c-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag-0.5.0c-linux.tar.gz) |
 | deb-пакет | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` для Ubuntu/Debian. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag_0.5.0c_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag_0.5.0c_all.deb) |
+| Kubernetes | [`deploy/k8s/`](https://github.com/Ascaronus/RAG/blob/main/deploy/k8s) | Helm chart: весь стек в k8s-кластере; образы сервисов публикуются в GHCR на каждый тег |
 
 **Готовые пакеты** каждой версии прикреплены к [релизам](https://github.com/Ascaronus/RAG/releases)
 репозитория (собираются из тегов: `rag-<версия>-linux.tar.gz` и `rag_<версия>_all.deb`) —
@@ -247,7 +249,8 @@ docker/        # Dockerfile'ы сервисов + закреплённые requi
 scripts/       # установочные скрипты и упаковка (tar/deb)
 tests/         # pytest: чанкинг, секреты, lexical/RRF, фильтры, бюджет, HTTP-контракт
 eval/          # golden set и замеры качества поиска
-docs/          # документация для агентов и FAQ
+deploy/        # k8s Helm chart и Grafana-дашборд
+docs/          # документация: агенты, FAQ, интеграции
 VERSION        # версия стека
 ```
 
@@ -461,9 +464,15 @@ control-том и с записью в аудит (`GET /control/audit`). Рер
 связывают ответ, события и серверный лог.
 
 `GET /metrics` агрегирует журнал: по каждому периоду 1ч/сутки/неделя — `count`,
-`error_rate`, `median_ms`, `p95_ms`; отсутствующее измерение — `null`, а не ноль.
+`error_rate`, `median_ms`, `p95_ms`, `tokens_delivered`, `tokens_avg`, `cached_hits`;
+отсутствующее измерение — `null`, а не ноль.
 Плюс блок `indexer`: heartbeat и последний `run_progress` (проценты не выдумываются,
 если объём работы заранее неизвестен).
+
+`GET /metrics/prometheus` отдаёт те же числа в текстовом exposition-формате
+(гейджи с окнами 1h/24h/7d — не счётчики: журнал обрезается по retention).
+Готовый дашборд Grafana `rag-overview` и конфиг promtail для журнала событий
+(Loki) — в [`deploy/grafana/`](deploy/grafana/): scrape, импорт, примеры алертов.
 
 ## Control plane
 

@@ -28,6 +28,7 @@ Deploys with a single `docker compose` command: five services, CPU-only (no GPU 
 - [Observability: log and metrics](#observability-log-and-metrics)
 - [Control plane](#control-plane)
 - [FAQ](docs/FAQ.md)
+- [Integrations: Ollama, LM Studio, OpenAI-compatible, MCP](docs/integrations.md)
 - [For agents](#for-agents)
 - [Development and tests](#development-and-tests)
 
@@ -110,6 +111,7 @@ Faster via the install script (see [Installation](#installation-scripts-and-pack
 | Windows | [`scripts/install.ps1`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.ps1) | the same for PowerShell + Docker Desktop |
 | tar package | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | stack archive for transfer to another server; installed by the same `install.sh`. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag-0.5.0c-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag-0.5.0c-linux.tar.gz) |
 | deb package | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` for Ubuntu/Debian. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag_0.5.0c_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag_0.5.0c_all.deb) |
+| Kubernetes | [`deploy/k8s/`](https://github.com/Ascaronus/RAG/blob/main/deploy/k8s) | Helm chart: the full stack in a k8s cluster; service images are published to GHCR on every tag |
 
 **Ready packages** for each version are attached to the repository's [releases](https://github.com/Ascaronus/RAG/releases) (built from tags: `rag-<version>-linux.tar.gz` and `rag_<version>_all.deb`) — they can be installed without building from source:
 
@@ -201,7 +203,8 @@ docker/        # service Dockerfiles + pinned requirements
 scripts/       # install scripts and packaging (tar/deb)
 tests/         # pytest: chunking, secrets, lexical/RRF, filters, budget, HTTP contract
 eval/          # golden set and search quality measurements
-docs/          # documentation for agents and FAQ
+deploy/        # k8s Helm chart and Grafana dashboard
+docs/          # documentation: agents, FAQ, integrations
 VERSION        # stack version
 ```
 
@@ -355,7 +358,9 @@ The stack keeps an append-only event log (volume `rag-events`, JSONL by day, rot
 
 Log rules: keys, tokens and authorization headers are never written; the query text is stored only as a secrets-stripped and truncated preview (full texts — a separate permission, the log does not expose them); a failed event write does not break the service. `request_id`/`run_id` tie the response, events and server log together.
 
-`GET /metrics` aggregates the log: for each period 1h/day/week — `count`, `error_rate`, `median_ms`, `p95_ms`; a missing dimension is `null`, not zero. Plus the `indexer` block: heartbeat and the last `run_progress` (percentages are not invented if the work volume is unknown upfront).
+`GET /metrics` aggregates the log: for each period 1h/day/week — `count`, `error_rate`, `median_ms`, `p95_ms`, `tokens_delivered`, `tokens_avg`, `cached_hits`; a missing dimension is `null`, not zero. Plus the `indexer` block: heartbeat and the last `run_progress` (percentages are not invented if the work volume is unknown upfront).
+
+`GET /metrics/prometheus` renders the same numbers in text exposition format (gauges with 1h/24h/7d windows — not counters: the journal is truncated by retention). A ready-made Grafana `rag-overview` dashboard and a promtail config for the event journal (Loki) live in [`deploy/grafana/`](deploy/grafana/): scrape, import and alert examples.
 
 ## Control plane
 
