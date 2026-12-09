@@ -142,6 +142,13 @@
 | tar-пакет | `scripts/package.sh --format tar` | архив стека для переноса на другой сервер; ставится тем же `install.sh` |
 | deb-пакет | `scripts/package.sh --format deb` | `.deb` для Ubuntu/Debian |
 
+**Готовые пакеты** каждой версии прикреплены к [релизам](https://github.com/Ascaronus/RAG/releases)
+репозитория (собираются из тегов: `rag-<версия>-linux.tar.gz` и `rag_<версия>_all.deb`) —
+их можно ставить без сборки из исходников:
+
+- **tar**: распаковать архив → заполнить `RAG_REPOS` в `.env` → `./scripts/install.sh`;
+- **deb**: `sudo dpkg -i rag_<версия>_all.deb` → `cd /opt/rag && ./scripts/install.sh`.
+
 Скрипты установки генерируют случайные `QDRANT_API_KEY`, `RAG_API_KEYS` и
 `RAG_WEB_SESSION_SECRET`, поэтому секреты не приходится придумывать вручную.
 Учётку панели скрипт не заводит — она создаётся после первого запуска
