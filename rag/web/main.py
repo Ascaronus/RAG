@@ -9,6 +9,8 @@ Endpoint map:
   (the x-api-key stays server-side);
 - ``GET /events/search`` / ``/events/recent`` / ``/events/errors`` — the
   journal views (query texts and error details need the sensitive right);
+- ``GET /overview`` - component availability + resource usage in one poll
+  (services, stats, disk, indexer heartbeat, model state via the API);
 - ``GET /control/state`` — pause/trigger/ack/rerank + docker service status;
 - ``POST /control/pause`` / ``/control/sync`` / ``/control/rerank`` /
   ``/control/docker`` — manage role only, allow-listed, audited;
@@ -22,7 +24,7 @@ import time
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from rag import __version__, control
+from rag import __version__, control, events
 from rag.web import auth, dockerctl, events_view, proxy, settings
 
 app = FastAPI(title="TAMIR RAG Web Panel", version=__version__)
@@ -136,6 +138,42 @@ def events_errors(request: Request, limit: int = 100):
     return events_view.error_log(request, limit=limit)
 
 
+# --- overview (component availability, TB-55) ------------------------------------------------
+
+def _model_block() -> dict | None:
+    """Model names and load state via the API; None when the API is
+    unreachable: a missing measurement is not a failure (TB-55)."""
+    try:
+        st = proxy.api_post("/status")
+    except HTTPException:
+        return None
+    search = st.get("search") or {}
+    return {
+        "embed_model": st.get("embed_model"),
+        "embed_loaded": st.get("embed_model_loaded"),
+        "rerank_requested": search.get("rerank_requested"),
+        "rerank_effective": search.get("rerank_effective"),
+        "rerank_model_available": search.get("rerank_model_available"),
+        "rerank_model_loaded": search.get("rerank_model_loaded"),
+        "rerank_last_error": search.get("rerank_last_error"),
+    }
+
+
+@app.get("/overview")
+def overview(user: dict = Depends(auth.require_user)):
+    """Component availability and resource usage in one polling call (TB-55):
+    services (inspect), stats (CPU/RAM per running container), disk (host
+    docker df), indexer (pause flag + heartbeat), model (via the API)."""
+    return {
+        "services": dockerctl.all_status(),
+        "stats": dockerctl.all_stats(),
+        "disk": dockerctl.disk_usage(),
+        "indexer": {"paused": control.is_paused(),
+                    "heartbeat": events.read_heartbeat()},
+        "model": _model_block(),
+    }
+
+
 # --- control plane (manage role only) -----------------------------------------------------
 
 def _audit(user: dict, operation: str, params: dict, command_id: str = "", result: str = "ok"):
@@ -177,6 +215,21 @@ def control_sync(body: SyncBody, user: dict = Depends(auth.require_manage)):
 
 @app.post("/control/rerank")
 def control_rerank(body: RerankBody, user: dict = Depends(auth.require_manage)):
+    if body.mode not in control.RERANK_MODES:
+        _audit(user, "rerank", {"mode": body.mode}, result="error")
+        raise HTTPException(status_code=400,
+                            detail=f"mode must be one of {control.RERANK_MODES}")
+    if body.mode != "none":
+        # enabling is only allowed when the model files are present in the
+        # API container: otherwise the toggle would leave the stack in a
+        # permanent soft-degraded state. The check goes through /status;
+        # 502 (API unreachable) propagates: enabling cannot be verified.
+        st = proxy.api_post("/status")
+        if (st.get("search") or {}).get("rerank_model_available") is False:
+            _audit(user, "rerank", {"mode": body.mode}, result="rejected")
+            raise HTTPException(
+                status_code=409,
+                detail="reranker model files are not present in the API container")
     try:
         data = control.set_rerank(body.mode, user["user"])
     except ValueError as e:

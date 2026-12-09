@@ -61,3 +61,38 @@ def service_action(op: str, service: str) -> dict:
 
 def all_status() -> list[dict]:
     return [service_status(s) for s in ("qdrant", "indexer", "api", "mcp", "web")]
+
+
+def all_stats() -> dict:
+    """CPU/RAM of the RUNNING rag containers (docker stats --no-stream).
+
+    Stopped containers are absent here (stats shows running ones only); their
+    state is in all_status(). Never raises."""
+    names = [settings.CONTAINER_NAMES[s]
+             for s in ("qdrant", "indexer", "api", "mcp", "web")]
+    ok, out = docker(["stats", "--no-stream", "--format",
+                      "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}", *names])
+    stats: dict = {}
+    if ok:
+        for line in out.splitlines():
+            parts = line.split("|")
+            if len(parts) == 4:
+                stats[parts[0]] = {"cpu_percent": parts[1],
+                                   "mem_usage": parts[2],
+                                   "mem_percent": parts[3]}
+    return stats
+
+
+def disk_usage() -> list:
+    """Host docker disk overview (docker system df). Never raises."""
+    ok, out = docker(["system", "df", "--format",
+                      "{{.Type}}|{{.Total}}|{{.Active}}|{{.Size}}|{{.Reclaimable}}"])
+    rows = []
+    if ok:
+        for line in out.splitlines():
+            parts = line.split("|")
+            if len(parts) == 5:
+                rows.append({"type": parts[0], "total": parts[1],
+                             "active": parts[2], "size": parts[3],
+                             "reclaimable": parts[4]})
+    return rows
