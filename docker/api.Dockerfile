@@ -1,4 +1,4 @@
-# TAMIR RAG API — build context is the repository ROOT (docker compose:
+# RAG API — build context is the repository ROOT (docker compose:
 # context: ., dockerfile: docker/api.Dockerfile).
 FROM python:3.12-slim
 

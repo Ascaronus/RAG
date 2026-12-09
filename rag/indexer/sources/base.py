@@ -15,7 +15,7 @@ from typing import Iterator
 # gets through) is not cut off. The value can be overridden via RAG_USER_AGENT (e.g. for
 # another zone).
 USER_AGENT = (os.environ.get("RAG_USER_AGENT") or "").strip() or \
-    "tamir-rag-indexer/1.0 (+retrieval-only; contact: ops@example.com)"
+    "rag-indexer/1.0 (+retrieval-only; contact: ops@example.com)"
 
 
 @dataclass

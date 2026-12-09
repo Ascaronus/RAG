@@ -23,7 +23,7 @@ API_KEY = os.environ.get("RAG_API_KEY") or (
 )
 TIMEOUT_SECONDS = float(os.environ.get("RAG_API_TIMEOUT", "60"))
 
-mcp = FastMCP("tamir-rag", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8081")))
+mcp = FastMCP("rag", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8081")))
 
 
 def _api(path: str, payload: dict) -> dict:
