@@ -1,4 +1,10 @@
+<p align="center">
+  <img src="assets/brand/rag-logo.svg" alt="RAG" width="420">
+</p>
+
 # RAG — поиск по своим коду, задачам и тест-кейсам
+
+**English** | [Русский](README.md)
 
 Векторный поиск по проиндексированным источникам. **Строго retrieval-only, без LLM**:
 наружу отдаются только релевантные фрагменты из ваших репозиториев, трекера задач и
@@ -25,6 +31,7 @@
 - [FAQ](docs/FAQ.md)
 - [Агентам](#агентам)
 - [Разработка и тесты](#разработка-и-тесты)
+- [Участие в развитии](CONTRIBUTING.md) · [Безопасность](SECURITY.md) · [English](README.en.md)
 
 ## Возможности и преимущества
 
@@ -156,6 +163,11 @@
 
 ## Архитектура
 
+![Архитектура RAG](assets/brand/rag-architecture.png)
+
+<details>
+<summary>Схема в текстовом виде (mermaid)</summary>
+
 ```mermaid
 flowchart LR
     subgraph src [Источники]
@@ -184,7 +196,14 @@ flowchart LR
     clients --> panel
 ```
 
+</details>
+
 Путь поискового запроса:
+
+![Поисковый конвейер](assets/brand/rag-search-pipeline.png)
+
+<details>
+<summary>Схема в текстовом виде (mermaid)</summary>
 
 ```mermaid
 flowchart LR
@@ -195,6 +214,8 @@ flowchart LR
     rrf --> budget[бюджет 2048 токенов<br/>реальный токенайзер]
     budget --> resp[результаты:<br/>текст, адрес, ссылка]
 ```
+
+</details>
 
 ### Состав стека
 
@@ -483,6 +504,8 @@ lexical-канал (RRF, path bonus), фильтры запроса, токен-
 (`eval/gs_eval.py`: recall@1/3/5, MRR, промахи; методика — в [`eval/README.md`](eval/README.md)).
 
 История принятых решений и план развития — в [`CHANGE-PLAN.md`](CHANGE-PLAN.md).
+Как внести изменения — в [`CONTRIBUTING.md`](CONTRIBUTING.md); как сообщить об
+уязвимости — в [`SECURITY.md`](SECURITY.md).
 
 ## Лицензия
 
