@@ -42,6 +42,11 @@ def _journal_embed(source: str, path: str, chunks: int, started: float,
     })
 
 
+def git_blob_url(slug: str, commit: str, rel: str) -> str:
+    """The browsable URL of a file at a commit (the payload url contract)."""
+    return f"https://github.com/{slug}/blob/{commit}/{rel}"
+
+
 def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_dir: Path) -> list[str]:
     """Embed ALL chunks -> upsert -> only then remove the old IDs.
 
@@ -78,7 +83,7 @@ def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_di
                     "source": "git",
                     "repo": slug,
                     "path": rel,
-                    "url": f"https://github.com/{slug}/blob/{commit}/{rel}",
+                    "url": git_blob_url(slug, commit, rel),
                     "commit": commit,
                     "hash": hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest(),
                     "chunk": i,

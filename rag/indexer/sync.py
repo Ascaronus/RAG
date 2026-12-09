@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from rag import events
 from rag.chunking import CHUNKER_VERSION, indexable
 from rag.indexer.gitops import git, sync_repo
-from rag.indexer.indexing import index_document, index_file, sweep_orphans
+from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep_orphans
 from rag.indexer.settings import MAX_FILE_KB, RAG_REPOS, REPOS_DIR
 from rag.indexer.sources import create_source, source_names
 from rag.indexer.state import mark_attempt, mark_result, save_state
@@ -39,11 +39,15 @@ def _journal_error(operation: str, message: str, source: str | None = None):
     })
 
 
-def _journal_upsert(op: str, source: str, path: str, chunks: int):
+def _journal_upsert(op: str, source: str, path: str, chunks: int,
+                    title: str = "", url: str = ""):
     """One indexed document: "added" (new path) or "updated" (replaced).
 
     Unchanged documents are never upserted, so they never reach the journal
-    (TB-55: the "recent additions" view shows added/updated only).
+    (TB-55: the "recent additions" view shows added/updated only). Title and
+    url travel with the event so the "recent additions" view is self-contained:
+    source, heading, path/key, chunk count, link and time are all there, so
+    rendering one row needs no lookup into the index.
     """
     events.append_event("indexing", {
         "type": "doc_upsert",
@@ -52,6 +56,11 @@ def _journal_upsert(op: str, source: str, path: str, chunks: int):
         "source": source,
         "path": path,
         "chunks": chunks,
+        # the title is a display heading, not content: capped so one long
+        # source heading cannot bloat the journal; url is null when the
+        # source has none (readers must not invent a link)
+        "title": (title or "")[:300],
+        "url": url or None,
     })
 
 
@@ -74,6 +83,9 @@ def _journal_progress(phase: str, processed: int, added: int, updated: int,
 
 
 def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
+    # control plane (TB-55): pause is checked between files, not only between
+    # cycles: a paused cycle stops at a saved batch boundary
+    from rag import control
     repo_dir = REPOS_DIR / slug.replace("/", "__")
     mark_attempt(state, slug)
     try:
@@ -125,6 +137,17 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     added_count = 0
     updated_count = 0
     for p in changed:
+        if control.is_paused():
+            # a paused cycle stops at a saved batch boundary: the progress made
+            # is kept, the next cycle resumes from it (TB-55). mark_result goes
+            # before save_state so the partial attempt itself reaches the disk.
+            mark_result(state, slug, "partial", "paused mid-cycle")
+            save_state(state)
+            _journal_progress(slug, done, added_count, updated_count,
+                              len(tracked) - len(changed), cycle_failures,
+                              len(changed) + len(stale_files))
+            print(f"[{slug}] paused mid-cycle at {done}/{len(changed)}: state saved", flush=True)
+            return
         try:
             new_ids = index_file(model, slug, commit, p, repo_dir)
         except Exception as e:
@@ -152,7 +175,8 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
             "ids": new_ids,
         }
         st.get("failed", {}).pop(p, None)
-        _journal_upsert(op, "git", p, len(new_ids))
+        _journal_upsert(op, "git", p, len(new_ids),
+                        title=p, url=git_blob_url(slug, commit, p))
         # progress is written in batches: the re-chunking cycle is long, a container restart
         # must not reset what is already done. We count the files processed in this cycle:
         # len(st["files"]) with an already loaded state is constant and % never gives 0
@@ -196,6 +220,9 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     there are no deletions of vanished documents until the document walk completes successfully
     (a network error halfway — the points are intact, their state is not touched).
     """
+    # control plane (TB-55): pause is checked between documents, not only
+    # between sources: a paused walk stops at a saved batch boundary
+    from rag import control
     key = f"{src.name}:{src.slug}"
     mark_attempt(state, key)
     try:
@@ -212,12 +239,18 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     seen: set[str] = set()
     skipped = 0
     complete = False
+    paused = False
     interrupted: str | None = None
     cycle_failures = 0
     added_count = 0
     updated_count = 0
     try:
         for doc in src.documents():
+            if control.is_paused():
+                # a paused walk stops at a saved batch boundary: complete stays
+                # False, so this cycle prunes and sweeps nothing (TB-55)
+                paused = True
+                break
             seen.add(doc.id)
             dhash = hashlib.sha256(doc.text.encode("utf-8", errors="ignore")).hexdigest()
             prev = prev_files.get(doc.id, {})
@@ -251,8 +284,11 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
                 "ids": new_ids,
             }
             st.get("failed", {}).pop(doc.id, None)
-            _journal_upsert(op, src.name, doc.id, len(new_ids))
-        complete = True
+            _journal_upsert(op, src.name, doc.id, len(new_ids),
+                            title=doc.title, url=doc.url)
+        # a paused break must leave complete False: prune and sweep are then
+        # skipped and the next cycle re-walks the whole stream
+        complete = not paused
     except Exception as e:
         interrupted = str(e)
         _journal_error("documents", e, source=key)
@@ -274,7 +310,9 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     }
     # an interrupted walk or per-document failures are a partial attempt: the
     # success time is updated only by a fully successful cycle (TB-55)
-    if not complete:
+    if paused:
+        mark_result(state, key, "partial", "paused mid-cycle")
+    elif not complete:
         mark_result(state, key, "partial", interrupted or "document walk interrupted")
     elif cycle_failures:
         mark_result(state, key, "partial",
@@ -403,7 +441,13 @@ def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
                     state.pop(source, None)
                     save_state(state)
                 sync_repo_index(model, state, source)
-            control.write_ack(trigger, "ok")
+            # the command may have run into a pause: the work stopped at a safe
+            # point, which is not a failure, so the panel must trigger again
+            if control.is_paused():
+                control.write_ack(trigger, "partial",
+                                  "paused mid-command; issue a new trigger after resume")
+            else:
+                control.write_ack(trigger, "ok")
             return False
         if full:
             # full reindex: drop the recorded state so every file is re-embedded
@@ -412,7 +456,11 @@ def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
         for slug in RAG_REPOS:
             sync_repo_index(model, state, slug)
         sync_external(model, state)
-        control.write_ack(trigger, "ok")
+        if control.is_paused():
+            control.write_ack(trigger, "partial",
+                              "paused mid-command; issue a new trigger after resume")
+        else:
+            control.write_ack(trigger, "ok")
         return True
     except Exception as e:
         _journal_error("control_sync", e)
