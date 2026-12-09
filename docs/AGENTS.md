@@ -45,9 +45,13 @@
 
 | source | что это | поле `repo` | поле `path` |
 |---|---|---|---|
-| `git` | рабочие репозитории | `your-org/qa-automation`, `your-org/app` | путь файла в репозитории |
+| `git` | рабочие репозитории GitHub | `your-org/qa-automation`, `your-org/app` | путь файла в репозитории |
+| `gitlab` | проекты GitLab | хост GitLab | `project/путь-файла` (project — slug вида `group%2Frepo`) |
 | `youtrack` | задачи трекера | хост трекера | id задачи (`SHORTNAME-NN`) |
+| `jira` | задачи Jira | хост Jira | ключ задачи (`SHORTNAME-NN`) |
 | `kiwi` | тест-кейсы TCMS | хост TCMS | id тест-кейса |
+| `confluence` | страницы Confluence | хост Confluence | id страницы |
+| `logs` | лог-файлы | `local` | путь файла |
 | `web` | страницы белого списка URL | хост первого URL из списка | нормализованный URL страницы |
 
 Разделителей между источниками **нет**: один запрос смешивает код, тикеты и
@@ -173,7 +177,10 @@ docker exec -e RAG_BASE=http://api:8080 -e RAG_KEY=<ключ> \
 HTTP `POST /search` отдаёт `{"query", "results", "tokens", "budget", "hybrid",
 "dense_hits", "lexical_hits", "merged", "request_id"}`, где `hybrid` — сработал ли lexical-канал
 (`false`, если режим выключен или `code_lex` недоступна), а `request_id` связывает ответ
-с журналом событий и серверным логом (сообщайте его оператору при инцидентах). Каждый hit:
+с журналом событий и серверным логом (сообщайте его оператору при инцидентах). Если на
+сервере включено словарное расширение запросов (`RAG_QUERY_EXPANSION`) и словарь сработал,
+в ответе появляется аддитивное поле `expanded` — список применённых записей словаря
+(`"ключ -> варианты"`); сам `query` при этом остаётся исходным. Каждый hit:
 `rank`, `id`, `score`, `rrf`, `dense_rank`, `lex_rank`, `lex_score`, `boost`,
 `path`, `repo`,
 `chunk`, `source`, `kind`, `title`, `text`, `commit`, `url`, `tokens` и `truncated`
@@ -194,8 +201,10 @@ HTTP `POST /search` отдаёт `{"query", "results", "tokens", "budget", "hybr
 
 Индекс обновляет индексатор по расписанию (`RAG_POLL_SECONDS`), отдельного инструмента
 для агента нет. После push в рабочий репозиторий фрагменты появляются в течение
-одного цикла опроса. `list_repos()` / `POST /status` — единственный способ
-убедиться, что индекс свежий.
+одного цикла опроса. Если задано активное окно индексации (`RAG_SYNC_WINDOW`,
+например только ночь), вне окна индексация ставится на паузу (`window-paused`) —
+свежесть тогда ограничена окном. `list_repos()` / `POST /status` — единственный
+способ убедиться, что индекс свежий.
 
 `POST /status` содержит также секцию `sources`: по каждому источнику — время и
 результат последней попытки (`last_attempt_at`, `last_attempt_result`:

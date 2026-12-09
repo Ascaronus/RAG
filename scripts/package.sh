@@ -91,7 +91,7 @@ for item in rag docker docs eval scripts; do
   [ -e "$REPO_ROOT/$item" ] || die "missing '$item' in the repository root"
   cp -R "$REPO_ROOT/$item" "$STAGE/"
 done
-for file in docker-compose.yml .env.example .dockerignore README.md VERSION; do
+for file in docker-compose.yml .env.example .dockerignore README.md README.ru.md VERSION; do
   [ -e "$REPO_ROOT/$file" ] || die "missing '$file' in the repository root"
   cp "$REPO_ROOT/$file" "$STAGE/"
 done

@@ -2,201 +2,145 @@
   <img src="assets/brand/rag-logo.svg" alt="RAG" width="420">
 </p>
 
-# RAG — поиск по своим коду, задачам и тест-кейсам
+# RAG — semantic search over your code, tasks and test cases
 
-**English** | [Русский](README.md)
+English | [Русский](README.ru.md)
 
-Векторный поиск по проиндексированным источникам. **Строго retrieval-only, без LLM**:
-наружу отдаются только релевантные фрагменты из ваших репозиториев, трекера задач и
-тестовой базы — что с ними делать, решает тот, кто запросил (агент или человек).
+> The documentation in `docs/` is currently available in Russian only.
 
-Развёртывается одной командой `docker compose`: пять сервисов, только CPU (GPU не нужен),
-всё настраивается через `.env` без правки кода.
+Vector search over indexed sources. **Strictly retrieval-only, no LLM**: it only returns relevant fragments from your repositories, issue tracker and test base — what to do with them is up to whoever made the request (agent or human).
 
-## Навигация
+Deploys with a single `docker compose` command: five services, CPU-only (no GPU needed), everything configurable via `.env` without editing code.
 
-- [Возможности и преимущества](#возможности-и-преимущества)
-- [Быстрый старт](#быстрый-старт)
-- [Установка: скрипты и пакеты](#установка-скрипты-и-пакеты)
-- [Архитектура](#архитектура)
-- [Структура репозитория](#структура-репозитория)
-- [Конфигурация](#конфигурация)
-- [Источники](#источники)
-- [Свои источники](#свои-источники)
-- [Поисковый API](#поисковый-api)
-- [MCP: подключение агентов](#mcp-подключение-агентов)
-- [Веб-панель](#веб-панель)
-- [Наблюдаемость: журнал и метрики](#наблюдаемость-журнал-и-метрики)
+## Navigation
+
+- [Features and advantages](#features-and-advantages)
+- [Quick start](#quick-start)
+- [Installation: scripts and packages](#installation-scripts-and-packages)
+- [Architecture](#architecture)
+- [Repository structure](#repository-structure)
+- [Configuration](#configuration)
+- [Sources](#sources)
+- [Custom sources](#custom-sources)
+- [Search API](#search-api)
+- [MCP: connecting agents](#mcp-connecting-agents)
+- [Web panel](#web-panel)
+- [Observability: log and metrics](#observability-log-and-metrics)
 - [Control plane](#control-plane)
 - [FAQ](docs/FAQ.md)
-- [Интеграции: Ollama, LM Studio, OpenAI-compatible, MCP](docs/integrations.md)
-- [Агентам](#агентам)
-- [Разработка и тесты](#разработка-и-тесты)
-- [Участие в развитии](CONTRIBUTING.md) · [Безопасность](SECURITY.md) · [English](README.en.md)
+- [Integrations: Ollama, LM Studio, OpenAI-compatible, MCP](docs/integrations.md)
+- [For agents](#for-agents)
+- [Development and tests](#development-and-tests)
 
-## Возможности и преимущества
+## Features and advantages
 
-### Что это
+### What it is
 
-Стек индексирует ваш код (GitHub/GitLab), задачи трекеров (YouTrack, Jira), тест-кейсы TCMS,
-Confluence, логи и выбранные веб-страницы, а затем отдаёт по запросу наиболее релевантные
-фрагменты — через REST API или MCP-сервер. Индекс обновляется сам: раз в 5 минут, только
-изменившееся; интервал и окно активности (например, только ночь) настраиваются.
+The stack indexes your code (GitHub/GitLab), tracker issues (YouTrack, Jira), TCMS test cases, Confluence, log files and selected web pages, then returns the most relevant fragments on request — via REST API or MCP server. The index updates itself: every 5 minutes, only what changed; the interval and an activity window (e.g. nights only) are configurable.
 
-### Возможности
+### Features
 
-- **Гибридный поиск** — dense-векторы + lexical-канал (BM25), слияние через RRF и бонус
-  за совпадение терминов запроса с путями файлов. Ранжирование подобрано замерами
-  на размеченном наборе из 172 запросов.
-- **Подключаемые источники**: встроенные — git (GitHub API, GitLab), YouTrack, Jira,
-  Kiwi TCMS, Confluence, лог-файлы, веб-страницы из белого списка, но список не фиксирован.
-  Источник включается и выключается одной строкой в `.env`: при выключении его данные
-  автоматически удаляются из индекса. Новый источник — один файл-коннектор с декоратором
-  `@register_source`, а чанкинг, эмбеддинги, состояние и журнал общие
-  (см. [«Свои источники»](#свои-источники)).
-- **Инкрементальная индексация** — переиндексируется только файл, у которого изменился
-  sha256; сбой цикла не теряет прогресс, а упавшие источники видны в `/status`.
-- **Автодедупликация** — отпечаток нормализованного текста (sha256): одинаковые документы
-  из разных репозиториев неэмбеддинятся дважды, в состоянии сохраняется ссылка
-  `duplicate_of`, устаревшие копии удаляются из индекса.
-- **Адаптивный чанкинг** — `RAG_CHUNKING=adaptive`: при переполнении буфера рез
-  смещается к ближайшей границе заголовка или определения, а не режет функцию пополам.
-- **Расписание индексации** — активное окно `HH:MM-HH:MM` (ночные окна поддерживаются):
-  вне окна цикл не стартует, heartbeat честно сообщает `window-paused`.
-- **Несколько embedding-моделей** — `RAG_EMBED_MODELS`: по коллекции на модель,
-  сравнение моделей без даунтайма стека.
-- **Два протокола доступа** — REST API (`POST /search`, `POST /status`, `GET /metrics`)
-  и MCP-сервер для агентов (OpenCode, Claude, Cursor и любые MCP-клиенты).
-  Плюс готовые SDK: Python (без зависимостей) и TypeScript (fetch, Node 18+).
-- **Параметры подключения клиентов** — панель одним запросом отдаёт сетевые параметры
-  стека (эндпоинты, bind-адрес, порты, публичный URL) и готовые сниппеты конфигов:
-  opencode, универсальный `mcpServers` (Claude/Cursor и другие), примеры curl —
-  скопировал в конфиг своей программы и готово. API-ключи видны маскированными
-  превью; полные значения — только пользователям с правом `sensitive`.
-- **Управление ресурсами CPU/RAM** — по каждому сервису: текущий лимит, фактическое
-  потребление, рекомендуемый объём по типу сервиса и статус допустимости (в диапазоне /
-  ниже минимума / **критический выше максимума** / без лимита). **Лимиты можно менять**:
-  выбранное значение проверяется по диапазону, применяется через `docker update` без
-  рестарта, фиксируется и переживает перезапуск панели; каждая команда — в аудите.
-  (API для будущего UI-ползунка; сам ползунок — фронтенд-задача.)
-- **Веб-панель (backend)** — вход и роли (`view`/`manage`, отдельное право на
-  чувствительные данные), обзор всех сервисов одним запросом (статусы, CPU/RAM, диск,
-  heartbeat индексатора), пауза и запуск индексации (в том числе полная переиндексация),
-  переключатель реранкера, docker-операции по allow-list.
-- **Бюджет ответа** — результат поиска всегда укладывается в 2048 токенов,
-  посчитанных настоящим токенайзером, а не «на глаз».
-- **Кэш запросов** — идентичные поиски внутри TTL отдаются без повторного эмбеддинга
-  и похода в Qdrant (`RAG_SEARCH_CACHE_TTL`, выключен по умолчанию).
-- **Уведомления** — webhooks (с подписью HMAC-SHA256) и Telegram: итоги каждого цикла
-  индексации приходят автоматически; сбой доставки цикл не прерывает, а попадает в журнал.
-- **Безопасность** — секреты вырезаются из текста до индексации; доступ к API — по ключу;
-  у панели отдельные роли и право на чувствительные данные; сервисы слушают loopback или VPN.
-- **Наблюдаемость** — append-only журнал событий (ключи и токены не пишутся никогда),
-  метрики запросов (error rate, median/p95, доставленные токены, cache hits), heartbeat
-  индексатора, аудит каждой команды панели; `GET /metrics/prometheus` для Prometheus,
-  готовый дашборд Grafana и конфиг Loki для журнала событий.
-- **Бэкапы и восстановление** — `scripts/backup.sh`/`restore.sh`: консистентные снапшоты
-  Qdrant, состояние индексатора и `.env` одним архивом с контрольными суммами.
+- **Hybrid search** — dense vectors + lexical channel (BM25), merged via RRF with a bonus for matching query terms against file paths. Ranking tuned by measurements on a labeled set of 172 queries.
+- **Pluggable sources**: built-in are git (GitHub API, GitLab), YouTrack, Jira, Kiwi TCMS, Confluence, log files, whitelisted web pages, but the list is not fixed. A source is enabled and disabled with a single line in `.env`: when disabled, its data is automatically removed from the index. A new source is one connector file with the `@register_source` decorator, while chunking, embeddings, state and log are shared (see [Custom sources](#custom-sources)).
+- **Incremental indexing** — only the file whose sha256 changed is re-indexed; a crashed cycle does not lose progress, and failed sources are visible in `/status`.
+- **Automatic deduplication** — a fingerprint of the normalized text (sha256): identical documents from different repositories are not embedded twice, a `duplicate_of` link is kept in the state, and stale copies are removed from the index.
+- **Adaptive chunking** — `RAG_CHUNKING=adaptive`: when the buffer overflows, the cut shifts to the nearest heading or definition boundary instead of slicing a function in half.
+- **Indexing schedule** — an activity window `HH:MM-HH:MM` (overnight windows supported): outside the window no cycle starts, and the heartbeat honestly reports `window-paused`.
+- **Multiple embedding models** — `RAG_EMBED_MODELS`: one Qdrant collection per model, compare models without stack downtime.
+- **Two access protocols** — REST API (`POST /search`, `POST /status`, `GET /metrics`) and an MCP server for agents (OpenCode, Claude, Cursor and any MCP clients). Plus ready SDKs: Python (no dependencies) and TypeScript (fetch, Node 18+).
+- **Client connection parameters** — the panel returns the stack's network parameters in one request (endpoints, bind address, ports, public URL) and ready config snippets: opencode, universal `mcpServers` (Claude/Cursor and others), curl examples — copy into your program's config and you're done. API keys are shown as masked previews; full values — only to users with the `sensitive` permission.
+- **CPU/RAM resource management** — per service: current limit, actual consumption, recommended amount by service type and admissibility status (in range / below minimum / **critical above maximum** / no limit). **Limits can be changed**: the chosen value is checked against the range, applied via `docker update` without restart, persisted and survives a panel restart; every command is audited. (API for a future UI slider; the slider itself is a frontend task.)
+- **Web panel (backend)** — login and roles (`view`/`manage`, separate permission for sensitive data), overview of all services in one request (statuses, CPU/RAM, disk, indexer heartbeat), pause and resume indexing (including full re-indexation), reranker toggle, docker operations by allow-list.
+- **Response budget** — search results always fit within 2048 tokens, counted by a real tokenizer, not "by eye".
+- **Query cache** — identical searches within the TTL are served without re-embedding and without hitting Qdrant (`RAG_SEARCH_CACHE_TTL`, disabled by default).
+- **Notifications** — webhooks (signed with HMAC-SHA256) and Telegram: the outcome of every indexing cycle arrives automatically; a delivery failure does not break the cycle and lands in the journal.
+- **Security** — secrets are stripped from text before indexing; API access is by key; the panel has separate roles and a permission for sensitive data; services listen on loopback or VPN.
+- **Observability** — append-only event log (keys and tokens are never written), request metrics (error rate, median/p95, tokens delivered, cache hits), indexer heartbeat, audit of every panel command; `GET /metrics/prometheus` for Prometheus, a ready Grafana dashboard and a Loki config for the journal.
+- **Backups and restore** — `scripts/backup.sh`/`restore.sh`: consistent Qdrant snapshots, indexer state and `.env` in one archive with checksums.
 
-### Преимущества
+### Advantages
 
-- **Без LLM — без галлюцинаций в выдаче**: только фрагменты из ваших источников,
-  у каждого проверяемый адрес (репозиторий/файл/чанк или id задачи) и ссылка в исходную систему.
-- **Без GPU**: эмбеддинги на CPU (FastEmbed + ONNX); весь стек укладывается
-  в 2.7 CPU и ~10.5 GiB RAM, лимиты настраиваются.
-- **Настройка без кода**: источники, качество поиска, ресурсы, пользователи панели — всё в `.env`.
-- **Подключение клиента за минуты**: готовые JSON-сниппеты для opencode и MCP-клиентов,
-  примеры curl — копируются из панели, писать конфиг руками не нужно.
-- **Ресурсы под контролем**: лимиты CPU/RAM с рекомендациями по типу сервиса; опасные
-  значения (выше максимума) помечаются как критические; выбор сохраняется и
-  переживает перезапуск панели.
-- **Прозрачность**: каждая команда панели попадает в аудит, каждый поиск — в журнал.
-- **Простой деплой**: один `docker compose up`, скрипты установки для Linux и Windows,
-  пакеты tar/deb, Helm chart для Kubernetes; образы сервисов публикуются в GHCR
-  на каждый тег.
+- **No LLM — no hallucinations in results**: only fragments from your sources, each with a verifiable address (repository/file/chunk or issue id) and a link back to the source system.
+- **No GPU**: embeddings on CPU (FastEmbed + ONNX); the whole stack fits in 2.7 CPU and ~10.5 GiB RAM, limits are configurable.
+- **Configuration without code**: sources, search quality, resources, panel users — all in `.env`.
+- **Client connection in minutes**: ready JSON snippets for opencode and MCP clients, curl examples — copied from the panel, no need to write config by hand.
+- **Resources under control**: CPU/RAM limits with recommendations by service type; dangerous values (above maximum) are flagged as critical; the choice is saved and survives a panel restart.
+- **Transparency**: every panel command goes into the audit, every search into the log.
+- **Simple deploy**: one `docker compose up`, install scripts for Linux and Windows, tar/deb packages, a Helm chart for Kubernetes; service images are published to GHCR on every tag.
 
-## Быстрый старт
+## Quick start
 
-Понадобится сервер с Docker Compose и ~4 GiB свободной RAM (контракт ресурсов стека —
-10.5 GiB с запасом под тяжёлые корпуса; на меньшем объёме индексация просто идёт
-медленнее — лимиты в `docker-compose.yml` можно урезать).
+You need a server with Docker Compose and ~4 GiB free RAM (the stack's resource contract is 10.5 GiB with headroom for heavy corpora; on a smaller amount indexing simply runs slower — the limits in `docker-compose.yml` can be reduced).
 
-1. Получите код:
+1. Get the code:
 
    ```bash
    git clone https://github.com/Ascaronus/RAG.git && cd RAG
    ```
 
-2. Создайте `.env` из образца и закройте его от чужих:
+2. Create `.env` from the sample and lock it away from others:
 
    ```bash
    cp .env.example .env && chmod 600 .env
    ```
 
-3. Заполните в `.env` **только обязательное** — у всего остального рабочие дефолты:
+3. Fill in **only the required** values in `.env` — everything else has working defaults:
 
-   | Переменная | Зачем |
+   | Variable | Why |
    |---|---|
-   | `QDRANT_API_KEY` | длинная случайная строка (секрет векторной БД) |
-   | `RAG_API_KEYS` | ещё одна случайная строка (ключ поиска; MCP подставляет его сам) |
-   | `RAG_REPOS` | какие репозитории индексировать, формат `owner/repo:branch` через запятую |
-   | `GITHUB_TOKEN` | только для приватных репозиториев; с публичными можно не задавать |
+   | `QDRANT_API_KEY` | a long random string (vector DB secret) |
+   | `RAG_API_KEYS` | another random string (search key; MCP substitutes it itself) |
+   | `RAG_REPOS` | which repositories to index, format `owner/repo:branch` comma-separated |
+   | `GITHUB_TOKEN` | only for private repositories; not needed with public ones |
 
-   Источники YouTrack/Kiwi/веб-страницы **выключены, пока не заданы их переменные** —
-   стек стартует и работает только с git. Добавить источник позже: дописать `YOUTRACK_*`,
-   `KIWI_*` или `RAG_WEB_*` в `.env` и перезапустить индексатор.
+   The YouTrack/Kiwi/web-page sources are **disabled until their variables are set** — the stack starts and works with git only. Add a source later: append `YOUTRACK_*`, `KIWI_*` or `RAG_WEB_*` to `.env` and restart the indexer.
 
-4. Запустите стек — первая индексация стартует сама:
+4. Start the stack — the first indexing starts automatically:
 
    ```bash
    docker compose up -d --build
    ```
 
-5. Проверьте живость и наполнение:
+5. Check liveness and content:
 
    ```bash
    curl -sS http://127.0.0.1:8080/health
    curl -sS -X POST -H "x-api-key: $RAG_API_KEYS" http://127.0.0.1:8080/status
    ```
 
-Быстрее — через установочный скрипт (см. [Установка](#установка-скрипты-и-пакеты)).
+Faster via the install script (see [Installation](#installation-scripts-and-packages)).
 
-## Установка: скрипты и пакеты
+## Installation: scripts and packages
 
-| Способ | Команда | Что делает |
+| Method | Command | What it does |
 |---|---|---|
-| Linux | [`scripts/install.sh`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.sh) | проверяет Docker, создаёт `.env` сгенерированными секретами, собирает и поднимает стек |
-| Windows | [`scripts/install.ps1`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.ps1) | то же для PowerShell + Docker Desktop |
-| tar-пакет | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | архив стека для переноса на другой сервер; ставится тем же `install.sh`. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag-0.5.0c-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag-0.5.0c-linux.tar.gz) |
-| deb-пакет | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` для Ubuntu/Debian. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag_0.5.0c_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag_0.5.0c_all.deb) |
-| Kubernetes | [`deploy/k8s/`](https://github.com/Ascaronus/RAG/blob/main/deploy/k8s) | Helm chart: весь стек в k8s-кластере; образы сервисов публикуются в GHCR на каждый тег |
+| Linux | [`scripts/install.sh`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.sh) | checks Docker, creates `.env` with generated secrets, builds and brings up the stack |
+| Windows | [`scripts/install.ps1`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.ps1) | the same for PowerShell + Docker Desktop |
+| tar package | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | stack archive for transfer to another server; installed by the same `install.sh`. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag-0.5.0c-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag-0.5.0c-linux.tar.gz) |
+| deb package | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` for Ubuntu/Debian. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag_0.5.0c_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag_0.5.0c_all.deb) |
+| Kubernetes | [`deploy/k8s/`](https://github.com/Ascaronus/RAG/blob/main/deploy/k8s) | Helm chart: the full stack in a k8s cluster; service images are published to GHCR on every tag |
 
-**Готовые пакеты** каждой версии прикреплены к [релизам](https://github.com/Ascaronus/RAG/releases)
-репозитория (собираются из тегов: `rag-<версия>-linux.tar.gz` и `rag_<версия>_all.deb`) —
-их можно ставить без сборки из исходников:
+**Ready packages** for each version are attached to the repository's [releases](https://github.com/Ascaronus/RAG/releases) (built from tags: `rag-<version>-linux.tar.gz` and `rag_<version>_all.deb`) — they can be installed without building from source:
 
-- **tar**: распаковать архив → заполнить `RAG_REPOS` в `.env` → `./scripts/install.sh`;
-- **deb**: `sudo dpkg -i rag_<версия>_all.deb` → `cd /opt/rag && ./scripts/install.sh`.
+- **tar**: unpack the archive → fill in `RAG_REPOS` in `.env` → `./scripts/install.sh`;
+- **deb**: `sudo dpkg -i rag_<version>_all.deb` → `cd /opt/rag && ./scripts/install.sh`.
 
-Скрипты установки генерируют случайные `QDRANT_API_KEY`, `RAG_API_KEYS` и
-`RAG_WEB_SESSION_SECRET`, поэтому секреты не приходится придумывать вручную.
-Учётку панели скрипт не заводит — она создаётся после первого запуска
-(см. [Веб-панель](#веб-панель)).
+The install scripts generate random `QDRANT_API_KEY`, `RAG_API_KEYS` and `RAG_WEB_SESSION_SECRET`, so you don't have to invent secrets manually. The script does not create the panel account — it is created after the first run (see [Web panel](#web-panel)).
 
-## Архитектура
+## Architecture
 
-![Архитектура RAG](assets/brand/rag-architecture.png)
+![RAG architecture](assets/brand/rag-architecture.png)
 
 <details>
-<summary>Схема в текстовом виде (mermaid)</summary>
+<summary>Diagram in text form (mermaid)</summary>
 
 ```mermaid
 flowchart LR
-    subgraph src [Источники]
-        git[git-репозитории]
+    subgraph src [Sources]
+        git[git repositories]
         yt[YouTrack]
         kiwi[Kiwi TCMS]
-        web[веб-страницы]
+        web[web pages]
     end
 
     git --> idx
@@ -204,192 +148,172 @@ flowchart LR
     kiwi --> idx
     web --> idx
 
-    idx[rag-indexer<br/>чанкинг + эмбеддинги] --> q[(rag-qdrant<br/>коллекции code и code_lex)]
-    idx --> ev[(rag-events<br/>журнал событий)]
+    idx[rag-indexer<br/>chunking + embeddings] --> q[(rag-qdrant<br/>collections code and code_lex)]
+    idx --> ev[(rag-events<br/>event log)]
 
     api[rag-api<br/>/search /status /metrics] --> q
-    mcp[rag-mcp<br/>MCP-сервер] --> api
-    panel[rag-web<br/>backend панели] --> api
-    panel --> ctl[(rag-control<br/>команды и аудит)]
+    mcp[rag-mcp<br/>MCP server] --> api
+    panel[rag-web<br/>panel backend] --> api
+    panel --> ctl[(rag-control<br/>commands and audit)]
     ctl --> idx
 
-    clients[агенты и клиенты] --> mcp
+    clients[agents and clients] --> mcp
     clients --> api
     clients --> panel
 ```
 
 </details>
 
-Путь поискового запроса:
+The path of a search request:
 
-![Поисковый конвейер](assets/brand/rag-search-pipeline.png)
+![Search pipeline](assets/brand/rag-search-pipeline.png)
 
 <details>
-<summary>Схема в текстовом виде (mermaid)</summary>
+<summary>Diagram in text form (mermaid)</summary>
 
 ```mermaid
 flowchart LR
-    rq[запрос + ключ API] --> dense[dense-канал<br/>векторный поиск]
-    rq --> lex[lexical-канал<br/>BM25 по code_lex]
-    dense --> rrf[слияние RRF<br/>+ бонус за путь/заголовок]
+    rq[query + API key] --> dense[dense channel<br/>vector search]
+    rq --> lex[lexical channel<br/>BM25 on code_lex]
+    dense --> rrf[RRF merge<br/>+ path/title bonus]
     lex --> rrf
-    rrf --> budget[бюджет 2048 токенов<br/>реальный токенайзер]
-    budget --> resp[результаты:<br/>текст, адрес, ссылка]
+    rrf --> budget[2048 token budget<br/>real tokenizer]
+    budget --> resp[results:<br/>text, address, link]
 ```
 
 </details>
 
-### Состав стека
+### Stack composition
 
-| Сервис | Назначение | Ресурсы |
+| Service | Purpose | Resources |
 |---|---|---|
-| `rag-qdrant` | векторная БД (коллекции `code` и `code_lex`), наружу не публикуется | 0.8 CPU / 2048 MiB |
-| `rag-indexer` | инкрементальная индексация всех источников | 1.0 CPU / 4096 MiB |
-| `rag-api` | HTTP API поиска и статуса (только loopback) | 0.5 CPU / 3584 MiB |
-| `rag-mcp` | MCP-сервер для агентов | 0.2 CPU / 512 MiB |
-| `rag-web` | backend веб-панели | 0.2 CPU / 256 MiB |
+| `rag-qdrant` | vector DB (collections `code` and `code_lex`), not exposed | 0.8 CPU / 2048 MiB |
+| `rag-indexer` | incremental indexing of all sources | 1.0 CPU / 4096 MiB |
+| `rag-api` | HTTP API for search and status (loopback only) | 0.5 CPU / 3584 MiB |
+| `rag-mcp` | MCP server for agents | 0.2 CPU / 512 MiB |
+| `rag-web` | web panel backend | 0.2 CPU / 256 MiB |
 
-Суммарно по сервисам — 2.7 CPU и ~10.5 GiB RAM. Это значения по умолчанию в
-`docker-compose.yml`, а не жёсткий потолок: лимиты настраиваются по сервисам через
-панель (в допустимом диапазоне) — см. [Веб-панель](#веб-панель) → «Ресурсы».
+Total across services — 2.7 CPU and ~10.5 GiB RAM. These are default values in `docker-compose.yml`, not a hard ceiling: limits are configurable per service via the panel (within the allowed range) — see [Web panel](#web-panel) → "Resources".
 
-## Структура репозитория
+## Repository structure
 
-Единый Python-пакет `rag/`: все сервисы делят один код, Docker-образы собираются
-из корня репозитория.
+A single Python package `rag/`: all services share one codebase, Docker images are built from the repository root.
 
 ```
 rag/
-  config.py qdrant.py lexical.py secrets.py chunking.py  # общие модули (одна копия)
-  api/         # HTTP API поиска/статуса (FastAPI)
-  indexer/     # инкрементальный индексатор + sources/ (git/YouTrack/Kiwi/web)
-  mcp/         # MCP-сервер (тонкий прокси к API)
-  web/         # backend веб-панели (auth, control, агрегация) — API-only
-docker/        # Dockerfile'ы сервисов + закреплённые requirements
-scripts/       # установочные скрипты и упаковка (tar/deb)
-tests/         # pytest: чанкинг, секреты, lexical/RRF, фильтры, бюджет, HTTP-контракт
-eval/          # golden set и замеры качества поиска
-deploy/        # k8s Helm chart и Grafana-дашборд
-docs/          # документация: агенты, FAQ, интеграции
-VERSION        # версия стека
+  config.py qdrant.py lexical.py secrets.py chunking.py  # shared modules (one copy)
+  api/         # HTTP API for search/status (FastAPI)
+  indexer/     # incremental indexer + sources/ (git/YouTrack/Kiwi/web)
+  mcp/         # MCP server (thin proxy to the API)
+  web/         # web panel backend (auth, control, aggregation) — API-only
+docker/        # service Dockerfiles + pinned requirements
+scripts/       # install scripts and packaging (tar/deb)
+tests/         # pytest: chunking, secrets, lexical/RRF, filters, budget, HTTP contract
+eval/          # golden set and search quality measurements
+deploy/        # k8s Helm chart and Grafana dashboard
+docs/          # documentation: agents, FAQ, integrations
+VERSION        # stack version
 ```
 
-Запуск сервисов по отдельности (для разработки): `uvicorn rag.api.main:app`,
-`python -m rag.indexer`, `python -m rag.mcp`, `uvicorn rag.web.main:app`.
+Running services individually (for development): `uvicorn rag.api.main:app`, `python -m rag.indexer`, `python -m rag.mcp`, `uvicorn rag.web.main:app`.
 
-## Конфигурация
+## Configuration
 
-Все настройки — в `.env`; полный набор с комментариями — в [`.env.example`](.env.example).
-Значение можно переопределить без пересборки: дописать строку в `.env` и перезапустить
-сервис (`docker compose restart <сервис>`).
+All settings are in `.env`; the full set with comments is in [`.env.example`](.env.example). A value can be overridden without rebuilding: append a line to `.env` and restart the service (`docker compose restart <service>`).
 
-**Доступ и сеть:**
+**Access and network:**
 
-| Переменная | Дефолт | Назначение |
+| Variable | Default | Purpose |
 |---|---|---|
-| `QDRANT_API_KEY` | — | ключ векторной БД (только внутренняя docker-сеть) |
-| `RAG_API_KEYS` | — | ключи поиска, через запятую |
-| `RAG_BIND_IP` | `127.0.0.1` | адрес, на котором панель и MCP видны извне (Tailscale/LAN); пусто — только loopback |
-| `RAG_PUBLIC_URL` | пусто | публичный базовый URL стека; если задан, ссылки и конфиги клиентов строятся из него |
-| `GITHUB_TOKEN` | пусто | доступ к приватным репозиториям |
+| `QDRANT_API_KEY` | — | vector DB key (internal docker network only) |
+| `RAG_API_KEYS` | — | search keys, comma-separated |
+| `RAG_BIND_IP` | `127.0.0.1` | address on which the panel and MCP are visible externally (Tailscale/LAN); empty — loopback only |
+| `RAG_PUBLIC_URL` | empty | stack's public base URL; if set, links and client configs are built from it |
+| `GITHUB_TOKEN` | empty | access to private repositories |
 
-**Качество поиска** (значения в таблице — рабочие, подобраны замерами; подробности
-и методика — в [`eval/README.md`](eval/README.md)):
+**Search quality** (values in the table are working, tuned by measurements; details and methodology — in [`eval/README.md`](eval/README.md)):
 
-| Переменная | Дефолт | Назначение |
+| Variable | Default | Purpose |
 |---|---|---|
-| `RAG_CHUNK_TOKENS` / `RAG_MIN_CHUNK_TOKENS` / `RAG_MAX_CHUNKS_PER_FILE` | 96 / 8 / 256 | таксономия чанков |
-| `RAG_MAX_CONTEXT_TOKENS` | 2048 | бюджет ответа |
-| `RAG_LEX_ENABLED` / `RAG_LEX_WEIGHT` / `RAG_LEX_LIMIT` | 1 / 2.0 / 128 | lexical-канал и его вес в RRF |
-| `RAG_LEX_DEFAULT` | 1 | 0 — dense по умолчанию, гибрид только по `hybrid: true`; 1 — гибрид всегда |
-| `RAG_RRF_K` / `RAG_RRF_K_DENSE` / `RAG_RRF_K_LEX` | 60 / 20 / 60 | сглаживание RRF |
-| `RAG_PATH_BONUS` / `RAG_PATH_BONUS_CAP` | 3.0 / 0 | бонус за совпадение терминов с путём/заголовком; 0 — выключен; CAP=0 — без потолка |
-| `RAG_SEARCH_FETCH_MULT` / `RAG_SEARCH_FETCH_MIN` | 8 / 128 | ширина dense-выборки перед слиянием |
-| `RAG_JUNK_PATHS` | пусто | подстроки путей для отсева мусора |
-| `RAG_RERANK` | `none` | реранкер второго этапа: `none` / `blend` / `ce` (включается и из панели) |
+| `RAG_CHUNK_TOKENS` / `RAG_MIN_CHUNK_TOKENS` / `RAG_MAX_CHUNKS_PER_FILE` | 96 / 8 / 256 | chunk taxonomy |
+| `RAG_MAX_CONTEXT_TOKENS` | 2048 | response budget |
+| `RAG_LEX_ENABLED` / `RAG_LEX_WEIGHT` / `RAG_LEX_LIMIT` | 1 / 2.0 / 128 | lexical channel and its weight in RRF |
+| `RAG_LEX_DEFAULT` | 1 | 0 — dense by default, hybrid only via `hybrid: true`; 1 — hybrid always |
+| `RAG_RRF_K` / `RAG_RRF_K_DENSE` / `RAG_RRF_K_LEX` | 60 / 20 / 60 | RRF smoothing |
+| `RAG_PATH_BONUS` / `RAG_PATH_BONUS_CAP` | 3.0 / 0 | bonus for matching terms against path/title; 0 — disabled; CAP=0 — no ceiling |
+| `RAG_SEARCH_FETCH_MULT` / `RAG_SEARCH_FETCH_MIN` | 8 / 128 | dense fetch width before merging |
+| `RAG_JUNK_PATHS` | empty | path substrings to filter out junk |
+| `RAG_RERANK` | `none` | second-stage reranker: `none` / `blend` / `ce` (also enabled from the panel) |
 
-**Модель и чанкирование** менять только вместе с полной переиндексацией:
+**Model and chunking** should only be changed together with a full re-indexation:
 
-| Переменная | Дефолт | Назначение |
+| Variable | Default | Purpose |
 |---|---|---|
-| `EMBED_MODEL` / `EMBED_DIM` | `paraphrase-multilingual-MiniLM-L12-v2` / 384 | модель эмбеддингов (ru/en/sr, CPU) |
-| `RAG_CHUNK_TOKENS` | 96 | размер чанка в токенах (окно модели — 128, поэтому 96) |
+| `EMBED_MODEL` / `EMBED_DIM` | `paraphrase-multilingual-MiniLM-L12-v2` / 384 | embedding model (ru/en/sr, CPU) |
+| `RAG_CHUNK_TOKENS` | 96 | chunk size in tokens (model window is 128, hence 96) |
 
-## Источники
+## Sources
 
-Встроенные коннекторы (список не фиксирован — см. [«Свои источники»](#свои-источники)):
+Built-in connectors (the list is not fixed — see [Custom sources](#custom-sources)):
 
-| Источник | Что индексируется | Коннектор |
+| Source | What is indexed | Connector |
 |---|---|---|
-| git | репозитории из `RAG_REPOS` | GitHub Contents API, клон в том `rag-repos` |
-| YouTrack | задачи проекта `YOUTRACK_PROJECT` (или фильтр `YOUTRACK_QUERY`) | REST, Bearer-токен (`rag/indexer/sources/youtrack.py`) |
-| Kiwi TCMS | тест-кейсы QA | JSON-RPC 2.0 (`rag/indexer/sources/kiwi.py`) |
-| web | страницы белого списка `RAG_WEB_URLS` | trafilatura, Basic-auth, robots.txt (`rag/indexer/sources/web_pages.py`) |
+| git | repositories from `RAG_REPOS` | GitHub Contents API, clone into that `rag-repos` |
+| GitLab | projects from `GITLAB_PROJECTS` | REST, token `GITLAB_TOKEN` (`rag/indexer/sources/gitlab.py`) |
+| YouTrack | issues of project `YOUTRACK_PROJECT` (or filter `YOUTRACK_QUERY`) | REST, Bearer token (`rag/indexer/sources/youtrack.py`) |
+| Jira | issues matching `JIRA_JQL` (or projects `JIRA_PROJECTS`) | REST, Bearer token `JIRA_TOKEN` (`rag/indexer/sources/jira.py`) |
+| Kiwi TCMS | QA test cases | JSON-RPC 2.0 (`rag/indexer/sources/kiwi.py`) |
+| Confluence | pages of `CONFLUENCE_SPACES` (or CQL `CONFLUENCE_CQL`) | REST, Bearer token `CONFLUENCE_TOKEN` (`rag/indexer/sources/confluence.py`) |
+| logs | log files matching the `RAG_LOG_PATHS` globs | local files (`rag/indexer/sources/logs.py`) |
+| web | whitelisted pages `RAG_WEB_URLS` | trafilatura, Basic-auth, robots.txt (`rag/indexer/sources/web_pages.py`) |
 
-Источник включается только если заданы его переменные из `.env`; убраны переменные —
-источник перестаёт участвовать в цикле, а его данные автоматически удаляются из
-индекса. Секреты, `.env`, токены и бинарники не индексируются.
+A source is enabled only if its `.env` variables are set; if the variables are removed, the source stops participating in the cycle and its data is automatically removed from the index. Secrets, `.env`, tokens and binaries are not indexed.
 
-## Свои источники
+## Custom sources
 
-Встроенные источники (git, YouTrack, Kiwi TCMS, веб-страницы) — не потолок. Система
-источников подключаемая в обе стороны: новый источник добавляется одним файлом-
-коннектором в `rag/indexer/sources/`, существующий выключается удалением его
-переменных из `.env` — индексатор сам удалит его данные из индекса. Контракт
-минимальный — два метода и декоратор регистрации:
+The built-in sources (git, GitLab, YouTrack, Jira, Kiwi TCMS, Confluence, log files, web pages) are not the ceiling. The source system is pluggable in both directions: a new source is added with a single connector file in `rag/indexer/sources/`, an existing one is disabled by removing its variables from `.env` — the indexer will remove its data from the index itself. The contract is minimal — two methods and a registration decorator:
 
 ```python
 from .base import Doc, Source
 from .registry import register_source
 
 
-@register_source("jira")
+@register_source("linear")
 def make(env):
-    token = (env.get("JIRA_TOKEN") or "").strip()
+    token = (env.get("LINEAR_TOKEN") or "").strip()
     if not token:
-        return None  # нет учётки — источник не участвует в цикле, стек не падает
-    return JiraSource(env)
+        return None  # no account — the source does not participate in the cycle, the stack does not crash
+    return LinearSource(env)
 
 
-class JiraSource(Source):
-    name = "jira"
+class LinearSource(Source):
+    name = "linear"
 
     def sync(self):
-        ...  # загрузить данные один раз за цикл индексации
+        ...  # load data once per indexing cycle
 
     def documents(self):
-        ...  # вернуть генератор Doc(id, title, url, text, kind=..., meta=...)
+        ...  # return a generator of Doc(id, title, url, text, kind=..., meta=...)
 ```
 
-Дальше — импорт в `sources/__init__.py`, и коннектор в работе. Всё остальное
-индексатор делает сам и для любого источника одинаково: инкрементальность по
-sha256 содержимого, чанкинг, эмбеддинги, upsert и зачистка сирот, журнал событий,
-свежесть и счётчики в `/status`, фильтры поиска по `source`.
+Then — import it in `sources/__init__.py`, and the connector is up and running. Everything else the indexer does itself and identically for any source: incrementality by content sha256, chunking, embeddings, upsert and orphan cleanup, event log, freshness and counters in `/status`, search filters by `source`.
 
-Правило включения — общее: нет переменных в `.env` → фабрика возвращает `None`,
-источника в этом цикле просто нет. Примеры для подсматривания: `youtrack.py` —
-самый простой коннектор реестра, `web_pages.py` — посложнее (обход и дедупликация
-страниц). Git-источник устроен в ядре индексатора (`rag/indexer/gitops.py`) и
-примером реестрового коннектора не служит.
+The enable rule is common: no variables in `.env` → the factory returns `None`, the source simply isn't there in this cycle. Examples to peek at: `youtrack.py` — the simplest registry connector, `web_pages.py` — more complex (crawling and page deduplication). The git source lives in the indexer core (`rag/indexer/gitops.py`) and is not an example of a registry connector.
 
-## Поисковый API
+## Search API
 
-Доступ к API — заголовок `x-api-key`. `/search` и `/status` — только POST;
-`GET /health` — без ключа; `GET /metrics` — за ключом.
+API access — via the `x-api-key` header. `/search` and `/status` — POST only; `GET /health` — without a key; `GET /metrics` — behind a key.
 
-### Запрос `POST /search`
+### Request `POST /search`
 
 ```json
 {"query": "…", "top_k": 3, "max_tokens": 2048, "hybrid": true,
  "filters": {"repo": "…"} }
 ```
 
-`filters` — вложенный объект (`repo`, `source`, `path_prefix`, `kind`), не корень запроса:
-`"repo"` верхнего уровня молча отбрасывается. Если на сервере задан allow-list `RAG_REPOS`,
-запрос по тикетам/тест-кейсам делайте без `repo` (или с `source`) — иначе фильтр выбросит
-внешние источники.
+`filters` is a nested object (`repo`, `source`, `path_prefix`, `kind`), not the request root: a top-level `"repo"` is silently dropped. If the server has an allow-list `RAG_REPOS` set, make ticket/test-case queries without `repo` (or with `source`) — otherwise the filter will drop the external sources.
 
-### Ответ `/search`
+### `/search` response
 
 ```json
 {"query": "…", "tokens": 512, "budget": 2048, "hybrid": true,
@@ -401,141 +325,84 @@ sha256 содержимого, чанкинг, эмбеддинги, upsert и �
    "truncated": false}]}
 ```
 
-`tokens` верхнего уровня — сумма по ответу, никогда не превышает `budget`. `request_id`
-связывает ответ с журналом событий и серверным логом — называйте его при инцидентах.
+Top-level `tokens` is the sum over the response, never exceeding `budget`. `request_id` ties the response to the event log and the server log — mention it when reporting incidents.
 
-### Ответ `POST /status`
+### `POST /status` response
 
-`{"collection", "points", "indexed", "embed_model", "embed_dim", "max_context_tokens",
-"by_repo", "by_source", "lexical", "search", "sources"}`. По каждому источнику — время
-и результат последней попытки (`last_attempt_at`, `last_attempt_result`: `ok`/`partial`/`error`),
-время последней полностью успешной проверки и счётчики `documents`/`chunks`/`failed`.
-Если state индексатора недоступен — `null` (отсутствующее измерение не ноль). Время — UTC ISO-8601.
+`{"collection", "points", "indexed", "embed_model", "embed_dim", "max_context_tokens", "by_repo", "by_source", "lexical", "search", "sources"}`. For each source — the time and result of the last attempt (`last_attempt_at`, `last_attempt_result`: `ok`/`partial`/`error`), the time of the last fully successful check and the `documents`/`chunks`/`failed` counters. If the indexer state is unavailable — `null` (a missing dimension is not zero). Times are UTC ISO-8601.
 
-## MCP: подключение агентов
+## MCP: connecting agents
 
-MCP-сервер даёт агентам тулзы `search_code` и `list_repos` (фильтры `repo`/`source`
-сервер складывает во вложенный `filters` сам).
+The MCP server gives agents the `search_code` and `list_repos` tools (the server builds the `repo`/`source` filters into a nested `filters` itself).
 
-- **streamable HTTP** (дефолт): `http://<хост>:8081/mcp`. Ключ API сервер подставляет сам —
-  от агента аутентификация не нужна. `GET /mcp` отвечает `406` — это не дефект.
-- **stdio**: клиент запускает контейнер сам и общается через stdin/stdout — ничего не публикуется:
+- **streamable HTTP** (default): `http://<host>:8081/mcp`. The server substitutes the API key itself — no authentication needed from the agent. `GET /mcp` returns `406` — this is not a defect.
+- **stdio**: the client runs the container itself and talks via stdin/stdout — nothing is published:
 
   ```json
   {"command": "docker", "args": ["run", "-i", "--rm", "--env-file", ".env", "rag-mcp"]}
   ```
 
-Готовые конфиг-сниппеты (opencode, универсальный MCP-клиент, curl) панель отдаёт
-на `GET /connection` — см. [Веб-панель](#веб-панель). Порт наружу сами по себе не публикуйте:
-слушайте на loopback/VPN или за реверс-прокси с аутентификацией.
+Ready config snippets (opencode, universal MCP client, curl) are served by the panel at `GET /connection` — see [Web panel](#web-panel). Don't publish the port externally on your own: listen on loopback/VPN or behind a reverse proxy with authentication.
 
-## Веб-панель
+## Web panel
 
-Сервис `rag-web` (порт 8082) — только backend, фронтенд в этом репозитории не живёт.
+The `rag-web` service (port 8082) is backend only; the frontend does not live in this repository.
 
-**Авторизация и права.** Сессии — подписанные cookie (`RAG_WEB_SESSION_SECRET`; поворот
-секрета разлогинивает всех). Роли: `view` (чтение) и `manage` (команды). Отдельное право
-`sensitive` открывает полные тексты запросов и детали ошибок в журнале — без него они
-заменяются на `[redacted]`. Права проверяются на сервере для каждого запроса.
-Пользователи — в `RAG_WEB_USERS` (JSON; хэш пароля генерирует
-`python -m rag.web.tools <password>`; JSON в `.env` берётся в одинарные кавычки —
-compose интерполирует `$` в значениях env-файла). Вход ограничен 10 неудачными
-попытками за 5 минут на IP.
+**Authorization and permissions.** Sessions are signed cookies (`RAG_WEB_SESSION_SECRET`; rotating the secret logs everyone out). Roles: `view` (read) and `manage` (commands). A separate `sensitive` permission exposes full query texts and error details in the log — without it they are replaced with `[redacted]`. Permissions are checked on the server for every request. Users are in `RAG_WEB_USERS` (JSON; the password hash is generated by `python -m rag.web.tools <password>`; JSON in `.env` is taken in single quotes — compose interpolates `$` in env-file values). Login is limited to 10 failed attempts per 5 minutes per IP.
 
-**Обзор и состояние.** `GET /overview` одним polling-запросом отдаёт статусы контейнеров,
-CPU/RAM по контейнерам, диск хоста, heartbeat индексатора и флаг паузы, блок модели
-(embedding + реранкер: наличие файлов, загруженность, последняя ошибка). `GET /api/status`
-и `GET /api/metrics` — прокси к API (ключ остаётся серверным, в браузер не уходит).
+**Overview and state.** `GET /overview` returns container statuses, per-container CPU/RAM, host disk, indexer heartbeat and pause flag, the model block (embedding + reranker: file presence, load, last error) in one polling request. `GET /api/status` and `GET /api/metrics` are proxies to the API (the key stays server-side, it doesn't go to the browser).
 
-**Подключение клиентов.** `GET /connection` отдаёт сетевые параметры стека (эндпоинты,
-bind-адрес, порты) и готовые сниппеты конфигов: opencode (`mcp` → `type: remote`),
-универсальный `mcpServers` (Claude/Cursor и другие), примеры curl. Полные значения API-ключей
-видны только пользователям с правом `sensitive`, остальные — маскированный превью.
-Для ссылок используется `RAG_PUBLIC_URL`, иначе адрес из `RAG_BIND_IP`.
+**Client connection.** `GET /connection` returns the stack's network parameters (endpoints, bind address, ports) and ready config snippets: opencode (`mcp` → `type: remote`), universal `mcpServers` (Claude/Cursor and others), curl examples. Full API key values are visible only to users with the `sensitive` permission, others get a masked preview. `RAG_PUBLIC_URL` is used for links, otherwise the address from `RAG_BIND_IP`.
 
-**Ресурсы.** `GET /resources` — лимиты CPU/RAM каждого сервиса, фактическое потребление,
-рекомендуемые значения по типу сервиса и статус допустимости (в диапазоне / ниже минимума /
-критический выше максимума / без лимита). **Лимиты можно менять**: `POST /resources`
-(роль `manage`) принимает выбранные значения — они проверяются по допустимому диапазону
-(выше максимума — отказ с понятной ошибкой), применяются через `docker update` без
-рестарта и фиксируются в control-томе, поэтому при рестарте панели сохранённые лимиты
-применяются заново. Это API для будущего UI-ползунка на фронтенде (сам ползунок —
-отдельная фронтенд-задача, в этом репозитории только backend).
+**Resources.** `GET /resources` — CPU/RAM limits of each service, actual consumption, recommended values by service type and admissibility status (in range / below minimum / critical above maximum / no limit). **Limits can be changed**: `POST /resources` (role `manage`) accepts the chosen values — they are checked against the allowed range (above maximum — rejection with a clear error), applied via `docker update` without restart and persisted in the control volume, so on panel restart the saved limits are applied again. This is an API for a future frontend UI slider (the slider itself is a separate frontend task; this repository has only the backend).
 
-**Управление.** Пауза/возобновление индексации, запуск синхронизации (в том числе полной
-переиндексации), переключатель реранкера, docker-операции по allow-list — всё через
-control-том и с записью в аудит (`GET /control/audit`). Реранкер включается только при
-наличии файлов модели (иначе 409). Подробно про файлы control plane — в разделе ниже.
+**Control.** Pause/resume indexing, trigger sync (including full re-indexation), reranker toggle, docker operations by allow-list — all via the control volume and recorded in the audit (`GET /control/audit`). The reranker is enabled only when model files are present (otherwise 409). Details on control plane files — in the section below.
 
-## Наблюдаемость: журнал и метрики
+## Observability: log and metrics
 
-Стек ведёт append-only журнал событий (том `rag-events`, JSONL по дням, ротация и удаление
-старше `RAG_EVENTS_RETENTION_DAYS`, по умолчанию 7 дней). Писатель у потока один —
-блокировок между контейнерами нет:
+The stack keeps an append-only event log (volume `rag-events`, JSONL by day, rotation and deletion older than `RAG_EVENTS_RETENTION_DAYS`, default 7 days). There is a single writer per stream — no locks between containers:
 
-| Поток | Пишет | События |
+| Stream | Writes | Events |
 |---|---|---|
-| `api` | rag-api | `search` (на каждый вызов, включая нулевые выдачи и ошибки), `embed_search`, `error` |
-| `indexing` | rag-indexer | `doc_upsert` (только added/updated, с `title` и `url`), `embed_index`, `run_progress`, `error` |
+| `api` | rag-api | `search` (on every call, including zero-result and errors), `embed_search`, `error` |
+| `indexing` | rag-indexer | `doc_upsert` (only added/updated, with `title` and `url`), `embed_index`, `run_progress`, `error` |
 
-Правила журнала: ключи, токены и заголовки авторизации не пишутся никогда; текст запроса
-хранится только как вырезанный от секретов и обрезанный превью (полные тексты — отдельное
-право, журнал их не выдаёт); сбой записи события не ломает сервис. `request_id`/`run_id`
-связывают ответ, события и серверный лог.
+Log rules: keys, tokens and authorization headers are never written; the query text is stored only as a secrets-stripped and truncated preview (full texts — a separate permission, the log does not expose them); a failed event write does not break the service. `request_id`/`run_id` tie the response, events and server log together.
 
-`GET /metrics` агрегирует журнал: по каждому периоду 1ч/сутки/неделя — `count`,
-`error_rate`, `median_ms`, `p95_ms`, `tokens_delivered`, `tokens_avg`, `cached_hits`;
-отсутствующее измерение — `null`, а не ноль.
-Плюс блок `indexer`: heartbeat и последний `run_progress` (проценты не выдумываются,
-если объём работы заранее неизвестен).
+`GET /metrics` aggregates the log: for each period 1h/day/week — `count`, `error_rate`, `median_ms`, `p95_ms`, `tokens_delivered`, `tokens_avg`, `cached_hits`; a missing dimension is `null`, not zero. Plus the `indexer` block: heartbeat and the last `run_progress` (percentages are not invented if the work volume is unknown upfront).
 
-`GET /metrics/prometheus` отдаёт те же числа в текстовом exposition-формате
-(гейджи с окнами 1h/24h/7d — не счётчики: журнал обрезается по retention).
-Готовый дашборд Grafana `rag-overview` и конфиг promtail для журнала событий
-(Loki) — в [`deploy/grafana/`](deploy/grafana/): scrape, импорт, примеры алертов.
+`GET /metrics/prometheus` renders the same numbers in text exposition format (gauges with 1h/24h/7d windows — not counters: the journal is truncated by retention). A ready-made Grafana `rag-overview` dashboard and a promtail config for the event journal (Loki) live in [`deploy/grafana/`](deploy/grafana/): scrape, import and alert examples.
 
 ## Control plane
 
-Управление сервисами — через маленькие JSON-файлы на общем томе `rag-control`:
-индексатор — poll-цикл без HTTP-эндпоинта, а API не должен открывать привилегированный порт.
-Один писатель на файл — блокировки не нужны.
+Service management — via small JSON files on the shared `rag-control` volume: the indexer is a poll cycle without an HTTP endpoint, and the API should not open a privileged port. One writer per file — no locks needed.
 
-| Файл | Пишет | Читает | Содержание |
+| File | Writes | Reads | Content |
 |---|---|---|---|
-| `pause.json` | web | indexer | пауза/возобновление: цикл останавливается на сохранённой границе батча, прогресс сохранён |
-| `trigger.json` | web | indexer | запуск синхронизации/полной переиндексации; ack по `command_id` — двойной клик не выполняется дважды |
-| `ack.json` | indexer | web | результат последней команды (`command_id`, `result`, `message`) |
-| `rerank.json` | web | api | запрошенный режим реранкера (`none`/`blend`/`ce`); переживает рестарт API |
-| `resources.json` | web | web | выбранные лимиты CPU/RAM (фиксация переживает рестарт панели) |
-| `audit.jsonl` | web | web | append-only аудит: инициатор, время, команда, параметры, результат |
+| `pause.json` | web | indexer | pause/resume: the cycle stops at the saved batch boundary, progress is preserved |
+| `trigger.json` | web | indexer | trigger sync/full re-indexation; ack by `command_id` — a double click is not executed twice |
+| `ack.json` | indexer | web | result of the last command (`command_id`, `result`, `message`) |
+| `rerank.json` | web | api | requested reranker mode (`none`/`blend`/`ce`); survives an API restart |
+| `resources.json` | web | web | chosen CPU/RAM limits (persistence survives a panel restart) |
+| `audit.jsonl` | web | web | append-only audit: initiator, time, command, parameters, result |
 
-Docker-операции (`start`/`stop`/`restart`/`status`, лимиты ресурсов) выполняет web-сервис
-через docker.sock, но только по allow-list'у (`rag/control.py`) — «сырого» docker-вызова
-панель не получает. Доступ к сокету равнозначен root на хосте, поэтому панель не публикуется
-в открытый интернет (loopback/Tailscale, реверс-прокси с аутентификацией).
+Docker operations (`start`/`stop`/`restart`/`status`, resource limits) are performed by the web service via docker.sock, but only by allow-list (`rag/control.py`) — the panel does not get a "raw" docker call. Access to the socket is equivalent to root on the host, so the panel is not published to the open internet (loopback/Tailscale, reverse proxy with authentication).
 
-## Агентам
+## For agents
 
-Как подключаться, какие тулзы использовать и какие ловушки у фильтров — в
-[`docs/AGENTS.md`](docs/AGENTS.md). Файл написан для агента (Claude / Codex / любой
-MCP-клиент) и рассчитан на то, что его положат к себе в проект как `AGENTS.md`.
+How to connect, which tools to use and what pitfalls the filters have — in [`docs/AGENTS.md`](docs/AGENTS.md). The file is written for an agent (Claude / Codex / any MCP client) and is meant to be dropped into your project as `AGENTS.md`.
 
-## Разработка и тесты
+## Development and tests
 
 ```bash
 pip install -e ".[dev]"
 pytest
 ```
 
-Тесты покрывают чистую логику: чанкинг и окно эмбеддингов, вырезание секретов,
-lexical-канал (RRF, path bonus), фильтры запроса, токен-бюджет, HTTP-контракт —
-без Qdrant и модели. Интеграция с живым Qdrant и замеры качества — в `eval/`
-(`eval/gs_eval.py`: recall@1/3/5, MRR, промахи; методика — в [`eval/README.md`](eval/README.md)).
+Tests cover pure logic: chunking and embedding window, secrets stripping, lexical channel (RRF, path bonus), request filters, token budget, HTTP contract — without Qdrant and the model. Integration with a live Qdrant and quality measurements — in `eval/` (`eval/gs_eval.py`: recall@1/3/5, MRR, misses; methodology — in [`eval/README.md`](eval/README.md)).
 
-История принятых решений и план развития — в [`CHANGE-PLAN.md`](CHANGE-PLAN.md).
-Как внести изменения — в [`CONTRIBUTING.md`](CONTRIBUTING.md); как сообщить об
-уязвимости — в [`SECURITY.md`](SECURITY.md).
+History of accepted decisions and development plan — in [`CHANGE-PLAN.md`](CHANGE-PLAN.md).
 
-## Лицензия
+## License
 
-MIT — см. [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

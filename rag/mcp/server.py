@@ -80,8 +80,8 @@ def search_code(query: str, repo: str = "", source: str = "", limit: int = 3,
     the API side, there is no character math here.
 
     query      — a natural-language query;
-    repo       — exact repository name from list_repos (for YouTrack/Kiwi — their domain);
-    source     — git | youtrack | kiwi | web;
+    repo       — exact repository name from list_repos (for trackers — their domain);
+    source     — git | gitlab | youtrack | jira | kiwi | confluence | logs | web;
     limit      — how many documents to return (Top-K, default 3);
     max_tokens — context budget;
     hybrid     — true adds a lexical (BM25) channel on top of the vector one.
