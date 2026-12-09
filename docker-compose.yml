@@ -1,8 +1,8 @@
 name: tamir-rag
 
-# Resource contract: no more than 2.5 CPU total and no more than 10 GiB RAM total
-# (qdrant 2048 + indexer 4096 + api 3584 + mcp 512 = 10240 MiB).
-# qdrant 0.8 + api 0.5 + indexer 1.0 + mcp 0.2 = 2.5 CPU
+# Resource contract: no more than 2.7 CPU total and no more than 10.5 GiB RAM total
+# (qdrant 2048 + indexer 4096 + api 3584 + mcp 512 + web 256 = 10496 MiB).
+# qdrant 0.8 + api 0.5 + indexer 1.0 + mcp 0.2 + web 0.2 = 2.7 CPU
 # Ceilings raised on 06.12.2026 (previous contract: 2.2 CPU / 7680 MiB) for a measurement
 # of an alternative embedding model; the model itself was not changed after the sweep.
 # The indexer was raised from 0.3 to 0.8: a staging measurement showed it was the only one
@@ -65,6 +65,8 @@ services:
       - rag-repos:/repos
       # event journal (TB-55): this service is the writer of the "indexing" stream
       - rag-events:/events
+      # control plane (TB-55): consumes pause/trigger commands, writes acks
+      - rag-control:/control
     networks: [tamir-rag-net]
     depends_on:
       qdrant:
@@ -93,6 +95,9 @@ services:
       - rag-repos:/repos:ro  # per-source freshness in /status (read-only)
       # event journal (TB-55): this service is the writer of the "api" stream
       - rag-events:/events
+      # control plane (TB-55): reads the panel's reranker toggle (read-only;
+      # the web service is the only writer of the control files)
+      - rag-control:/control:ro
       # stage-2 reranker weights (TB-50): host directory, not in git; the stage
       # is off unless RAG_RERANK is set (see .env.example / rag/api/services/rerank.py)
       - ./rerank-model:/app/rerank-model:ro
@@ -126,6 +131,39 @@ services:
           cpus: "0.2"
           memory: 512M
 
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    container_name: rag-web
+    restart: unless-stopped
+    ports:
+      # the panel/API backend; same binding policy as mcp
+      - "${RAG_BIND_IP:-127.0.0.1}:8082:8080"
+    env_file: .env
+    environment:
+      # the panel talks to the API over the internal network only; the x-api-key
+      # stays server-side (read from .env) and is never forwarded to a browser
+      RAG_API_URL: http://api:8080
+    volumes:
+      # control plane (TB-55): the web service is the only writer of the
+      # control files (pause/trigger/rerank) and the audit log
+      - rag-control:/control
+      # docker actions (start/stop/restart) go through the socket; the app
+      # enforces an allow-list of operations and services (rag/control.py).
+      # NOTE: socket access is root-equivalent on the host — keep the panel
+      # off the public internet (Tailscale/loopback binding, reverse proxy auth).
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [tamir-rag-net]
+    depends_on:
+      - api
+      - indexer
+    deploy:
+      resources:
+        limits:
+          cpus: "0.2"
+          memory: 256M
+
 networks:
   tamir-rag-net:
     name: tamir-rag-net
@@ -142,3 +180,7 @@ volumes:
   # RAG_EVENTS_RETENTION_DAYS (default 7)
   rag-events:
     name: rag-events
+  # control plane (TB-55): small JSON command/ack files and the audit log,
+  # shared between the web service (writer) and the indexer/api (readers)
+  rag-control:
+    name: rag-control

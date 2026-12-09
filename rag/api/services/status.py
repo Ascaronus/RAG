@@ -7,7 +7,7 @@ status — the facets are wrapped in their own try/except.
 """
 from fastapi import HTTPException
 
-from rag import config, lexical
+from rag import config, control, lexical
 from rag.api import deps, settings
 from rag.api.services import freshness, lexical_channel
 from rag.qdrant import QdrantError
@@ -67,6 +67,11 @@ def build_status() -> dict:
         "rerank_mode": settings.RERANK_MODE,
         "rerank_n": settings.RERANK_N,
         "rerank_weight": settings.RERANK_WEIGHT,
+        # TB-55: requested vs effective. rerank_requested is the panel toggle
+        # (null = no override, the env default applies); rerank_effective is
+        # the mode actually used by /search right now.
+        "rerank_requested": control.read_rerank_override(),
+        "rerank_effective": control.resolve_rerank_mode(settings.RERANK_MODE),
     }
     # TB-55 freshness: per-source attempt/success times from the indexer's
     # state.json (read-only mount). Additive: existing keys keep their meaning;

@@ -43,7 +43,7 @@ def _journal_upsert(op: str, source: str, path: str, chunks: int):
     """One indexed document: "added" (new path) or "updated" (replaced).
 
     Unchanged documents are never upserted, so they never reach the journal
-    (TB-55: "последние добавления" shows added/updated only).
+    (TB-55: the "recent additions" view shows added/updated only).
     """
     events.append_event("indexing", {
         "type": "doc_upsert",
@@ -289,8 +289,12 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
 
 def sync_external(model: "TextEmbedding", state: dict):
     """External sources from the registry; without env creds create_source returns None."""
+    from rag import control
     enabled = []
     for name in source_names():
+        if control.is_paused():
+            print("[control] indexing paused mid-cycle: stopping at a saved batch boundary", flush=True)
+            return
         try:
             src = create_source(name, os.environ)
         except Exception as e:
@@ -320,15 +324,29 @@ def sync_external(model: "TextEmbedding", state: dict):
 
 def sync_all(model: "TextEmbedding", state: dict):
     ensure_lex_collection()
-    for slug in RAG_REPOS:
-        try:
-            sync_repo_index(model, state, slug)
-        except Exception as e:
-            mark_result(state, slug, "error", str(e))
-            save_state(state)
-            _journal_error("cycle", e, source=slug)
-            print(f"[{slug}] cycle error: {e}", flush=True)
-    sync_external(model, state)
+    # control plane (TB-55): pause is checked before the cycle and re-checked
+    # between sources; the indexer is a poll loop, so there is no HTTP endpoint.
+    # A paused cycle stops at a saved batch boundary: progress is kept, search
+    # keeps working over the existing index, pending sync commands wait.
+    from rag import control
+    if control.is_paused():
+        print("[control] indexing paused: cycle skipped", flush=True)
+        events.write_heartbeat({"phase": "paused", "run_id": events.current_run()})
+        return
+    handled = _consume_trigger(model, state)
+    if not handled:
+        for slug in RAG_REPOS:
+            if control.is_paused():
+                print("[control] indexing paused mid-cycle: stopping at a saved batch boundary", flush=True)
+                return
+            try:
+                sync_repo_index(model, state, slug)
+            except Exception as e:
+                mark_result(state, slug, "error", str(e))
+                save_state(state)
+                _journal_error("cycle", e, source=slug)
+                print(f"[{slug}] cycle error: {e}", flush=True)
+        sync_external(model, state)
     # repos removed from RAG_REPOS: we clean their points from the index
     for slug in [s for s in list(state) if ":" not in s and s not in RAG_REPOS]:
         try:
@@ -342,3 +360,63 @@ def sync_all(model: "TextEmbedding", state: dict):
     except Exception as e:
         _journal_error("lex_reconcile", e)
         print(f"[lex] channel reconciliation failed (dense channel intact): {str(e)[:200]}", flush=True)
+
+
+def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
+    """Process one pending sync command from the control volume, if any.
+
+    Duplicate-safe: a command whose id was already acked never runs again
+    (double click, restarted panel). ``full`` resets the source's state entry
+    first, so everything is re-embedded; a plain trigger reuses the state
+    and only re-checks what changed. The trigger file is removed after
+    processing so the next cycle does not see it again.
+
+    Returns True when a scope=all command was fully processed — the caller
+    may then skip its own repository/source loop for this cycle.
+    """
+    from rag import control
+
+    trigger = control.read_trigger()
+    if not trigger or control.is_duplicate(trigger):
+        return False
+    scope = trigger.get("scope", "all")
+    source = trigger.get("source")
+    full = bool(trigger.get("full"))
+    print(f"[control] sync command {trigger.get('command_id')} (scope={scope}, "
+          f"source={source}, full={full})", flush=True)
+    try:
+        if scope == "source" and source:
+            if ":" in source:
+                name, slug = source.split(":", 1)
+                src = next((s for n in source_names()
+                            for s in [create_source(n, os.environ)]
+                            if s is not None and s.name == name and s.slug == slug), None)
+                if src is None:
+                    control.write_ack(trigger, "error", f"source {source!r} not found")
+                    return False
+                if full:
+                    state.pop(source, None)
+                    save_state(state)
+                sync_source_index(model, state, src)
+            else:
+                if full:
+                    state.pop(source, None)
+                    save_state(state)
+                sync_repo_index(model, state, source)
+            control.write_ack(trigger, "ok")
+            return False
+        if full:
+            # full reindex: drop the recorded state so every file is re-embedded
+            state.clear()
+            save_state(state)
+        for slug in RAG_REPOS:
+            sync_repo_index(model, state, slug)
+        sync_external(model, state)
+        control.write_ack(trigger, "ok")
+        return True
+    except Exception as e:
+        _journal_error("control_sync", e)
+        control.write_ack(trigger, "error", str(e))
+        return False
+    finally:
+        control.clear_trigger()
