@@ -1,0 +1,193 @@
+"""Anti-leak layer: secrets never enter the index, never reach a log or response.
+
+Three independent mechanisms, shared by the indexer and the API (a single copy
+now - the scrubber in the indexer and the response redactor in the API used to
+be separate duplicates):
+
+1. path/name cutoff (``is_secret_path``): files that ARE a secret store
+   (``.env``, ``*credentials*``, ``id_rsa``, ``*.pem`` ...) are not indexed at
+   all; documentation is never cut by name - in it secrets appear only as
+   placeholders, and the docs about password-reset/secrets are needed in search;
+2. content scrubbing (``scrub_secrets``): values that LOOK like a key/password/
+   DSN are replaced with ``[REDACTED]`` before chunking - the file stays in the
+   index, the key does not. An earlier version dropped such files whole, which
+   made working files with password words in their names disappear from the
+   index with no visible error;
+3. value redaction (``redact``): known secret strings (API keys, the Qdrant
+   key) are replaced with ``***`` in texts that may reach a response or a log
+   (Qdrant error texts are passed through to the API response and may contain
+   URLs).
+"""
+import re
+from pathlib import Path
+
+# --- anti-leak: secrets do not enter the index, working code is not lost -------
+# A file is cut off only by path/name (an explicit secrets store). A value
+# that looks like a key/password/DSN is scrubbed to [REDACTED] before chunking: earlier
+# such a chunk (and often the whole file) was silently dropped, which made working
+# files with password words in their names disappear from the index, and the checker saw nothing.
+
+# only "store" names are blocked: password-reset.ts or SECRETS.md are
+# working code and documentation, not a file with keys
+SECRET_WORDS = (
+    "secret", "credential", "keystore", "passwd", "passfile", "passphrase",
+    "private_key", "private-key", "secret_key", "secret-key", "api_key",
+    "apikey", "api-key", "access_key", "access-key", "auth_key", "auth-key",
+    "session_secret", "client_secret", "client-secret",
+)
+SECRET_NAME_RE = re.compile(
+    r"^(?:" + "|".join(SECRET_WORDS) + r")(?:s|es)?(?=[0-9_\-]|$)", re.I
+)
+# config paths where secrets live by default; .env.example is not touched
+SECRET_PATH_RE = re.compile(
+    r"(?:"
+    r"(?:^|/)\.env(?!\S*(?:example|sample|template|dist|schema)$)"
+    r"|(?:^|/)(?:secrets?|credentials?|keystore)(?:/|$|[._-])"
+    r"|(?:^|/)env\.local$"
+    r"|(?:^|/)config\.(?:local|secret|private)(?:\.[A-Za-z0-9]+)?$"
+    r"|(?:^|/)(?:aws|gcp|sa|account|service)[_-]?credentials?\.json$"
+    r"|(?:^|/)id_(?:rsa|ed25519|dsa|ecdsa)(?:\.pub)?$"
+    r"|(?:^|/)(?:\.netrc|[A-Za-z]*passwd(?:\.d)?|passfile)$"
+    r")",
+    re.I,
+)
+# an extension, not a path: private keys and key bundles
+SECRET_PATH_EXTS = (".pem", ".key", ".pfx", ".p12", ".jks", ".asc", ".kdbx")
+# documentation is not cut off by name: in it secrets appear only as placeholders,
+# and a description of password-reset/secrets is needed in search
+DOC_EXTS = (".md", ".rst", ".txt", ".adoc", ".org")
+
+# known value formats and DSNs — these are secrets regardless of context
+SECRET_FORMAT_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9])sk-(?:[A-Za-z0-9_]{1,12}-){0,3}[A-Za-z0-9_]{16,}"
+    r"|gh[pousr}]?_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9]{20,}"
+    r"|xapp-[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9_\-]{10,}"
+    r"|AKIA[0-9A-Z]{16,}|AIza[0-9A-Za-z_\-]{30,}|ya29\.[A-Za-z0-9_\-]{20,}"
+    r"|(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer [A-Za-z0-9_\-\.\=]{20,}"
+    r"|(?:mongodb\+srv://)?[A-Za-z0-9._%+-]+:[A-Za-z0-9._%+\-]{6,}@"
+    r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"
+    r")"
+)
+# 5) DSN with a password inside (user:pass@ is required, a bare redis://host is not touched):
+# postgres://user:pass@host -> postgres://user:[REDACTED]@host, the URL stays readable
+SECRET_DSN_RE = re.compile(
+    r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|ftp|sftp|"
+    r"smtp|smtps|nats)://[^\s'\"`/@]{1,64}:)([^\s'\"`@]{1,128})(@)"
+)
+# basic auth in commands and documentation: curl -u admin:S3cr3t -> curl -u
+# admin:[REDACTED]. Values with $ { } (CI variables) are not touched.
+SECRET_BASIC_AUTH_RE = re.compile(
+    r"(\s-{1,2}u\s+[\"']?)([^\s\"':$]{1,40}):([^\s\"'${}\[\]]{8,})"
+)
+_SECRET_KEY = (
+    r"(?:secret|passwd|password|pwd|token|api[ _]?key|access[_ _]?key"
+    r"|private[_ _]?key|client[_ _]?secret|auth[_ _]?key"
+    r"|session[_ _]?secret|credential)"
+)
+# key-name and a quoted string: password: "..." / 'token': '...'.
+# The quote may differ (group 3) — so `token: "a" + "b"` is not glued into one.
+# The value must look like a key, not like a human: a digit, a symbol or
+# length >= 20. Otherwise `"password": "Password"` (a form label) was lost.
+_SECRETISH = r"(?=[^'\"`\s]{0,300}[0-9$@!%^&*+=~|<>/])"
+_NO_VAR = r"(?![$(<%])"
+_NO_ENV = (
+    r"(?!process\.env|os\.environ|os\.getenv|getenv|params|config|settings"
+    r"|secrets|cookie|header|value|input|payload)"
+)
+SECRET_KEYVAL_QUOTED = re.compile(
+    r"(?i)(" + _SECRET_KEY + r")([\s\"']{0,3}[:=][\s\"']{0,2})"
+    r"(['\"`])" + _NO_VAR + _SECRETISH + r"(?!\[REDACTED\])([^'\"`\s]{8,})\3"
+)
+# key-name and a "bare" value: password = <example-value>. No dot inside
+# the value and a mandatory digit/symbol: parseCookieValue(, creds.password,
+# process.env.X and empty '' do not fall into such a pattern.
+SECRET_KEYVAL_BARE = re.compile(
+    r"(?i)(" + _SECRET_KEY + r")([\s\"']{0,3}[:=][\s\"']{0,2})"
+    + _NO_ENV + _NO_VAR
+    + r"(?=[A-Za-z0-9@#$%^&*+=!~_\-]{8,}(?:[\s,;)\]}]|$))"
+    r"(?=[A-Za-z0-9@#$%^&*+=!~_\-]*[0-9@#$%^&*])"
+    r"([A-Za-z0-9@#$%^&*+=!~_\-]{8,})"
+)
+# definitively not a secret: a placeholder from documentation or an example
+PLACEHOLDER_RE = re.compile(
+    r"(?ix)^(?:x{3,}|<[^>]*>|\.{2,}|REDACTED|CHANGE_?ME|REPLACE\w*|your[_\-]?\w*|TODO|TBD"
+    r"|null|undefined|none|false|true|0+|place-?holder|example\w*|dummy\w*"
+    r"|sample\w*|test\w*|default\w*|\$\{?\w+\}?|%\w*|__\w+__)$"
+)
+
+
+def is_secret_path(path: str) -> bool:
+    """The path/name looks like a file with secrets (documentation is not touched)."""
+    p = path.lower()
+    if p.endswith(DOC_EXTS):
+        return False
+    if SECRET_PATH_RE.search(p):
+        return True
+    if p.endswith(SECRET_PATH_EXTS):
+        return True
+    return bool(SECRET_NAME_RE.search(Path(p).stem))
+
+
+def scrub_secrets(text: str) -> tuple[str, int]:
+    """Secret-like values -> [REDACTED]. Returns (text, number of replacements).
+
+    The file stays in search, the key does not. Empty strings and documentation
+    placeholders ('', 'changeme', '<token>') are not counted: they are not secrets anyway.
+    """
+    n = 0
+
+    def _fmt(m: re.Match) -> str:
+        nonlocal n
+        n += 1
+        return "[REDACTED]"
+
+    def _quoted(m: re.Match) -> str:
+        nonlocal n
+        if PLACEHOLDER_RE.fullmatch(m.group(4)):
+            return m.group(0)
+        n += 1
+        return m.group(1) + m.group(2) + m.group(3) + "[REDACTED]" + m.group(3)
+
+    def _bare(m: re.Match) -> str:
+        nonlocal n
+        if PLACEHOLDER_RE.fullmatch(m.group(3)):
+            return m.group(0)
+        n += 1
+        return m.group(1) + m.group(2) + "[REDACTED]"
+
+    def _basic(m: re.Match) -> str:
+        nonlocal n
+        if PLACEHOLDER_RE.fullmatch(m.group(3)):
+            return m.group(0)
+        n += 1
+        return m.group(1) + m.group(2) + ":[REDACTED]"
+
+    def _dsn(m: re.Match) -> str:
+        nonlocal n
+        if PLACEHOLDER_RE.fullmatch(m.group(2)):
+            return m.group(0)
+        n += 1
+        return m.group(1) + "[REDACTED]" + m.group(3)
+
+    out = SECRET_BASIC_AUTH_RE.sub(_basic, text)
+    out = SECRET_DSN_RE.sub(_dsn, out)
+    out = SECRET_FORMAT_RE.sub(_fmt, out)
+    out = SECRET_KEYVAL_QUOTED.sub(_quoted, out)
+    out = SECRET_KEYVAL_BARE.sub(_bare, out)
+    return out, n
+
+
+def redact(text, secrets=()) -> str:
+    """Replace known secret values (API keys, the Qdrant key) with ``***``.
+
+    Used on texts that may reach a response or a log. Values shorter than 4
+    characters are skipped - replacing them would mangle ordinary words.
+    """
+    out = str(text)
+    for secret in secrets:
+        if len(secret) >= 4:
+            out = out.replace(secret, "***")
+    return out
+

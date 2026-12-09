@@ -1,0 +1,1 @@
+"""Thin HTTP endpoints: the logic lives in ``rag.api.services``."""

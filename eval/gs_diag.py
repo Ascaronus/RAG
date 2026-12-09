@@ -20,7 +20,7 @@ Separately: the divergence of offline metrics from live metrics was explained no
 a stale copy of the golden set in the working directory. The set is defined by the
 `GS_SET` variable and is always checked by md5 against the reference before the run.
 
-The steps mirror api/app.py: dense pool -> lex pool -> by_id (dense order, then
+The steps mirror rag/api/services/search.py: dense pool -> lex pool -> by_id (dense order, then
 lex-only) -> rrf_scores(id lists, (k_dense,k_lex), (1.0, w_lex)) -> path_bonus
 (multiplier) -> sort(-rrf) -> backfilling texts of lex-only hits -> dedupe(top_k*3)
 -> token budget (payload.token_count, computed by the same o200k_base).
@@ -33,7 +33,7 @@ import os
 import sys
 
 sys.path.insert(0, "/app")
-import hybrid  # noqa: E402
+from rag import lexical as hybrid  # noqa: E402  (single shared copy; alias keeps the harness below unchanged)
 
 CACHE = os.environ.get("TUNE_CACHE", "/tmp/gs_pool4.json")
 SET_PATH = os.environ.get("GS_SET", "/tmp/golden-set.json")
@@ -52,7 +52,7 @@ PBCAP = float(os.environ.get("PBCAP", os.environ.get("RAG_PATH_BONUS_CAP", "2.0"
 PBMIN = int(os.environ.get("PBMIN", os.environ.get("RAG_PATH_BONUS_MIN_TERMS", "2")))
 PBT = os.environ.get("PBT", os.environ.get("RAG_PATH_BONUS_TITLE", "1")) != "0"
 # The live API after fixing backfills text of lex-only finds with one points/get
-# from `code` (api/app.py:hydrate_texts). HYDRATE=0 reproduces the old behavior
+# from `code` (rag/api/services/results.py:hydrate_texts). HYDRATE=0 reproduces the old behavior
 # with empty fragments, to compare the effect on metrics.
 HYDRATE = os.environ.get("HYDRATE", os.environ.get("RAG_LEX_HYDRATE", "1")) != "0"
 HYBRID = os.environ.get("HYBRID", "1") != "0"
@@ -98,14 +98,14 @@ def brief(payload):
 
 
 def doc_key(it):
-    """Copy of api/app.py:_doc_key (in the cache fields are brief: r=repo, p=path)."""
+    """Copy of rag/api/services/results.py:doc_key (in the cache fields are brief: r=repo, p=path)."""
     if it["r"] and it["p"]:
         return f"{it['r']}|{it['p']}"
     return it["id"]
 
 
 def dedupe(items, limit):
-    """Copy of api/app.py:_dedupe (duplicates are marked for the report)."""
+    """Copy of rag/api/services/results.py:dedupe (duplicates are marked for the report)."""
     out, seen = [], set()
     for it in items:
         k = doc_key(it)
@@ -202,7 +202,7 @@ class Harness:
                 pid = str(h["id"])
                 lex_ids.append(pid)
                 pl.setdefault(pid, brief(h.get("payload") or {}))
-        # Copy of api/app.py:hydrate_texts - texts are not in `code_lex`, the live API
+        # Copy of rag/api/services/results.py:hydrate_texts - texts are not in `code_lex`, the live API
         # pulls them for lex-only finds with one batch points/get from `code`.
         # Without this step the harness would count them as empty and spend 0 tokens on them.
         if HYBRID and HYDRATE:

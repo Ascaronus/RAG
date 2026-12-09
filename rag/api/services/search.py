@@ -1,0 +1,157 @@
+"""The search pipeline: dense + lexical channels, RRF, path bonus, rerank, budget.
+
+Stage order (each stage is optional and degrades softly):
+
+1. dense channel — cosine over MiniLM in the ``code`` collection, fetched with
+   a margin (``SEARCH_FETCH_MULT``/``SEARCH_FETCH_MIN``) because the Top-K
+   collapses into one-chunk-per-document dedup;
+2. lexical channel — BM25 over ``code_lex`` (see ``services.lexical_channel``),
+   only when the request (or the default mode) asks for hybrid AND the
+   collection is available;
+3. RRF merge — the channels' score scales are incomparable (cosine 0..1 vs
+   BM25), so ranks are summed with per-channel constants and a lexical weight;
+3b. path/title bonus (``RAG_PATH_BONUS``, off by default) — cap-limited
+   multiplier for files whose path matches the query terms;
+3c. text hydration — ``code_lex`` stores no texts, lexical-only finds get
+   their fragments backfilled with one batched points/get;
+3d. stage-2 reranker (TB-50, off by default) — cross-encoder re-order of the
+   top-N; a model failure keeps the stage-1 order and is reported, never
+   breaks the search;
+4. junk-path filter + context budget in real BPE tokens (``services.budget``).
+"""
+from fastapi import HTTPException
+
+from rag import config, lexical
+from rag.api import deps, settings
+from rag.api.services import budget as budget_svc
+from rag.api.services import filters as filters_svc
+from rag.api.services import lexical_channel, rerank as rerank_svc
+from rag.api.services.results import build_hit, hydrate_texts
+from rag.qdrant import QdrantError
+
+
+def run_search(req) -> dict:
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="query is empty")
+    top_k = max(1, min(req.top_k, 20))
+    budget = min(req.max_tokens or config.MAX_CONTEXT_TOKENS, config.MAX_CONTEXT_TOKENS)
+    flt = filters_svc.build_filter(req.filters, settings.RAG_REPOS)
+
+    # 1) dense channel: cosine over MiniLM (model window 128 tokens, see probes/)
+    vector = list(deps.get_model().embed([req.query]))[0]
+    # The selection is taken with a margin: below Top-K it collapses into "one chunk
+    # per document" (dedup by repo+path), and a narrow selection after dedup gives
+    # fewer documents than Top-K. Golden-set measurement: 3x -> 8x raises
+    # MRR, details in eval/. The width is tunable without rebuilding the image.
+    fetch = min(max(top_k * settings.SEARCH_FETCH_MULT, settings.SEARCH_FETCH_MIN), 256)
+    body: dict = {"vector": [float(x) for x in vector], "limit": fetch, "with_payload": True}
+    if flt:
+        body["filter"] = flt
+    try:
+        res = deps.CLIENT.request(f"/collections/{config.COLLECTION}/points/search", "POST", body)
+    except QdrantError as e:
+        raise HTTPException(status_code=502, detail=deps.qdrant_error(e))
+    dense_ids: list[str] = []
+    by_id: dict[str, dict] = {}
+    for rank, h in enumerate(res.get("result", []), start=1):
+        pid = str(h.get("id"))
+        item = build_hit(pid, h.get("payload"))
+        item["score"] = h.get("score", 0.0)
+        item["dense_rank"] = rank
+        dense_ids.append(pid)
+        by_id[pid] = item
+
+    # 2) lexical channel: BM25 over `code_lex`, same filters, same chunk ids
+    want_hybrid = req.hybrid if req.hybrid is not None else settings.LEX_DEFAULT
+    hybrid_on = want_hybrid and lexical_channel.lex_available()
+    lex_ids: list[str] = []
+    if hybrid_on:
+        for rank, h in enumerate(lexical_channel.lexical_hits(req.query, flt, settings.LEX_LIMIT), start=1):
+            pid = h["id"]
+            item = by_id.setdefault(pid, build_hit(pid, h["payload"]))
+            item["lex_rank"] = rank
+            item["lex_score"] = round(h["lex_score"], 6)
+            lex_ids.append(pid)
+
+    # 3) RRF merge: rrf = sum w/(k_channel + rank)
+    rrf = lexical.rrf_scores(dense_ids, lex_ids, (settings.RRF_K_DENSE, settings.RRF_K_LEX),
+                             (1.0, settings.LEX_WEIGHT))
+    for pid, item in by_id.items():
+        item["rrf"] = rrf.get(pid, 0.0)
+
+    # 3b) module-membership bonus: the intersection of the query terms with the file
+    # path (and title) as a cap-limited multiplier of the RRF score. The path is
+    # not indexed in BM25, dense does not tell "own file" from a foreign one. Disabled
+    # at RAG_PATH_BONUS=0 (default). Works in dense-only mode too.
+    if settings.PATH_BONUS > 0:
+        qterms = set(lexical.tokenize(req.query))
+        for item in by_id.values():
+            item["rrf"], item["boost"] = lexical.path_bonus(
+                item["rrf"], qterms, item["path"], item["title"],
+                weight=settings.PATH_BONUS, cap=settings.PATH_BONUS_CAP,
+                min_terms=settings.PATH_BONUS_MIN_TERMS, use_title=settings.PATH_BONUS_TITLE)
+    merged = sorted(by_id.values(), key=lambda x: -x["rrf"])
+    hybrid_used = bool(lex_ids)
+
+    # 3c) texts of the lexical finds: there is no text in `code_lex`, so before the
+    # token budget we pull them with one batched points/get from `code`. Otherwise
+    # empty fragments sit in Top-K, which the budget does not even count.
+    hydrated = hydrate_texts(by_id)
+
+    # 3d) stage-2 reranker (TB-50): re-order the top-N candidates by a multilingual
+    # cross-encoder. OFF by default (RAG_RERANK=none); blend mode multiplies the RRF
+    # score by the CE probability. Soft degradation: a model failure keeps the
+    # stage-1 order and is reported in the response, never breaks the search.
+    rerank_stats = {"mode": settings.RERANK_MODE, "n": 0, "scored": 0, "error": None}
+    if settings.RERANK_MODE != "none" and settings.RERANK_N > 0:
+        merged, rerank_stats = rerank_svc.rerank(
+            req.query, merged, settings.RERANK_N, settings.RERANK_MODE, settings.RERANK_WEIGHT,
+            model=deps.get_reranker())
+
+    # 4) junk paths + context budget in real BPE tokens (not characters)
+    if settings.JUNK_PATHS:
+        before = len(merged)
+        merged = [x for x in merged
+                  if not any(j in (x["path"] or "").lower() for j in settings.JUNK_PATHS)]
+        junk_dropped = before - len(merged)
+    else:
+        junk_dropped = 0
+    out, used = budget_svc.apply_budget(merged, top_k, budget)
+
+    return {
+        "query": req.query,
+        "results": [
+            {
+                "rank": i + 1,
+                "id": h["id"],
+                "score": round(h["score"], 6),
+                "rrf": round(h["rrf"], 6),
+                **({"boost": round(h["boost"], 3)} if h["boost"] != 1.0 else {}),
+                "dense_rank": h["dense_rank"],
+                "lex_rank": h["lex_rank"],
+                "lex_score": h["lex_score"],
+                "path": h["path"],
+                "repo": h["repo"],
+                "chunk": h["chunk"],
+                "source": h["source"],
+                "kind": h["kind"],
+                "title": h["title"],
+                "text": h["text"],
+                "commit": h["commit"],
+                "url": h["url"],
+                "tokens": h["token_count"],
+                **({"truncated": True} if h.get("truncated") else {}),
+                **({"rerank": h["rerank_score"]} if h.get("rerank_score") is not None else {}),
+            }
+            for i, h in enumerate(out)
+        ],
+        "tokens": used,
+        "budget": budget,
+        "hybrid": hybrid_used,
+        "dense_hits": len(dense_ids),
+        "lexical_hits": len(lex_ids),
+        "merged": len(merged),
+        "junk_dropped": junk_dropped,
+        "hydrated": hydrated,
+        "rerank": rerank_stats,
+    }

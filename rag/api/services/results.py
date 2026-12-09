@@ -1,0 +1,88 @@
+"""Result shaping: hit dicts, one-chunk-per-document dedup, text hydration.
+
+``code_lex`` stores no texts (only sparse vectors), so lexical finds got into
+Top-K with empty fragments before: one batched ``points/get`` against the dense
+collection backfills them and keeps the invariant that ``code_lex`` is a subset
+of ``code`` by id.
+"""
+from rag.api.deps import CLIENT
+from rag.qdrant import QdrantError
+
+
+def build_hit(pid: str, payload: dict) -> dict:
+    p = payload or {}
+    return {
+        "id": pid,
+        "score": 0.0,
+        "text": p.get("text", ""),
+        "path": p.get("path", ""),
+        "repo": p.get("repo", ""),
+        "source": p.get("source", ""),
+        "kind": p.get("kind", ""),
+        "commit": p.get("commit", ""),
+        "url": p.get("url", ""),
+        "title": p.get("title", ""),
+        "chunk": p.get("chunk", 0),
+        "token_count": p.get("token_count", 0),
+        "dense_rank": None,
+        "lex_rank": None,
+        "lex_score": None,
+        "rrf": 0.0,
+        "boost": 1.0,
+    }
+
+
+def doc_key(item: dict) -> str:
+    """One chunk per document in Top-K: document = (repo, path) or the chunk id."""
+    if item["repo"] and item["path"]:
+        return f"{item['repo']}|{item['path']}"
+    return item["id"]
+
+
+def dedupe(items: list[dict], limit: int) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for it in items:
+        key = doc_key(it)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def hydrate_texts(items: dict[str, dict]) -> int:
+    """Backfills text for points that came only from the lexical channel.
+
+    Returns the number of filled points.
+    """
+    need = [pid for pid, it in items.items() if not it["text"]]
+    if not need:
+        return 0
+    from rag import config
+
+    body = {"ids": need[:256],
+            "with_payload": ["text", "path", "repo", "source", "kind", "commit",
+                             "url", "title", "chunk", "token_count"]}
+    try:
+        res = CLIENT.request(f"/collections/{config.COLLECTION}/points", "POST", body)
+    except QdrantError:
+        return 0  # texts are not critical: an empty fragment is better than a search error
+    filled = 0
+    for p in res.get("result", []):
+        it = items.get(str(p.get("id")))
+        payload = p.get("payload") or {}
+        text = payload.get("text") or ""
+        if it is None or not text:
+            continue
+        it["text"] = text
+        for f in ("path", "repo", "source", "kind", "commit", "url", "title"):
+            if not it.get(f):
+                it[f] = payload.get(f) or ""
+        it["chunk"] = payload.get("chunk", it["chunk"])
+        it["token_count"] = payload.get("token_count", it["token_count"])
+        it["hydrated"] = True
+        filled += 1
+    return filled

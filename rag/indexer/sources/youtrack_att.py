@@ -33,7 +33,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Iterator
 
-from extractors import (
+from rag.indexer.extractors import (
     MIN_CHARS,
     SUPPORTED_EXTS,
     ExtractorError,

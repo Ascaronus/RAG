@@ -1,0 +1,104 @@
+"""API-specific settings: search tuning, reranker config, API keys.
+
+Values shared by every service (Qdrant location, collection names, embedding
+model, tokenizer, context budget) live in ``rag.config``. Everything here is
+read once at import time — the same semantics the single-file app had before
+the package split. Tests patch module attributes, not ``os.environ``.
+"""
+import os
+
+from rag.config import QDRANT_API_KEY
+
+# Contract: embeddings on CPU, the whole RAG <= 2.2 CPU; api gets 0.4 cores.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+# ---------------- lexical channel ----------------
+
+LEX_LIMIT = int(os.environ.get("RAG_LEX_LIMIT", "30"))
+RRF_K = int(os.environ.get("RAG_RRF_K", "60"))
+# The rank constant is computed per channel (lexical.rrf_scores takes a pair).
+# The point: the dense channel's neighbouring places differ in meaning less than
+# BM25's, so a single constant is not enough. Golden set at wlex=2.0:
+# k_dense=20/k_lex=60 -> mrr@5 0.382, shared k=60 -> 0.360.
+RRF_K_DENSE = int(os.environ.get("RAG_RRF_K_DENSE", str(RRF_K)))
+RRF_K_LEX = int(os.environ.get("RAG_RRF_K_LEX", str(RRF_K)))
+LEX_ENABLED = os.environ.get("RAG_LEX_ENABLED", "1").strip().lower() not in ("0", "off", "false")
+# Weight of the lexical channel in RRF. Without a weight (1.0) lex floods dense: its rank 1
+# (1/61 = 0.0164) beats dense rank 4 (1/64 = 0.0156) — the golden set showed
+# an mrr drop 0.272 -> 0.223. 0.6 keeps lex as a booster, not the master.
+LEX_WEIGHT = float(os.environ.get("RAG_LEX_WEIGHT", "0.6"))
+# By default hybrid is NOT enabled: on the golden set the lexical channel is worse than dense
+# at any weight (mrr 0.216..0.226 vs 0.269), so dense is the base mode,
+# and lexical is enabled pointwise (`hybrid: true` in the request) for exact identifiers.
+LEX_DEFAULT = os.environ.get("RAG_LEX_DEFAULT", "0").strip().lower() not in ("0", "off", "false")
+
+# Bonus for the file path/title matching the query (lexical.path_bonus).
+# The path is not indexed in BM25, and dense does not distinguish "the same module" from a
+# foreign file with a similar phrase: 17 of 21 golden-set misses — the expected file is in the
+# selection, but at place 9..68. The multiplier is capped, otherwise it would override
+# a fair dense hit at rank 1..5 (pb=2.0 without a cap: +12 cases and −5
+# regressions; pb=1.0 cap=1.0 threshold 2: +13 cases, no regressions).
+# 0 = mode disabled, behavior unchanged.
+PATH_BONUS = float(os.environ.get("RAG_PATH_BONUS", "0"))
+PATH_BONUS_CAP = float(os.environ.get("RAG_PATH_BONUS_CAP", "1.0"))
+PATH_BONUS_MIN_TERMS = max(1, int(os.environ.get("RAG_PATH_BONUS_MIN_TERMS", "2")))
+PATH_BONUS_TITLE = os.environ.get("RAG_PATH_BONUS_TITLE", "1").strip().lower() not in ("0", "off", "false")
+
+# Public-repository privacy: the repository allow-list applies to git points only.
+RAG_REPOS = [r.strip() for r in os.environ.get("RAG_REPOS", "").split(",") if r.strip()]
+
+# ---------------- search selection ----------------
+
+# Width of the dense selection from Qdrant before the "one chunk per document" dedup.
+# 3 (the historical top_k*3) gave fewer documents in Top-K than requested: after
+# dedup there were only 2-3 records at top_k=5. The default 8 was tuned on the golden set.
+SEARCH_FETCH_MULT = max(1, int(os.environ.get("RAG_SEARCH_FETCH_MULT", "8")))
+SEARCH_FETCH_MIN = max(8, int(os.environ.get("RAG_SEARCH_FETCH_MIN", "64")))
+
+# Suspicious paths (substrings, case-insensitive) that are dropped from the results before
+# Top-K. Corpus audit (eval/): 312 chunks (2.6%) are agent artifacts (.opencode/,
+# */skills/*), not product knowledge; yet they regularly take the top places for
+# unrelated queries. Cut on the request side, not by removing points: the collection
+# stays untouched (only additive operations), the mode is enabled with one variable.
+# Empty string = mode disabled.
+JUNK_PATHS = [s.strip().lower() for s in os.environ.get("RAG_JUNK_PATHS", "").split(",") if s.strip()]
+
+# ---------------- stage-2 reranker (TB-50) ----------------
+# Optional cross-encoder pass over the top-N stage-1 candidates. OFF by default:
+# the offline sweep on the 48-case golden set showed the best blend config
+# (mmarco-int8, N=30, weight=3) at MRR 0.565 vs 0.522 baseline — inside the noise
+# band — at +2.2 s per request. The stage is enabled by env and measured live
+# before it stays on. Model: mmarco-mMiniLMv2-L12-H384-v1 ONNX int8 (Apache-2.0),
+# weights are not in git (built into the image or mounted, see rag/api/services/rerank.py).
+RERANK_MODE = os.environ.get("RAG_RERANK", "none").strip().lower()  # none|blend|ce
+RERANK_N = max(0, int(os.environ.get("RAG_RERANK_N", "30")))
+RERANK_WEIGHT = float(os.environ.get("RAG_RERANK_WEIGHT", "3.0"))
+RERANK_MAXLEN = max(32, int(os.environ.get("RAG_RERANK_MAXLEN", "256")))
+
+# ---------------- API keys ----------------
+
+
+def r_ok(candidate: str) -> bool:
+    """Key candidate: non-empty and not the example placeholder."""
+    c = candidate.strip().lower()
+    return bool(c) and "change-me" not in c and "changeme" not in c
+
+
+API_KEYS = {k.strip() for k in os.environ.get("RAG_API_KEYS", "").split(",") if r_ok(k)}
+RAG_API_KEY = os.environ.get("RAG_API_KEY", "").strip()
+if r_ok(RAG_API_KEY):
+    API_KEYS.add(RAG_API_KEY)
+if not API_KEYS:
+    raise RuntimeError("not_configured: set RAG_API_KEYS or RAG_API_KEY")
+
+# Public-repository privacy: keys are not printed anywhere — not in responses,
+# not in logs (Qdrant error texts are passed through to the response, they may contain URLs).
+SECRET_ENV = tuple(
+    s
+    for s in (
+        QDRANT_API_KEY,
+        RAG_API_KEY,
+        os.environ.get("RAG_API_KEYS", ""),
+    )
+    if s
+)

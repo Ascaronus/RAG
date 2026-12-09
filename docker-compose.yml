@@ -35,7 +35,9 @@ services:
           memory: 2048M
 
   indexer:
-    build: ./indexer
+    build:
+      context: .
+      dockerfile: docker/indexer.Dockerfile
     container_name: rag-indexer
     restart: unless-stopped
     env_file: .env
@@ -72,7 +74,9 @@ services:
           memory: 4096M
 
   api:
-    build: ./api
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
     container_name: rag-api
     restart: unless-stopped
     ports:
@@ -86,7 +90,7 @@ services:
       - rag-embed-cache:/root/.cache/fastembed
       - rag-repos:/repos:ro  # per-source stats in /status
       # stage-2 reranker weights (TB-50): host directory, not in git; the stage
-      # is off unless RAG_RERANK is set (see .env.example / api/rerank.py)
+      # is off unless RAG_RERANK is set (see .env.example / rag/api/services/rerank.py)
       - ./rerank-model:/app/rerank-model:ro
     networks: [tamir-rag-net]
     depends_on:
@@ -99,7 +103,9 @@ services:
           memory: 3584M
 
   mcp:
-    build: ./mcp
+    build:
+      context: .
+      dockerfile: docker/mcp.Dockerfile
     container_name: rag-mcp
     restart: unless-stopped
     ports:

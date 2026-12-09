@@ -1,0 +1,1 @@
+"""Search-pipeline and status services (no HTTP concerns here)."""

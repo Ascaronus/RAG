@@ -1,0 +1,71 @@
+"""Status assembly: collection info, facets, lexical channel, search config.
+
+Additive contract: MCP ``list_repos`` and the web panel read ``by_source`` and
+the top-level fields; new sections (freshness, sources) may be appended, but
+existing keys keep their meaning. A facet failure must not fail the whole
+status — the facets are wrapped in their own try/except.
+"""
+from fastapi import HTTPException
+
+from rag import config, lexical
+from rag.api import deps, settings
+from rag.api.services import lexical_channel
+from rag.qdrant import QdrantError
+
+
+def build_status() -> dict:
+    try:
+        info = deps.CLIENT.request(f"/collections/{config.COLLECTION}")["result"]
+        out = {
+            "collection": config.COLLECTION,
+            "points": info.get("points_count"),
+            "indexed": info.get("indexed"),
+            "embed_model": config.EMBED_MODEL,
+            "embed_dim": config.EMBED_DIM,
+            "max_context_tokens": config.MAX_CONTEXT_TOKENS,
+        }
+    except QdrantError as e:
+        raise HTTPException(status_code=502, detail=deps.qdrant_error(e))
+    try:
+        # Qdrant >= 1.12: POST /collections/{name}/facet with the "key" field
+        # (the /facets + facet_name variants in 1.16.0 give 404).
+        facets = deps.CLIENT.request(f"/collections/{config.COLLECTION}/facet", "POST",
+                        {"key": "repo", "exact": True, "limit": 20})
+        out["by_repo"] = {f["value"]: f["count"]
+                          for f in facets.get("result", {}).get("hits", [])}
+        facets = deps.CLIENT.request(f"/collections/{config.COLLECTION}/facet", "POST",
+                        {"key": "source", "exact": True, "limit": 20})
+        out["by_source"] = {f["value"]: f["count"]
+                            for f in facets.get("result", {}).get("hits", [])}
+    except Exception:
+        out["by_repo"] = None  # facets are not critical: status must not fail because of them
+    out["lexical"] = {
+        "collection": config.LEX_COLLECTION,
+        "enabled": lexical_channel.lex_available(),
+        "points": lexical_channel.lex_points_count(),
+        "rrf_k": settings.RRF_K,
+        "lex_weight": settings.LEX_WEIGHT,
+        "lex_limit": settings.LEX_LIMIT,
+        "lex_default": settings.LEX_DEFAULT,
+        "modifier": lexical.LEX_MODIFIER,
+    }
+    out["search"] = {
+        "fetch_mult": settings.SEARCH_FETCH_MULT,
+        "fetch_min": settings.SEARCH_FETCH_MIN,
+        "dedupe": "document",  # one chunk per (repo, path) in Top-K
+        "junk_paths": settings.JUNK_PATHS,  # empty = the junk-path filter is disabled
+        "rrf_k_dense": settings.RRF_K_DENSE,
+        "rrf_k_lex": settings.RRF_K_LEX,
+        "path_bonus": settings.PATH_BONUS,
+        "path_bonus_cap": settings.PATH_BONUS_CAP,
+        "path_bonus_min_terms": settings.PATH_BONUS_MIN_TERMS,
+        "path_bonus_title": settings.PATH_BONUS_TITLE,
+        # path term parsing: 1 = snake_case/camelCase are split, 0 = whole
+        "path_tokens": lexical.PATH_TOKEN_MODE,
+        "path_ext_stop": int(lexical.PATH_EXT_STOP_ON),
+        # stage-2 reranker (TB-50): mode none|blend|ce, top-N width, blend weight
+        "rerank_mode": settings.RERANK_MODE,
+        "rerank_n": settings.RERANK_N,
+        "rerank_weight": settings.RERANK_WEIGHT,
+    }
+    return out
