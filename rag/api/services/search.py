@@ -194,6 +194,11 @@ def _run_search(req, request_id: str, channel: str) -> dict:
         merged, rerank_stats = rerank_svc.rerank(
             req.query, merged, settings.RERANK_N, rerank_mode, settings.RERANK_WEIGHT,
             model=deps.get_reranker())
+    if rerank_stats.get("error"):
+        # soft degradation must not be silent: stage-1 order is kept, but the
+        # failure is journaled (TB-55) and stays visible in /status
+        _journal_error("rerank", "search_rerank", rerank_stats["error"],
+                       request_id=request_id)
 
     # 4) junk paths + context budget in real BPE tokens (not characters)
     if settings.JUNK_PATHS:

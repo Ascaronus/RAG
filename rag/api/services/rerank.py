@@ -33,6 +33,32 @@ import os
 # Default model location inside the api image (see api/Dockerfile).
 DEFAULT_MODEL_DIR = os.environ.get("RERANK_MODEL_DIR", "/app/rerank-model")
 
+# the last model load/inference error: the stage degrades softly, so the
+# failure must stay visible in /status until a later run succeeds (TB-55)
+_last_error: str | None = None
+
+
+def last_error() -> str | None:
+    return _last_error
+
+
+def _set_error(msg: str):
+    global _last_error
+    _last_error = str(msg)[:300]
+
+
+def _clear_error():
+    global _last_error
+    _last_error = None
+
+
+def model_available() -> bool:
+    """Whether the model files are present in the configured directory, i.e.
+    the stage CAN load. A pure file check: /status must stay fast and must
+    not trigger the (lazy) session load."""
+    return (os.path.isfile(os.path.join(DEFAULT_MODEL_DIR, "tokenizer.json"))
+            and os.path.isfile(os.path.join(DEFAULT_MODEL_DIR, "model.onnx")))
+
 # Pinned upstream revision of the ONNX export (SugoLabs/mmarco-mMiniLMv2-L12-H384-v1,
 # main @ 2026-02). The build downloads exactly these files.
 MODEL_FILES = {
@@ -81,6 +107,10 @@ class CrossEncoder:
         self._sess = ort.InferenceSession(
             onnx_path, sess_options=opts, providers=["CPUExecutionProvider"])
         self._inames = {i.name for i in self._sess.get_inputs()}
+
+    def loaded(self) -> bool:
+        """Whether the ONNX session is created (the model is in memory)."""
+        return self._sess is not None
 
     # -- encoding -------------------------------------------------------------
 
@@ -146,8 +176,10 @@ def rerank(query: str, items: list[dict], top_n: int, mode: str,
         cs = ce.scores(query, texts)
     except Exception as exc:  # model missing / ONNX error — soft degradation
         stats["error"] = f"{type(exc).__name__}: {exc}"
+        _set_error(stats["error"])  # stays visible in /status until a success
         return items, stats
     stats["scored"] = len(cs)
+    _clear_error()  # a successful run resets the remembered failure (TB-55)
     for it, s in zip(top, cs):
         it["rerank_score"] = round(s, 6)
     if mode == "ce":

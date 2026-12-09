@@ -36,6 +36,16 @@ def get_reranker() -> rerank_mod.CrossEncoder:
     return _rerank_model
 
 
+def model_loaded() -> bool:
+    """Whether the embedding session is created (lazy: first search)."""
+    return _model is not None
+
+
+def rerank_loaded() -> bool:
+    """Whether the reranker ONNX session is created (lazy: first rerank)."""
+    return _rerank_model is not None and _rerank_model.loaded()
+
+
 def redact(text) -> str:
     return _secret_redact(text, settings.SECRET_ENV)
 
