@@ -137,10 +137,10 @@
 
 | Способ | Команда | Что делает |
 |---|---|---|
-| Linux | `scripts/install.sh` | проверяет Docker, создаёт `.env` сгенерированными секретами, собирает и поднимает стек |
-| Windows | `scripts/install.ps1` | то же для PowerShell + Docker Desktop |
-| tar-пакет | `scripts/package.sh --format tar` | архив стека для переноса на другой сервер; ставится тем же `install.sh` |
-| deb-пакет | `scripts/package.sh --format deb` | `.deb` для Ubuntu/Debian |
+| Linux | [`scripts/install.sh`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.sh) | проверяет Docker, создаёт `.env` сгенерированными секретами, собирает и поднимает стек |
+| Windows | [`scripts/install.ps1`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.ps1) | то же для PowerShell + Docker Desktop |
+| tar-пакет | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | архив стека для переноса на другой сервер; ставится тем же `install.sh`. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag-0.5.0c-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag-0.5.0c-linux.tar.gz) |
+| deb-пакет | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` для Ubuntu/Debian. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag_0.5.0c_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag_0.5.0c_all.deb) |
 
 **Готовые пакеты** каждой версии прикреплены к [релизам](https://github.com/Ascaronus/RAG/releases)
 репозитория (собираются из тегов: `rag-<версия>-linux.tar.gz` и `rag_<версия>_all.deb`) —
