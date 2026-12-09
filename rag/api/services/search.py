@@ -40,6 +40,7 @@ from rag.api.services import budget as budget_svc
 from rag.api.services import filters as filters_svc
 from rag.api.services import lexical_channel, rerank as rerank_svc
 from rag.api.services.results import build_hit, hydrate_texts
+from rag.query_expansion import expand_query, expansions_configured, expansion_enabled
 from rag.qdrant import QdrantError
 
 
@@ -174,6 +175,16 @@ def run_search(req, channel: str = "api") -> dict:
 def _run_search(req, request_id: str, channel: str) -> dict:
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="query is empty")
+    # 0) deterministic query expansion (TB-58 item 42, off by default): a
+    # dictionary term matching the query pulls the entry's other variants into
+    # the text searched by both channels. The response keeps the original
+    # query and reports the applied expansions additively; the cache key
+    # stays the original query (expansion is deterministic, so the cache
+    # remains consistent).
+    search_text = req.query
+    expanded_applied: list[str] = []
+    if expansion_enabled() and expansions_configured():
+        search_text, expanded_applied = expand_query(req.query, True)
     top_k = max(1, min(req.top_k, 20))
     budget = min(req.max_tokens or config.MAX_CONTEXT_TOKENS, config.MAX_CONTEXT_TOKENS)
     flt = filters_svc.build_filter(req.filters, settings.RAG_REPOS)
@@ -181,7 +192,7 @@ def _run_search(req, request_id: str, channel: str) -> dict:
     # 1) dense channel: cosine over MiniLM (model window 128 tokens, see probes/)
     embed_started = time.monotonic()
     try:
-        vector = list(deps.get_model().embed([req.query]))[0]
+        vector = list(deps.get_model().embed([search_text]))[0]
         embed_error = None
     except Exception as e:
         vector, embed_error = None, str(e)[:300]
@@ -227,7 +238,7 @@ def _run_search(req, request_id: str, channel: str) -> dict:
     hybrid_on = want_hybrid and lexical_channel.lex_available()
     lex_ids: list[str] = []
     if hybrid_on:
-        for rank, h in enumerate(lexical_channel.lexical_hits(req.query, flt, settings.LEX_LIMIT), start=1):
+        for rank, h in enumerate(lexical_channel.lexical_hits(search_text, flt, settings.LEX_LIMIT), start=1):
             pid = h["id"]
             item = by_id.setdefault(pid, build_hit(pid, h["payload"]))
             item["lex_rank"] = rank
@@ -289,6 +300,7 @@ def _run_search(req, request_id: str, channel: str) -> dict:
 
     return {
         "query": req.query,
+        **({"expanded": expanded_applied} if expanded_applied else {}),
         "results": [
             {
                 "rank": i + 1,
