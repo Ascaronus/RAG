@@ -15,7 +15,8 @@
   обычный процесс (`MCP_TRANSPORT=stdio`), клиент держит его у себя и ходит в API
   по сети. Ничего не публикуется, ключ живёт в окружении процесса.
 - HTTP API: `http://127.0.0.1:8080`, обязательный заголовок `x-api-key`.
-  `/search` и `/status` — **только POST**; `GET /health` — без ключа.
+  `/search` и `/status` — **только POST**; `GET /health` — без ключа;
+  `GET /metrics` — метрики запросов и живость индексатора (за ключом).
 - Ответ всегда ≤ 2048 токенов, посчитанных реальным токенайзером на стороне API.
 
 ## 2. Инструменты MCP
@@ -168,8 +169,9 @@ docker exec -e RAG_BASE=http://api:8080 -e RAG_KEY=<ключ> \
 ## 6. Как ссылаться на находки
 
 HTTP `POST /search` отдаёт `{"query", "results", "tokens", "budget", "hybrid",
-"dense_hits", "lexical_hits", "merged"}`, где `hybrid` — сработал ли lexical-канал
-(`false`, если режим выключен или `code_lex` недоступна). Каждый hit:
+"dense_hits", "lexical_hits", "merged", "request_id"}`, где `hybrid` — сработал ли lexical-канал
+(`false`, если режим выключен или `code_lex` недоступна), а `request_id` связывает ответ
+с журналом событий и серверным логом (сообщайте его оператору при инцидентах). Каждый hit:
 `rank`, `id`, `score`, `rrf`, `dense_rank`, `lex_rank`, `lex_score`, `boost`,
 `path`, `repo`,
 `chunk`, `source`, `kind`, `title`, `text`, `commit`, `url`, `tokens` и `truncated`
@@ -192,3 +194,9 @@ HTTP `POST /search` отдаёт `{"query", "results", "tokens", "budget", "hybr
 для агента нет. После push в рабочий репозиторий фрагменты появляются в течение
 одного цикла опроса. `list_repos()` / `POST /status` — единственный способ
 убедиться, что индекс свежий.
+
+`POST /status` содержит также секцию `sources`: по каждому источнику — время и
+результат последней попытки (`last_attempt_at`, `last_attempt_result`:
+`ok`/`partial`/`error`) и время последней полностью успешной проверки
+(`last_success_at`, UTC; проверка без изменений — тоже успех). Если источник
+дефектен или стоит на паузе — виден именно это, а не «всё хорошо».
