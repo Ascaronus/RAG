@@ -36,20 +36,27 @@ Deploys with a single `docker compose` command: five services, CPU-only (no GPU 
 
 ### What it is
 
-The stack indexes your code, tracker issues, TCMS test cases and selected web pages, then returns the most relevant fragments on request — via REST API or MCP server. The index updates itself: every 5 minutes, only what changed.
+The stack indexes your code (GitHub/GitLab), tracker issues (YouTrack, Jira), TCMS test cases, Confluence, log files and selected web pages, then returns the most relevant fragments on request — via REST API or MCP server. The index updates itself: every 5 minutes, only what changed; the interval and an activity window (e.g. nights only) are configurable.
 
 ### Features
 
 - **Hybrid search** — dense vectors + lexical channel (BM25), merged via RRF with a bonus for matching query terms against file paths. Ranking tuned by measurements on a labeled set of 172 queries.
-- **Pluggable sources**: built-in are git (GitHub API), YouTrack, Kiwi TCMS, whitelisted web pages, but the list is not fixed. A source is enabled and disabled with a single line in `.env`: when disabled, its data is automatically removed from the index. A new source is one connector file with the `@register_source` decorator, while chunking, embeddings, state and log are shared (see [Custom sources](#custom-sources)).
+- **Pluggable sources**: built-in are git (GitHub API, GitLab), YouTrack, Jira, Kiwi TCMS, Confluence, log files, whitelisted web pages, but the list is not fixed. A source is enabled and disabled with a single line in `.env`: when disabled, its data is automatically removed from the index. A new source is one connector file with the `@register_source` decorator, while chunking, embeddings, state and log are shared (see [Custom sources](#custom-sources)).
 - **Incremental indexing** — only the file whose sha256 changed is re-indexed; a crashed cycle does not lose progress, and failed sources are visible in `/status`.
-- **Two access protocols** — REST API (`POST /search`, `POST /status`, `GET /metrics`) and an MCP server for agents (OpenCode, Claude, Cursor and any MCP clients).
+- **Automatic deduplication** — a fingerprint of the normalized text (sha256): identical documents from different repositories are not embedded twice, a `duplicate_of` link is kept in the state, and stale copies are removed from the index.
+- **Adaptive chunking** — `RAG_CHUNKING=adaptive`: when the buffer overflows, the cut shifts to the nearest heading or definition boundary instead of slicing a function in half.
+- **Indexing schedule** — an activity window `HH:MM-HH:MM` (overnight windows supported): outside the window no cycle starts, and the heartbeat honestly reports `window-paused`.
+- **Multiple embedding models** — `RAG_EMBED_MODELS`: one Qdrant collection per model, compare models without stack downtime.
+- **Two access protocols** — REST API (`POST /search`, `POST /status`, `GET /metrics`) and an MCP server for agents (OpenCode, Claude, Cursor and any MCP clients). Plus ready SDKs: Python (no dependencies) and TypeScript (fetch, Node 18+).
 - **Client connection parameters** — the panel returns the stack's network parameters in one request (endpoints, bind address, ports, public URL) and ready config snippets: opencode, universal `mcpServers` (Claude/Cursor and others), curl examples — copy into your program's config and you're done. API keys are shown as masked previews; full values — only to users with the `sensitive` permission.
 - **CPU/RAM resource management** — per service: current limit, actual consumption, recommended amount by service type and admissibility status (in range / below minimum / **critical above maximum** / no limit). **Limits can be changed**: the chosen value is checked against the range, applied via `docker update` without restart, persisted and survives a panel restart; every command is audited. (API for a future UI slider; the slider itself is a frontend task.)
 - **Web panel (backend)** — login and roles (`view`/`manage`, separate permission for sensitive data), overview of all services in one request (statuses, CPU/RAM, disk, indexer heartbeat), pause and resume indexing (including full re-indexation), reranker toggle, docker operations by allow-list.
 - **Response budget** — search results always fit within 2048 tokens, counted by a real tokenizer, not "by eye".
+- **Query cache** — identical searches within the TTL are served without re-embedding and without hitting Qdrant (`RAG_SEARCH_CACHE_TTL`, disabled by default).
+- **Notifications** — webhooks (signed with HMAC-SHA256) and Telegram: the outcome of every indexing cycle arrives automatically; a delivery failure does not break the cycle and lands in the journal.
 - **Security** — secrets are stripped from text before indexing; API access is by key; the panel has separate roles and a permission for sensitive data; services listen on loopback or VPN.
-- **Observability** — append-only event log (keys and tokens are never written), request metrics (error rate, median/p95), indexer heartbeat, audit of every panel command.
+- **Observability** — append-only event log (keys and tokens are never written), request metrics (error rate, median/p95, tokens delivered, cache hits), indexer heartbeat, audit of every panel command; `GET /metrics/prometheus` for Prometheus, a ready Grafana dashboard and a Loki config for the journal.
+- **Backups and restore** — `scripts/backup.sh`/`restore.sh`: consistent Qdrant snapshots, indexer state and `.env` in one archive with checksums.
 
 ### Advantages
 
@@ -59,7 +66,7 @@ The stack indexes your code, tracker issues, TCMS test cases and selected web pa
 - **Client connection in minutes**: ready JSON snippets for opencode and MCP clients, curl examples — copied from the panel, no need to write config by hand.
 - **Resources under control**: CPU/RAM limits with recommendations by service type; dangerous values (above maximum) are flagged as critical; the choice is saved and survives a panel restart.
 - **Transparency**: every panel command goes into the audit, every search into the log.
-- **Simple deploy**: one `docker compose up`, install scripts for Linux and Windows, tar/deb packages.
+- **Simple deploy**: one `docker compose up`, install scripts for Linux and Windows, tar/deb packages, a Helm chart for Kubernetes; service images are published to GHCR on every tag.
 
 ## Quick start
 
