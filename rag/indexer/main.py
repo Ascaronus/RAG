@@ -24,7 +24,7 @@ import time
 
 from fastembed import TextEmbedding
 
-from rag import events
+from rag import control, events
 from rag.indexer.settings import MODEL, POLL_SECONDS, RAG_REPOS
 from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
@@ -71,6 +71,7 @@ def main():
             "cycle": cycle,
             "phase": "idle",
             "run_id": run_id,
+            "paused": control.is_paused(),  # the panel sees the pause in the liveness signal
             "sleep_seconds": POLL_SECONDS,
         })
         time.sleep(POLL_SECONDS)
