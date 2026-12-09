@@ -1,4 +1,10 @@
-"""POST /search — the retrieval endpoint (dense + optional lexical + rerank)."""
+"""POST /search — the retrieval endpoint (dense + optional lexical + rerank).
+
+The request channel (``X-RAG-Channel``: mcp | web | api) is journaled with
+every search event so the panel can tell where a query came from. The header
+is an untrusted label: it is sanitized to a short token before it reaches
+the journal.
+"""
 from fastapi import APIRouter, Request
 
 from rag.api.auth import check_key
@@ -11,4 +17,5 @@ router = APIRouter()
 @router.post("/search")
 def search(request: Request, req: SearchRequest):
     check_key(request)
-    return search_svc.run_search(req)
+    channel = (request.headers.get("x-rag-channel") or "api").strip().lower()[:16] or "api"
+    return search_svc.run_search(req, channel=channel)

@@ -9,9 +9,11 @@ duplicates).
 from __future__ import annotations
 
 import hashlib
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rag import config, events
 from rag.chunking import chunk_point_id, chunk_text, get_encoding
 from rag.indexer.files import read_file_chunks
 from rag.indexer.settings import COLLECTION, DIM
@@ -22,6 +24,22 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, fastembed is an image depen
     from fastembed import TextEmbedding
 
     from rag.indexer.sources.base import Doc, Source
+
+
+def _journal_embed(source: str, path: str, chunks: int, started: float,
+                   error: BaseException | None):
+    """One MiniLM call in the journal: source, path/key, chunk count, timing."""
+    events.append_event("indexing", {
+        "type": "embed_index",
+        "run_id": events.current_run(),
+        "source": source,
+        "path": path,
+        "chunks": chunks,
+        "model": config.EMBED_MODEL,
+        "duration_ms": round((time.monotonic() - started) * 1000, 1),
+        "ok": error is None,
+        "error": str(error)[:300] if error else None,
+    })
 
 
 def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_dir: Path) -> list[str]:
@@ -35,14 +53,20 @@ def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_di
         return []
     prepared = []  # (id, text, vector, tokens)
     enc = get_encoding()
-    for start in range(0, len(chunks), 8):
-        batch = chunks[start:start + 8]
-        vectors = list(model.embed(batch))
-        for vec, txt in zip(vectors, batch):
-            vec = [float(x) for x in vec]
-            if len(vec) != DIM:
-                raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
-            prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
+    embed_started = time.monotonic()
+    try:
+        for start in range(0, len(chunks), 8):
+            batch = chunks[start:start + 8]
+            vectors = list(model.embed(batch))
+            for vec, txt in zip(vectors, batch):
+                vec = [float(x) for x in vec]
+                if len(vec) != DIM:
+                    raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
+                prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
+    except Exception as e:
+        _journal_embed("git", rel, len(chunks), embed_started, e)
+        raise
+    _journal_embed("git", rel, len(chunks), embed_started, None)
     # all embeddings were obtained — we can write
     for start in range(0, len(prepared), 8):
         points = [
@@ -86,14 +110,20 @@ def index_document(model: "TextEmbedding", src: "Source", doc: "Doc") -> list[st
     chunks = chunk_text(text, f"{src.name}:{doc.id}")
     prepared = []  # (id, text, vector, tokens)
     enc = get_encoding()
-    for start in range(0, len(chunks), 8):
-        batch = chunks[start:start + 8]
-        vectors = list(model.embed(batch))
-        for vec, txt in zip(vectors, batch):
-            vec = [float(x) for x in vec]
-            if len(vec) != DIM:
-                raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
-            prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
+    embed_started = time.monotonic()
+    try:
+        for start in range(0, len(chunks), 8):
+            batch = chunks[start:start + 8]
+            vectors = list(model.embed(batch))
+            for vec, txt in zip(vectors, batch):
+                vec = [float(x) for x in vec]
+                if len(vec) != DIM:
+                    raise RuntimeError(f"vector {len(vec)} != EMBED_DIM {DIM} — model and config diverged")
+                prepared.append((chunk_point_id(txt), txt, vec, len(enc.encode_ordinary(txt))))
+    except Exception as e:
+        _journal_embed(src.name, doc.id, len(chunks), embed_started, e)
+        raise
+    _journal_embed(src.name, doc.id, len(chunks), embed_started, None)
     for start in range(0, len(prepared), 8):
         points = [
             {

@@ -1,0 +1,78 @@
+"""Metrics aggregation: count/error rate/percentiles, null when no samples."""
+import rag.events as ev
+from rag.api.services import metrics
+
+
+def _seed(tmp_path, monkeypatch, searches, runs=()):
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path)
+    for s in searches:
+        ev.append_event("api", s)
+    for r in runs:
+        ev.append_event("indexing", r)
+
+
+def test_metrics_with_samples(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [
+        {"type": "search", "duration_ms": 100, "ok": True},
+        {"type": "search", "duration_ms": 300, "ok": True},
+        {"type": "search", "duration_ms": 500, "ok": False, "error": "qdrant 502: ..."},
+        {"type": "embed_search", "duration_ms": 50, "ok": True},  # not a search event
+    ])
+    m = metrics.search_metrics()
+    one_h = m["1h"]
+    assert one_h["count"] == 3  # embed_search is not counted
+    assert one_h["error_rate"] == round(1 / 3, 4)
+    assert one_h["median_ms"] == 300
+    assert one_h["p95_ms"] == 500
+    # all periods see the same (recent) samples
+    assert m["24h"]["count"] == 3 and m["7d"]["count"] == 3
+
+
+def test_metrics_empty_is_null_not_zero(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [])
+    m = metrics.search_metrics()
+    for period in ("1h", "24h", "7d"):
+        assert m[period]["count"] == 0  # a true zero: no calls happened
+        assert m[period]["error_rate"] is None  # but no rate/percentile without samples
+        assert m[period]["median_ms"] is None
+        assert m[period]["p95_ms"] is None
+
+
+def test_metrics_period_boundary(tmp_path, monkeypatch):
+    # an event older than 1h must not fall into the 1h window but stays in 24h/7d
+    _seed(tmp_path, monkeypatch, [
+        {"type": "search", "duration_ms": 10, "ok": True,
+         "ts": "2020-01-01T00:00:00Z"},
+    ])
+    m = metrics.search_metrics()
+    assert m["1h"]["count"] == 0
+    assert m["24h"]["count"] == 0
+    assert m["7d"]["count"] == 0  # read_events skips files older than the window
+
+
+def test_indexer_status_heartbeat_and_last_run(tmp_path, monkeypatch):
+    ev.set_run("run-test123")
+    _seed(tmp_path, monkeypatch, [], runs=[
+        {"type": "run_progress", "phase": "owner/repo", "processed": 10,
+         "added": 5, "updated": 3, "skipped": 2, "errors": 0, "total": 10},
+        {"type": "doc_upsert", "op": "added", "path": "a.py"},  # not a progress event
+    ])
+    ev.write_heartbeat({"cycle": 7, "phase": "idle"})
+    st = metrics.indexer_status()
+    assert st["heartbeat"]["cycle"] == 7
+    assert st["last_run"]["phase"] == "owner/repo"
+    assert st["last_run"]["total"] == 10
+
+
+def test_indexer_status_missing_is_null(tmp_path, monkeypatch):
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path / "empty")
+    st = metrics.indexer_status()
+    assert st["heartbeat"] is None
+    assert st["last_run"] is None
+
+
+def test_build_metrics_shape(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [{"type": "search", "duration_ms": 5, "ok": True}])
+    out = metrics.build_metrics()
+    assert set(out) == {"search", "indexer"}
+    assert "generated_at" in out["search"]

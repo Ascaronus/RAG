@@ -18,10 +18,19 @@ Stage order (each stage is optional and degrades softly):
    top-N; a model failure keeps the stage-1 order and is reported, never
    breaks the search;
 4. junk-path filter + context budget in real BPE tokens (``services.budget``).
+
+Journaling (TB-55): every call produces one ``search`` event (including
+zero-result and error cases) and one ``embed_search`` event for the MiniLM
+call; errors additionally produce an ``error`` event. The journal stores a
+scrubbed, truncated query PREVIEW and never the full text, keys or tokens.
+The ``request_id`` ties the response, the events and the server log together.
 """
+import time
+import uuid
+
 from fastapi import HTTPException
 
-from rag import config, lexical
+from rag import config, events, lexical
 from rag.api import deps, settings
 from rag.api.services import budget as budget_svc
 from rag.api.services import filters as filters_svc
@@ -30,7 +39,62 @@ from rag.api.services.results import build_hit, hydrate_texts
 from rag.qdrant import QdrantError
 
 
-def run_search(req) -> dict:
+def _ms(started: float) -> float:
+    return round((time.monotonic() - started) * 1000, 1)
+
+
+def _journal_search(request_id: str, channel: str, req, duration_ms: float,
+                    result: dict | None, ok: bool, error: str | None):
+    results = (result or {}).get("results") or []
+    first = results[0] if results else {}
+    events.append_event("api", {
+        "type": "search",
+        "request_id": request_id,
+        "channel": channel,
+        "query_preview": events.preview(req.query),
+        "filters": req.filters or {},
+        "duration_ms": duration_ms,
+        "results": len(results),
+        "hybrid": bool((result or {}).get("hybrid")),
+        "first_source": first.get("source"),
+        "first_url": first.get("url"),
+        "ok": ok,
+        "error": error,
+    })
+
+
+def _journal_error(component: str, operation: str, message: str,
+                   request_id: str | None = None, source: str | None = None):
+    events.append_event("api", {
+        "type": "error",
+        "component": component,
+        "operation": operation,
+        "source": source,
+        "message": str(message)[:300],
+        "request_id": request_id,
+    })
+
+
+def run_search(req, channel: str = "api") -> dict:
+    """Journal wrapper: one search event per call, whatever the outcome."""
+    request_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    try:
+        result = _run_search(req, request_id, channel)
+    except HTTPException as e:
+        _journal_search(request_id, channel, req, _ms(started), None, False, str(e.detail))
+        raise
+    except Exception as e:
+        _journal_search(request_id, channel, req, _ms(started), None, False, str(e)[:300])
+        _journal_error("api", "search", e, request_id=request_id)
+        raise
+    _journal_search(request_id, channel, req, _ms(started), result, True, None)
+    # additive response field: ties the response to the journal and the log
+    result["request_id"] = request_id
+    return result
+
+
+def _run_search(req, request_id: str, channel: str) -> dict:
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="query is empty")
     top_k = max(1, min(req.top_k, 20))
@@ -38,7 +102,25 @@ def run_search(req) -> dict:
     flt = filters_svc.build_filter(req.filters, settings.RAG_REPOS)
 
     # 1) dense channel: cosine over MiniLM (model window 128 tokens, see probes/)
-    vector = list(deps.get_model().embed([req.query]))[0]
+    embed_started = time.monotonic()
+    try:
+        vector = list(deps.get_model().embed([req.query]))[0]
+        embed_error = None
+    except Exception as e:
+        vector, embed_error = None, str(e)[:300]
+    events.append_event("api", {
+        "type": "embed_search",
+        "request_id": request_id,
+        "channel": channel,
+        "query_preview": events.preview(req.query),
+        "model": config.EMBED_MODEL,
+        "duration_ms": _ms(embed_started),
+        "ok": embed_error is None,
+        "error": embed_error,
+    })
+    if embed_error is not None:
+        _journal_error("api", "embed", embed_error, request_id=request_id)
+        raise HTTPException(status_code=500, detail="embedding failed")
     # The selection is taken with a margin: below Top-K it collapses into "one chunk
     # per document" (dedup by repo+path), and a narrow selection after dedup gives
     # fewer documents than Top-K. Golden-set measurement: 3x -> 8x raises
@@ -50,7 +132,9 @@ def run_search(req) -> dict:
     try:
         res = deps.CLIENT.request(f"/collections/{config.COLLECTION}/points/search", "POST", body)
     except QdrantError as e:
-        raise HTTPException(status_code=502, detail=deps.qdrant_error(e))
+        message = deps.qdrant_error(e)
+        _journal_error("api", "qdrant_search", message, request_id=request_id)
+        raise HTTPException(status_code=502, detail=message)
     dense_ids: list[str] = []
     by_id: dict[str, dict] = {}
     for rank, h in enumerate(res.get("result", []), start=1):

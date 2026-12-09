@@ -24,9 +24,10 @@ client, embedding model, reranker) in ``rag.api.deps``. Started with
 from fastapi import FastAPI
 
 from rag import __version__
-from rag.api.routes import health, search, status
+from rag.api.routes import health, metrics, search, status
 
 app = FastAPI(title="TAMIR RAG API", version=__version__)
 app.include_router(health.router)
 app.include_router(status.router)
 app.include_router(search.router)
+app.include_router(metrics.router)

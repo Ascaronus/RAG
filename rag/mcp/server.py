@@ -31,7 +31,10 @@ def _api(path: str, payload: dict) -> dict:
     req = urllib.request.Request(
         API_URL + path,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "X-API-Key": API_KEY},
+        # X-RAG-Channel marks the request source in the API's event journal (TB-55):
+        # mcp | web | api. The x-api-key stays here, server-side, and is never forwarded.
+        headers={"Content-Type": "application/json", "X-API-Key": API_KEY,
+                 "X-RAG-Channel": "mcp"},
     )
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as r:
