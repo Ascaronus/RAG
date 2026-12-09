@@ -63,6 +63,8 @@ services:
       - rag-embed-cache:/root/.cache/fastembed
       # repo clones and state.json survive container recreation
       - rag-repos:/repos
+      # event journal (TB-55): this service is the writer of the "indexing" stream
+      - rag-events:/events
     networks: [tamir-rag-net]
     depends_on:
       qdrant:
@@ -88,7 +90,9 @@ services:
       FASTEMBED_CACHE_PATH: /root/.cache/fastembed
     volumes:
       - rag-embed-cache:/root/.cache/fastembed
-      - rag-repos:/repos:ro  # per-source stats in /status
+      - rag-repos:/repos:ro  # per-source freshness in /status (read-only)
+      # event journal (TB-55): this service is the writer of the "api" stream
+      - rag-events:/events
       # stage-2 reranker weights (TB-50): host directory, not in git; the stage
       # is off unless RAG_RERANK is set (see .env.example / rag/api/services/rerank.py)
       - ./rerank-model:/app/rerank-model:ro
@@ -133,3 +137,8 @@ volumes:
     name: rag-embed-cache
   rag-repos:
     name: rag-repos
+  # event journal (TB-55): append-only JSONL, one stream per writer service;
+  # ephemeral telemetry — files are rotated daily and pruned after
+  # RAG_EVENTS_RETENTION_DAYS (default 7)
+  rag-events:
+    name: rag-events

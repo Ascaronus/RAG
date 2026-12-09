@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rag import events
 from rag.chunking import CHUNKER_VERSION, indexable
 from rag.indexer.gitops import git, sync_repo
 from rag.indexer.indexing import index_document, index_file, sweep_orphans
@@ -27,6 +28,51 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from rag.indexer.sources.base import Source
 
 
+def _journal_error(operation: str, message: str, source: str | None = None):
+    events.append_event("indexing", {
+        "type": "error",
+        "component": "indexer",
+        "operation": operation,
+        "source": source,
+        "message": str(message)[:300],
+        "run_id": events.current_run(),
+    })
+
+
+def _journal_upsert(op: str, source: str, path: str, chunks: int):
+    """One indexed document: "added" (new path) or "updated" (replaced).
+
+    Unchanged documents are never upserted, so they never reach the journal
+    (TB-55: "последние добавления" shows added/updated only).
+    """
+    events.append_event("indexing", {
+        "type": "doc_upsert",
+        "run_id": events.current_run(),
+        "op": op,
+        "source": source,
+        "path": path,
+        "chunks": chunks,
+    })
+
+
+def _journal_progress(phase: str, processed: int, added: int, updated: int,
+                      skipped: int, errors: int, total: int | None):
+    """Progress of the current cycle. ``total`` is null when the volume of work
+    was not known up front (external document streams) — no percentage is invented.
+    """
+    events.append_event("indexing", {
+        "type": "run_progress",
+        "run_id": events.current_run(),
+        "phase": phase,
+        "processed": processed,
+        "added": added,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors,
+        "total": total,
+    })
+
+
 def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     repo_dir = REPOS_DIR / slug.replace("/", "__")
     mark_attempt(state, slug)
@@ -35,6 +81,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     except Exception as e:
         mark_result(state, slug, "error", str(e))
         save_state(state)
+        _journal_error("git_sync", e, source=slug)
         print(f"[{slug}] git: {e}", flush=True)
         return
     st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
@@ -75,6 +122,8 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
 
     done = 0
     cycle_failures = 0
+    added_count = 0
+    updated_count = 0
     for p in changed:
         try:
             new_ids = index_file(model, slug, commit, p, repo_dir)
@@ -87,6 +136,11 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
             print(f"[{slug}] {p}: failure #{rec['count']} (old points intact): {e}", flush=True)
             save_state(state)
             continue
+        op = "updated" if p in prev_files else "added"
+        if op == "added":
+            added_count += 1
+        else:
+            updated_count += 1
         old_ids = prev_files.get(p, {}).get("ids", [])
         dropped = [i for i in old_ids if i not in set(new_ids)]
         if dropped:
@@ -98,6 +152,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
             "ids": new_ids,
         }
         st.get("failed", {}).pop(p, None)
+        _journal_upsert(op, "git", p, len(new_ids))
         # progress is written in batches: the re-chunking cycle is long, a container restart
         # must not reset what is already done. We count the files processed in this cycle:
         # len(st["files"]) with an already loaded state is constant and % never gives 0
@@ -105,6 +160,9 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         if done % 25 == 0:
             save_state(state)
             print(f"[{slug}] progress {done}/{len(changed)}", flush=True)
+            _journal_progress(slug, done, added_count, updated_count,
+                              len(tracked) - len(changed), cycle_failures,
+                              len(changed) + len(stale_files))
 
     # deleted / no-longer-indexable files: we clean their points after the main wave
     for p in stale_files:
@@ -125,6 +183,9 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     # either: "partial" updates the attempt only, never last_success_at (TB-55)
     mark_result(state, slug, "partial" if cycle_failures else "ok",
                 f"{cycle_failures} file(s) failed in this cycle" if cycle_failures else None)
+    _journal_progress(slug, len(changed) + len(stale_files), added_count, updated_count,
+                      len(tracked) - len(changed), cycle_failures,
+                      len(changed) + len(stale_files))
     save_state(state)
 
 
@@ -142,6 +203,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     except Exception as e:
         mark_result(state, key, "error", str(e))
         save_state(state)
+        _journal_error("source_sync", e, source=key)
         print(f"[{key}] sync failed (skipping this source in this cycle): {e}", flush=True)
         return
     st = state.setdefault(key, {"commit": "", "files": {}, "failed": {}, "stats": {}})
@@ -152,6 +214,8 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     complete = False
     interrupted: str | None = None
     cycle_failures = 0
+    added_count = 0
+    updated_count = 0
     try:
         for doc in src.documents():
             seen.add(doc.id)
@@ -171,6 +235,11 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
                 print(f"[{key}] {doc.id}: failure #{rec['count']} (old points intact): {e}", flush=True)
                 save_state(state)
                 continue
+            op = "updated" if doc.id in prev_files else "added"
+            if op == "added":
+                added_count += 1
+            else:
+                updated_count += 1
             old_ids = prev_files.get(doc.id, {}).get("ids", [])
             dropped = [i for i in old_ids if i not in set(new_ids)]
             if dropped:
@@ -182,9 +251,11 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
                 "ids": new_ids,
             }
             st.get("failed", {}).pop(doc.id, None)
+            _journal_upsert(op, src.name, doc.id, len(new_ids))
         complete = True
     except Exception as e:
         interrupted = str(e)
+        _journal_error("documents", e, source=key)
         print(f"[{key}] documents() interrupted: {e} — no prune or sweep in this cycle", flush=True)
 
     if complete:
@@ -210,6 +281,9 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
                     f"{cycle_failures} document(s) failed in this cycle")
     else:
         mark_result(state, key, "ok")
+    # the document stream has no known volume up front: total stays null
+    _journal_progress(key, len(seen), added_count, updated_count,
+                      skipped, cycle_failures, None)
     save_state(state)
 
 
@@ -230,6 +304,7 @@ def sync_external(model: "TextEmbedding", state: dict):
         except Exception as e:
             mark_result(state, f"{src.name}:{src.slug}", "error", str(e))
             save_state(state)
+            _journal_error("cycle", e, source=f"{src.name}:{src.slug}")
             print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
     # sources that were disabled (env removed): we clean their points from the index
     active = {f"{s.name}:{s.slug}" for s in enabled}
@@ -251,6 +326,7 @@ def sync_all(model: "TextEmbedding", state: dict):
         except Exception as e:
             mark_result(state, slug, "error", str(e))
             save_state(state)
+            _journal_error("cycle", e, source=slug)
             print(f"[{slug}] cycle error: {e}", flush=True)
     sync_external(model, state)
     # repos removed from RAG_REPOS: we clean their points from the index
@@ -264,4 +340,5 @@ def sync_all(model: "TextEmbedding", state: dict):
     try:
         lex_reconcile()
     except Exception as e:
+        _journal_error("lex_reconcile", e)
         print(f"[lex] channel reconciliation failed (dense channel intact): {str(e)[:200]}", flush=True)

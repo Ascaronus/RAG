@@ -36,6 +36,10 @@ def test_search_empty_query_is_400_before_io():
     assert r.json()["detail"] == "query is empty"
 
 
+def test_metrics_requires_key():
+    assert client.get("/metrics").status_code == 401
+
+
 def test_openapi_documents_the_contract():
     schema = client.get("/openapi.json").json()
-    assert set(schema["paths"]) >= {"/health", "/status", "/search"}
+    assert set(schema["paths"]) >= {"/health", "/status", "/search", "/metrics"}
