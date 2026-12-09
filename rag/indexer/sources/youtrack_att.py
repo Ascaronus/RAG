@@ -190,21 +190,22 @@ class YouTrackAttSource(Source):
         self._errors = []
 
         issues: list[dict] = []
-        start = 0
+        skip = 0
         prev_ids: set[str] | None = None
-        while start < MAX_ISSUES:
+        while skip < MAX_ISSUES:
+            # This build does not paginate by start/max — it ignores them and returns the
+            # whole selection on every request (verified); real pagination is $skip/$top.
             page = self._get(
                 "/api/issues",
                 {"query": self.query, "fields": FIELDS_ATT, "format": "json",
-                 "start": start, "max": PAGE_SIZE},
+                 "$skip": skip, "$top": PAGE_SIZE},
             )
             if not isinstance(page, list):
                 msg = page.get("error") or page.get("message") or str(page)[:200]
                 raise RuntimeError(f"YouTrack /api/issues: {msg}")
-            # Protection against a build that ignores start: it returns the same selection
-            # on every request (verified: $skip/$top work, start/max do not). An identical
-            # page a second time — the selection was fetched completely, spinning pagination
-            # further is pointless (40 identical requests per cycle).
+            # Safety net: if the server still repeats an identical page it ignores $skip
+            # too — the selection is already complete, spinning pagination further is
+            # pointless (previously 40 identical requests per cycle for a 55-issue project).
             ids = {str(i.get("id")) for i in page if isinstance(i, dict)}
             if prev_ids is not None and ids == prev_ids and page:
                 print(f"[youtrack-att:{self.slug}] server returned an identical page "
@@ -214,7 +215,7 @@ class YouTrackAttSource(Source):
             issues.extend(page)
             if len(page) < PAGE_SIZE:
                 break
-            start += PAGE_SIZE
+            skip += PAGE_SIZE
 
         seen: set[tuple[str, str]] = set()  # (number, attachment id) — pagination may overlap
         for issue in issues:

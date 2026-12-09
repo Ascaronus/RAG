@@ -83,3 +83,58 @@ def test_sync_normal_pagination():
     src.sync()
     assert src.calls == 2
     assert len(src._issues) == youtrack.PAGE_SIZE + 5
+
+
+# ------------------------------------------------- $skip/$top pagination params
+
+class _CapturingSource(youtrack.YouTrackSource):
+    """YouTrackSource that records the params of every request (no network)."""
+
+    def __init__(self, pages):
+        super().__init__("https://yt.example.com", "t", "TB")
+        self._pages = list(pages)
+        self.seen_params: list[dict] = []
+
+    def _get(self, path, params):
+        self.seen_params.append(dict(params))
+        return self._pages.pop(0) if self._pages else []
+
+
+def test_sync_sends_skip_top_not_start_max():
+    # this YouTrack build ignores start/max (returns the whole selection every
+    # request); only $skip/$top paginate. The connector must send $skip/$top,
+    # otherwise a build that ever starts honouring the page-size param would
+    # silently truncate the selection at the first page.
+    first = [{"id": str(i)} for i in range(youtrack.PAGE_SIZE)]
+    second = [{"id": str(i)} for i in range(5)]
+    src = _CapturingSource([first, second])
+    src.sync()
+    assert len(src.seen_params) == 2
+    for params in src.seen_params:
+        assert "start" not in params
+        assert "max" not in params
+        assert "$top" in params
+        assert params["$top"] == youtrack.PAGE_SIZE
+    # the offset advances by a full page between requests
+    assert src.seen_params[0].get("$skip") == 0
+    assert src.seen_params[1].get("$skip") == youtrack.PAGE_SIZE
+
+
+def test_att_sync_sends_skip_top_not_start_max():
+    # same guarantee for the attachments connector
+    src = youtrack_att.YouTrackAttSource("https://yt.example.com", "t", "TB")
+    first = [{"id": "1", "attachments": []}]  # no attachments -> no downloads
+    captured: list[dict] = []
+
+    def fake_get(path, params):
+        captured.append(dict(params))
+        # a single short page ends pagination; repeat would be an identical page
+        return first
+
+    src._get = fake_get
+    src.sync()
+    assert captured, "no request was made"
+    for params in captured:
+        assert "start" not in params
+        assert "max" not in params
+        assert params.get("$top") == youtrack_att.PAGE_SIZE

@@ -142,23 +142,25 @@ class YouTrackSource(Source):
     def sync(self) -> None:
         """The project's issue list, sorted by update (older ones are further back)."""
         issues: list[dict] = []
-        start = 0
+        skip = 0
         query = self.query
         prev_ids: set[str] | None = None
-        while start < MAX_ISSUES:
+        while skip < MAX_ISSUES:
+            # This build does not paginate by start/max — it ignores them and returns the
+            # whole selection on every request (verified); real pagination is $skip/$top.
             page = self._get(
                 "/api/issues",
-                {"query": query, "fields": FIELDS, "format": "json", "start": start, "max": PAGE_SIZE},
+                {"query": query, "fields": FIELDS, "format": "json",
+                 "$skip": skip, "$top": PAGE_SIZE},
             )
             if not isinstance(page, list):
                 # YouTrack responds with an object with a message when the request is invalid
                 msg = page.get("error") or page.get("message") or str(page)[:200]
                 raise RuntimeError(f"YouTrack /api/issues: {msg}")
-            # Same protection as youtrack-att: a build that ignores start repeats the
-            # same selection on every request (verified: 40 identical requests per
-            # cycle for a 55-issue project). An identical page a second time — the
-            # selection was fetched completely, spinning pagination further is
-            # pointless.
+            # Safety net (same as youtrack-att): if the server still repeats an identical
+            # page it ignores $skip too — the selection is already complete, spinning
+            # pagination further is pointless (previously 40 identical requests per cycle
+            # for a 55-issue project).
             ids = {str(i.get("id")) for i in page if isinstance(i, dict)}
             if prev_ids is not None and ids == prev_ids and page:
                 print(f"[youtrack:{self.slug}] server returned an identical page "
@@ -168,7 +170,7 @@ class YouTrackSource(Source):
             issues.extend(page)
             if len(page) < PAGE_SIZE:
                 break
-            start += PAGE_SIZE
+            skip += PAGE_SIZE
         self._issues = issues
         print(f"[youtrack:{self.slug}] issues fetched: {len(self._issues)}", flush=True)
 
