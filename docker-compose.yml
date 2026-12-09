@@ -149,6 +149,9 @@ services:
       # control plane (TB-55): the web service is the only writer of the
       # control files (pause/trigger/rerank) and the audit log
       - rag-control:/control
+      # event journal (TB-55): read-only - the panel views the journal and
+      # the indexer heartbeat live here (the writers are api/indexer)
+      - rag-events:/events:ro
       # docker actions (start/stop/restart) go through the socket; the app
       # enforces an allow-list of operations and services (rag/control.py).
       # NOTE: socket access is root-equivalent on the host — keep the panel
