@@ -138,20 +138,29 @@ The install scripts generate random `QDRANT_API_KEY`, `RAG_API_KEYS` and `RAG_WE
 flowchart LR
     subgraph src [Sources]
         git[git repositories]
+        gl[GitLab]
         yt[YouTrack]
+        jira[Jira]
         kiwi[Kiwi TCMS]
+        conf[Confluence]
+        logs[log files]
         web[web pages]
     end
 
     git --> idx
+    gl --> idx
     yt --> idx
+    jira --> idx
     kiwi --> idx
+    conf --> idx
+    logs --> idx
     web --> idx
 
-    idx[rag-indexer<br/>chunking + embeddings] --> q[(rag-qdrant<br/>collections code and code_lex)]
+    idx[rag-indexer<br/>schedule, dedup, chunking,<br/>embeddings] --> q[(rag-qdrant<br/>collections code and code_lex)]
     idx --> ev[(rag-events<br/>event log)]
+    idx -.-> hooks[webhooks / Telegram]
 
-    api[rag-api<br/>/search /status /metrics] --> q
+    api[rag-api<br/>/search /status /metrics/prometheus<br/>cache, expansion, reranker] --> q
     mcp[rag-mcp<br/>MCP server] --> api
     panel[rag-web<br/>panel backend] --> api
     panel --> ctl[(rag-control<br/>commands and audit)]
@@ -173,11 +182,15 @@ The path of a search request:
 
 ```mermaid
 flowchart LR
-    rq[query + API key] --> dense[dense channel<br/>vector search]
-    rq --> lex[lexical channel<br/>BM25 on code_lex]
+    rq[query + API key] --> cache{query cache<br/>hit?}
+    cache -->|hit| resp
+    cache -->|miss| exp[query expansion<br/>glossary, optional]
+    exp --> dense[dense channel<br/>vector search]
+    exp --> lex[lexical channel<br/>BM25 on code_lex]
     dense --> rrf[RRF merge<br/>+ path/title bonus]
     lex --> rrf
-    rrf --> budget[2048 token budget<br/>real tokenizer]
+    rrf --> rerank[stage-2 reranker<br/>cross-encoder, optional]
+    rerank --> budget[token budget<br/>real tokenizer]
     budget --> resp[results:<br/>text, address, link]
 ```
 
@@ -203,7 +216,7 @@ A single Python package `rag/`: all services share one codebase, Docker images a
 rag/
   config.py qdrant.py lexical.py secrets.py chunking.py  # shared modules (one copy)
   api/         # HTTP API for search/status (FastAPI)
-  indexer/     # incremental indexer + sources/ (git/YouTrack/Kiwi/web)
+  indexer/     # incremental indexer + sources/ (git/GitLab/YouTrack/Jira/Kiwi/Confluence/logs/web)
   mcp/         # MCP server (thin proxy to the API)
   web/         # web panel backend (auth, control, aggregation) — API-only
 docker/        # service Dockerfiles + pinned requirements
