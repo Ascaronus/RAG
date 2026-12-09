@@ -142,7 +142,8 @@ def _seed_journal(tmp_path):
     ev.append_event("api", {"type": "error", "component": "api", "operation": "search",
                             "message": "qdrant 502: boom", "request_id": "r2"})
     ev.append_event("indexing", {"type": "doc_upsert", "op": "added", "source": "git",
-                                 "path": "a.py", "chunks": 3})
+                                 "path": "a.py", "chunks": 3,
+                                 "title": "a.py", "url": "https://x/a"})
 
 
 def test_search_view_without_sensitive_is_redacted(client, tmp_path, monkeypatch):
@@ -174,6 +175,10 @@ def test_recent_additions_view(client, tmp_path, monkeypatch):
     login(client, "viewer", "viewer-test-pass")
     recent = client.get("/events/recent").json()
     assert recent[0]["op"] == "added" and recent[0]["path"] == "a.py"
+    # the display heading and the link pass through even without the
+    # sensitive right: they identify the document, they are not content
+    assert recent[0]["title"] == "a.py"
+    assert recent[0]["url"] == "https://x/a"
 
 
 # --- control plane (mocked docker) --------------------------------------------------------------
@@ -209,10 +214,28 @@ def test_control_sync_trigger(client, tmp_path, monkeypatch):
 def test_control_rerank(client, tmp_path, monkeypatch):
     from rag import control
     monkeypatch.setattr(control, "CONTROL_DIR", tmp_path)
+    monkeypatch.setattr(proxy, "api_post",
+                        lambda path, body=None: {"search": {"rerank_model_available": True}})
     login(client)
     assert client.post("/control/rerank", json={"mode": "blend"}).status_code == 200
     assert control.read_rerank_override() == "blend"
     assert client.post("/control/rerank", json={"mode": "turbo"}).status_code == 400
+
+
+def test_control_rerank_rejected_without_model(client, tmp_path, monkeypatch):
+    from rag import control
+    monkeypatch.setattr(control, "CONTROL_DIR", tmp_path)
+    monkeypatch.setattr(proxy, "api_post",
+                        lambda path, body=None: {"search": {"rerank_model_available": False}})
+    login(client)
+    resp = client.post("/control/rerank", json={"mode": "ce"})
+    assert resp.status_code == 409
+    assert control.read_rerank_override() is None  # nothing was written
+    # disabling never needs the model: no API call at all
+    calls = []
+    monkeypatch.setattr(proxy, "api_post", lambda path, body=None: calls.append(path))
+    assert client.post("/control/rerank", json={"mode": "none"}).status_code == 200
+    assert calls == []
 
 
 def test_docker_allowlist_enforced(client, monkeypatch):

@@ -22,7 +22,9 @@ REDACTED = "[redacted]"
 _SEARCH_KEYS = ("ts", "request_id", "channel", "query_preview", "filters",
                 "duration_ms", "results", "hybrid", "first_source", "first_url",
                 "ok", "error")
-_UPSERT_KEYS = ("ts", "run_id", "op", "source", "path", "chunks")
+# title/url are display identifiers (a heading and a link), not content:
+# they stay visible without the sensitive right, like the ids and timestamps
+_UPSERT_KEYS = ("ts", "run_id", "op", "source", "path", "chunks", "title", "url")
 _ERROR_KEYS = ("ts", "component", "operation", "source", "message",
                "request_id", "run_id")
 
