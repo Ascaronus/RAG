@@ -1,0 +1,12 @@
+{
+  "name": "@rag/client",
+  "version": "0.1.0",
+  "description": "Minimal client for the RAG HTTP API (no dependencies)",
+  "type": "module",
+  "main": "rag-client.ts",
+  "types": "rag-client.ts",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

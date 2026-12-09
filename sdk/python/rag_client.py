@@ -1,0 +1,104 @@
+"""Minimal client for the RAG HTTP API (stdlib only).
+
+Usage:
+    from rag_client import RagClient
+
+    client = RagClient("http://127.0.0.1:8080", api_key="...")
+    resp = client.search("how does the indexer recover after a crash?", top_k=5)
+    for hit in resp["results"]:
+        print(hit["rank"], hit["repo"], hit["path"], hit["score"])
+
+The client is a thin typed wrapper over the REST contract: POST /search,
+POST /status, GET /health, GET /metrics. All requests carry the x-api-key
+header and the X-RAG-Channel marker so the panel can tell where a query
+came from.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any
+
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_CHANNEL = "sdk"
+
+
+class RagError(RuntimeError):
+    """Non-2xx answer from the API (or an unreachable host)."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+        self.detail = detail
+
+
+class RagClient:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        channel: str = DEFAULT_CHANNEL,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+        self.channel = channel
+
+    # -- transport ---------------------------------------------------------
+
+    def _request(self, method: str, path: str, body: dict | None = None) -> Any:
+        url = f"{self.base_url}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("x-api-key", self.api_key)
+        req.add_header("X-RAG-Channel", self.channel)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:500]
+            raise RagError(e.code, detail) from None
+        except urllib.error.URLError as e:
+            raise RagError(0, f"cannot reach {url}: {e.reason}") from None
+
+    # -- endpoints ---------------------------------------------------------
+
+    def search(
+        self,
+        query: str,
+        *,
+        top_k: int = 3,
+        max_tokens: int | None = None,
+        filters: dict | None = None,
+        hybrid: bool | None = None,
+    ) -> dict:
+        """POST /search. Returns the full search payload (results, budget, stats)."""
+        body: dict[str, Any] = {"query": query, "top_k": top_k}
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
+        if filters is not None:
+            body["filters"] = filters
+        if hybrid is not None:
+            body["hybrid"] = hybrid
+        return self._request("POST", "/search", body)
+
+    def search_texts(self, query: str, **kwargs: Any) -> list[dict]:
+        """POST /search, but only the list of hits (convenience)."""
+        return self.search(query, **kwargs).get("results", [])
+
+    def status(self) -> dict:
+        """POST /status. Collection stats, facets, search config."""
+        return self._request("POST", "/status")
+
+    def health(self) -> dict:
+        """GET /health. Liveness and version (no key required, but harmless)."""
+        return self._request("GET", "/health")
+
+    def metrics(self) -> dict:
+        """GET /metrics. Request metrics and indexer liveness."""
+        return self._request("GET", "/metrics")
