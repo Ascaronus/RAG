@@ -1,0 +1,36 @@
+# Promtail config for the RAG event journal.
+#
+# The indexer and the API write append-only JSONL journals into the
+# rag-events volume (/events/api-*.jsonl and /events/indexing-*.jsonl in
+# docker-compose deployments). This config tails them into Loki so the
+# dashboard panels "Event journal" work.
+#
+# Adjust the __path__ to where the volume is mounted on the host (or run
+# promtail as a sidecar container sharing the rag-events volume).
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /positions/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: rag
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: rag
+          __path__: /events/*-*.jsonl
+    pipeline_stages:
+      - json:
+          expressions:
+            type: type
+            component: component
+            operation: operation
+      - labels:
+          type:
+          component:

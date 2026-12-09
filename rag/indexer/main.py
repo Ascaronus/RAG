@@ -36,6 +36,11 @@ Observability (TB-55): every cycle gets a ``run_id`` (printed to the log so
 the error journal can be cross-referenced with the server log), the heartbeat
 file is written at the cycle start and end, and stale event files are pruned
 at startup.
+
+Outbound notifications (TB-58 items 32/40): after every cycle the outcome is
+announced via ``rag.notify`` (webhooks + telegram, both disabled by default:
+the call is a no-op when neither channel is configured). The notification
+never affects the loop: delivery failures are journaled as ``notify_error``.
 """
 import sys
 import time
@@ -43,7 +48,7 @@ from datetime import datetime
 
 from fastembed import TextEmbedding
 
-from rag import control, events
+from rag import control, events, notify
 from rag.indexer import models as embed_models
 from rag.indexer import schedule
 from rag.indexer.settings import RAG_REPOS, SYNC_INTERVAL_SEC, SYNC_ON_START, SYNC_WINDOW
@@ -55,6 +60,26 @@ from rag.indexer.sync import sync_all
 # while window-paused the loop wakes this often: the heartbeat (the liveness
 # signal) must not go stale during a sleep that can last hours
 _WINDOW_WAKE_CHUNK_SEC = 60
+
+
+def _cycle_stats(state: dict, duration_sec: float) -> dict:
+    """Cycle summary for the outbound notification (TB-58 items 32/40).
+
+    ``sync.py`` stores a ``stats`` block per source (documents, chunks,
+    skipped_unchanged, failed_files, duplicates); we aggregate the totals the
+    notification reports. Missing keys are tolerated: a source that never
+    completed a full cycle carries an empty stats block.
+    """
+    summary: dict = {"duration_sec": round(duration_sec, 1)}
+    for entry in state.values():
+        if not isinstance(entry, dict):
+            continue
+        stats = entry.get("stats") or {}
+        for key in ("documents", "duplicates"):
+            value = stats.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                summary[key] = summary.get(key, 0) + value
+    return summary
 
 
 def main():
@@ -115,6 +140,7 @@ def main():
         # the run_id in the log ties the error journal entries to the server log
         print(f"cycle {cycle} start run={run_id}", flush=True)
         events.write_heartbeat({"cycle": cycle, "phase": "sync", "run_id": run_id})
+        cycle_started = time.monotonic()
         try:
             sync_all(model, state)
         except Exception as e:
@@ -127,6 +153,9 @@ def main():
                 "message": str(e)[:300],
                 "run_id": run_id,
             })
+            notify.notify_cycle(False, None, str(e))
+        else:
+            notify.notify_cycle(True, _cycle_stats(state, time.monotonic() - cycle_started))
         events.write_heartbeat({
             "cycle": cycle,
             "phase": "idle",
