@@ -35,6 +35,9 @@ print(client.metrics())
 ```python
 client.search("pagination", filters={"source": "youtrack"})
 client.search("config", filters={"repo": "your-org/app", "path_prefix": "src/"})
+# базы знаний: сопоставление (RAG_KB_MAP) настраивается на сервере,
+# клиент только фильтрует по имени базы
+client.search("deploy", filters={"kb": "team-a"})
 ```
 
 Ошибки: `RagError(status, detail)` — HTTP-код и текст ответа API.

@@ -24,21 +24,23 @@ rag-events (JSONL) ──promtail──▶ Loki ────────▶ Graf
 ## Prometheus: scrape
 
 Эндпоинт `GET /metrics/prometheus` требует заголовок `x-api-key` (как
-остальной API). Скрейпить по внутренней сети стенда:
+остальной API). Нюанс, который ломает наивную настройку: API читает только
+`x-api-key`, а scrape-конфиг Prometheus из коробки умеет слать лишь
+`Authorization`, `Basic` или OAuth2 — прямой скрейп с
+`authorization: Bearer <ключ>` получит 401. Рабочий вариант — reverse proxy
+внутренней сети стенда, который подставляет заголовок:
 
 ```yaml
 scrape_configs:
   - job_name: rag
     metrics_path: /metrics/prometheus
-    authorization:
-      type: Bearer
-      credentials: <RAG_API_KEYS>   # или отдельный ключ только для метрик
     static_configs:
-      - targets: ["192.168.1.143:8080"]   # api на стенде слушает loopback —
-                                          # нужен SSH-туннель или reverse proxy
+      - targets: ["192.168.1.143:18080"]  # reverse proxy на хосте стенда:
+                                           # добавляет x-api-key и проксирует
+                                           # на api (сам api слушает loopback:8080)
 ```
 
-Если скрейпить негде — альтернатива: node_exporter `textfile` collector,
+Если прокси ставить негде — альтернатива: node_exporter `textfile` collector,
 который раз в минуту сохраняет вывод `/metrics/prometheus` в каталог
 node_exporter (endpoint не публикуется наружу).
 

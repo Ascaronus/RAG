@@ -167,8 +167,8 @@ Confluence, логи и выбранные веб-страницы, а зате�
 |---|---|---|
 | Linux | [`scripts/install.sh`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.sh) | проверяет Docker, создаёт `.env` сгенерированными секретами, собирает и поднимает стек |
 | Windows | [`scripts/install.ps1`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.ps1) | то же для PowerShell + Docker Desktop |
-| tar-пакет | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | архив стека для переноса на другой сервер; ставится тем же `install.sh`. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag-0.5.0c-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag-0.5.0c-linux.tar.gz) |
-| deb-пакет | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` для Ubuntu/Debian. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag_0.5.0c_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag_0.5.0c_all.deb) |
+| tar-пакет | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | архив стека для переноса на другой сервер; ставится тем же `install.sh`. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag-0.6.0-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.6.0/rag-0.6.0-linux.tar.gz) |
+| deb-пакет | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` для Ubuntu/Debian. Готовый пакет — в [релизах](https://github.com/Ascaronus/RAG/releases): [`rag_0.6.0_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.6.0/rag_0.6.0_all.deb) |
 | Kubernetes | [`deploy/k8s/`](https://github.com/Ascaronus/RAG/blob/main/deploy/k8s) | Helm chart: весь стек в k8s-кластере; образы сервисов публикуются в GHCR на каждый тег |
 
 **Готовые пакеты** каждой версии прикреплены к [релизам](https://github.com/Ascaronus/RAG/releases)
@@ -304,7 +304,9 @@ rag/
   web/         # backend веб-панели (auth, control, агрегация) — API-only
 docker/        # Dockerfile'ы сервисов + закреплённые requirements
 scripts/       # установочные скрипты и упаковка (tar/deb)
-tests/         # pytest: чанкинг, секреты, lexical/RRF, фильтры, бюджет, HTTP-контракт
+tests/         # pytest: чанкинг, секреты, lexical/RRF, фильтры, бюджет, HTTP-контракт, kb, SQLite-бэкенд, граф, распределённая индексация, e2e
+bench/         # бенчмарки: скорость индексации и латентность поиска (режим --fake работает без живого стенда)
+sdk/           # SDK: Python (только стандартная библиотека) и TypeScript (fetch, Node 18+)
 eval/          # golden set и замеры качества поиска
 deploy/        # k8s Helm chart и Grafana-дашборд
 docs/          # документация: агенты, FAQ, интеграции
@@ -349,7 +351,7 @@ VERSION        # версия стека
 
 | Переменная | Дефолт | Назначение |
 |---|---|---|
-| `EMBED_MODEL` / `EMBED_DIM` | `paraphrase-multilingual-MiniLM-L12-v2` / 384 | модель эмбеддингов (ru/en/sr, CPU) |
+| `EMBED_MODEL` / `EMBED_DIM` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` / 384 | модель эмбеддингов (ru/en/sr, CPU) |
 | `RAG_CHUNK_TOKENS` | 96 | размер чанка в токенах (окно модели — 128, поэтому 96) |
 
 ## Источники
@@ -361,6 +363,7 @@ VERSION        # версия стека
 | git | репозитории из `RAG_REPOS` | GitHub Contents API, клон в том `rag-repos` |
 | GitLab | проекты из `GITLAB_PROJECTS` | REST, токен `GITLAB_TOKEN` (`rag/indexer/sources/gitlab.py`) |
 | YouTrack | задачи проекта `YOUTRACK_PROJECT` (или фильтр `YOUTRACK_QUERY`) | REST, Bearer-токен (`rag/indexer/sources/youtrack.py`) |
+| Вложения YouTrack | PDF/Office-файлы, прикреплённые к задачам (`RAG_YT_ATTACHMENTS=1`) | загрузка + локальные экстракторы (`rag/indexer/sources/youtrack_att.py`) |
 | Jira | задачи по `JIRA_JQL` (или проекты `JIRA_PROJECTS`) | REST, Bearer-токен `JIRA_TOKEN` (`rag/indexer/sources/jira.py`) |
 | Kiwi TCMS | тест-кейсы QA | JSON-RPC 2.0 (`rag/indexer/sources/kiwi.py`) |
 | Confluence | страницы `CONFLUENCE_SPACES` (или CQL `CONFLUENCE_CQL`) | REST, Bearer-токен `CONFLUENCE_TOKEN` (`rag/indexer/sources/confluence.py`) |
@@ -577,9 +580,14 @@ pytest
 ```
 
 Тесты покрывают чистую логику: чанкинг и окно эмбеддингов, вырезание секретов,
-lexical-канал (RRF, path bonus), фильтры запроса, токен-бюджет, HTTP-контракт —
-без Qdrant и модели. Интеграция с живым Qdrant и замеры качества — в `eval/`
-(`eval/gs_eval.py`: recall@1/3/5, MRR, промахи; методика — в [`eval/README.md`](eval/README.md)).
+lexical-канал (RRF, path bonus), фильтры запроса, токен-бюджет, HTTP-контракт,
+базы знаний, SQLite-бэкенд, граф связей, распределённую индексацию — без живого
+Qdrant и модели. Сейчас 530 тестов (38 файлов); сверх модульных и контрактных —
+e2e-смоук полного HTTP-стека поверх фейкового хранилища (`tests/test_e2e_smoke.py`)
+и живые проверки развёрнутого стенда под маркером `live` (опционально через
+`RAG_LIVE_BASE_URL`, по умолчанию пропускаются). Интеграция с живым Qdrant
+и замеры качества — в `eval/` (`eval/gs_eval.py`: recall@1/3/5, MRR, промахи;
+методика — в [`eval/README.md`](eval/README.md)).
 
 История принятых решений и план развития — в [`CHANGE-PLAN.md`](CHANGE-PLAN.md).
 Как внести изменения — в [`CONTRIBUTING.md`](CONTRIBUTING.md); как сообщить об
