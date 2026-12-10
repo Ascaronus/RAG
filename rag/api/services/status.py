@@ -15,7 +15,7 @@ from rag.qdrant import QdrantError
 
 def build_status() -> dict:
     try:
-        info = deps.CLIENT.request(f"/collections/{config.COLLECTION}")["result"]
+        info = deps.STORE.collection_info(config.COLLECTION)["result"]
         out = {
             "collection": config.COLLECTION,
             "points": info.get("points_count"),
@@ -29,13 +29,12 @@ def build_status() -> dict:
         raise HTTPException(status_code=502, detail=deps.qdrant_error(e))
     try:
         # Qdrant >= 1.12: POST /collections/{name}/facet with the "key" field
-        # (the /facets + facet_name variants in 1.16.0 give 404).
-        facets = deps.CLIENT.request(f"/collections/{config.COLLECTION}/facet", "POST",
-                        {"key": "repo", "exact": True, "limit": 20})
+        # (the /facets + facet_name variants in 1.16.0 give 404). The facade
+        # maps one call to one facet key, so the two keys are two calls.
+        facets = deps.STORE.facet(config.COLLECTION, "repo")
         out["by_repo"] = {f["value"]: f["count"]
                           for f in facets.get("result", {}).get("hits", [])}
-        facets = deps.CLIENT.request(f"/collections/{config.COLLECTION}/facet", "POST",
-                        {"key": "source", "exact": True, "limit": 20})
+        facets = deps.STORE.facet(config.COLLECTION, "source")
         out["by_source"] = {f["value"]: f["count"]
                             for f in facets.get("result", {}).get("hits", [])}
     except Exception:

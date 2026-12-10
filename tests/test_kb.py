@@ -7,6 +7,7 @@ import pytest
 from rag.api.services.filters import build_filter
 from rag.indexer import settings
 from rag.kb import kb_for, parse_kb_map
+from rag.store import QdrantStore
 
 
 # --- parse_kb_map ---------------------------------------------------------------
@@ -237,7 +238,7 @@ def test_lex_mirror_carries_kb():
 # --- backfill ----------------------------------------------------------------------
 
 class FakeQdrant:
-    """Fake of ``rag.indexer.store.qdrant``: scroll + set_payload.
+    """Fake Qdrant transport behind ``QdrantStore``: scroll + set_payload.
 
     ``collections`` maps a collection name to a list of ``[point_id, payload]``
     pairs; the fake applies payload writes to its own store so idempotency can
@@ -252,7 +253,7 @@ class FakeQdrant:
         }
         self.writes: list[tuple[str, str, list]] = []  # (collection, kb, ids)
 
-    def __call__(self, path, method="GET", body=None):
+    def request(self, path, method="GET", body=None):
         parts = path.strip("/").split("/")
         # /collections/<name>/points/<scroll|payload>
         name, action = parts[1], parts[3]
@@ -289,7 +290,7 @@ def test_backfill_updates_missing_and_wrong_kb(monkeypatch):
         ("p2", {"source": "git", "repo": "org/repo", "kb": "wrong"}),  # kb wrong
         ("p3", {"source": "git", "repo": "org/repo", "kb": "team-a"}),  # already correct
     ]})
-    monkeypatch.setattr(backfill, "qdrant", fake)
+    monkeypatch.setattr(backfill, "STORE", QdrantStore(client=fake))
     monkeypatch.setattr(settings, "KB_MAP", [("git", "org/repo", "team-a")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
     updated, skipped = backfill.backfill_collection("code")
@@ -302,7 +303,7 @@ def test_backfill_works_on_lex_collection(monkeypatch):
     fake = FakeQdrant({"code_lex": [
         ("p1", {"source": "youtrack", "repo": "youtrack.example.com"}),
     ]})
-    monkeypatch.setattr(backfill, "qdrant", fake)
+    monkeypatch.setattr(backfill, "STORE", QdrantStore(client=fake))
     monkeypatch.setattr(settings, "KB_MAP", [("youtrack", None, "team-tickets")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
     updated, skipped = backfill.backfill_collection("code_lex")
@@ -315,7 +316,7 @@ def test_backfill_dry_run_writes_nothing(monkeypatch):
     fake = FakeQdrant({"code": [
         ("p1", {"source": "git", "repo": "org/repo"}),
     ]})
-    monkeypatch.setattr(backfill, "qdrant", fake)
+    monkeypatch.setattr(backfill, "STORE", QdrantStore(client=fake))
     monkeypatch.setattr(settings, "KB_MAP", [("git", "org/repo", "team-a")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
     updated, skipped = backfill.backfill_collection("code", dry_run=True)
@@ -328,7 +329,7 @@ def test_backfill_is_idempotent(monkeypatch):
     points = [("p1", {"source": "git", "repo": "org/repo"}),
               ("p2", {"source": "git", "repo": "org/repo", "kb": "wrong"})]
     fake = FakeQdrant({"code": points})
-    monkeypatch.setattr(backfill, "qdrant", fake)
+    monkeypatch.setattr(backfill, "STORE", QdrantStore(client=fake))
     monkeypatch.setattr(settings, "KB_MAP", [("git", "org/repo", "team-a")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
     assert backfill.backfill_collection("code") == (2, 0)
@@ -341,7 +342,7 @@ def test_backfill_paginates(monkeypatch):
     points = [(f"p{i}", {"source": "git", "repo": "org/repo", "kb": "team-a"})
               for i in range(backfill.PAGE_SIZE * 2 + 5)]
     fake = FakeQdrant({"code": points})
-    monkeypatch.setattr(backfill, "qdrant", fake)
+    monkeypatch.setattr(backfill, "STORE", QdrantStore(client=fake))
     monkeypatch.setattr(settings, "KB_MAP", [("git", "org/repo", "team-a")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
     updated, skipped = backfill.backfill_collection("code")
@@ -355,7 +356,7 @@ def test_backfill_main_dry_run_then_write(monkeypatch, capsys):
                  ("p2", {"source": "git", "repo": "org/repo", "kb": "team-a"})],
         "code_lex": [("p1", {"source": "git", "repo": "org/repo", "kb": "team-a"})],
     })
-    monkeypatch.setattr(backfill, "qdrant", fake)
+    monkeypatch.setattr(backfill, "STORE", QdrantStore(client=fake))
     monkeypatch.setattr(settings, "KB_MAP", [("git", "org/repo", "team-a")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
 
@@ -374,7 +375,7 @@ def test_backfill_main_dry_run_then_write(monkeypatch, capsys):
 def test_backfill_main_reports_missing_collection(monkeypatch, capsys):
     from rag.indexer import backfill
     fake = FakeQdrant({"code": []})  # code_lex missing -> Qdrant 404
-    monkeypatch.setattr(backfill, "qdrant", fake)
+    monkeypatch.setattr(backfill, "STORE", QdrantStore(client=fake))
     monkeypatch.setattr(settings, "KB_MAP", [])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
     assert backfill.main([]) == 1

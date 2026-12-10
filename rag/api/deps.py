@@ -9,8 +9,12 @@ from rag.api import settings
 from rag.api.services import rerank as rerank_mod
 from rag.qdrant import Qdrant, QdrantError
 from rag.secrets import redact as _secret_redact
+from rag.store import QdrantStore
 
 CLIENT = Qdrant(config.QDRANT_URL, config.QDRANT_API_KEY)
+# Vector-store facade (step D2a): the services go through STORE; CLIENT stays
+# as the raw client seam.
+STORE = QdrantStore(config.QDRANT_URL, config.QDRANT_API_KEY)
 
 _model = None
 

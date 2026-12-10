@@ -13,7 +13,7 @@ this build does not apply the modifier (idf disappears), and `{"vector":..., "us
 """
 from rag import config, lexical
 from rag.api import settings
-from rag.api.deps import CLIENT
+from rag.api.deps import STORE
 from rag.qdrant import QdrantError
 
 _lex_ok: bool | None = None
@@ -31,7 +31,7 @@ def lex_available() -> bool:
         return False
     if _lex_ok is None:
         try:
-            info = CLIENT.request(f"/collections/{config.LEX_COLLECTION}")
+            info = STORE.collection_info(config.LEX_COLLECTION)
             cfg = lexical.lex_sparse_params(info)
             want = lexical.lex_collection_body()["sparse_vectors"][lexical.LEX_VECTOR]
             got = cfg.get(lexical.LEX_VECTOR) or {}
@@ -43,8 +43,7 @@ def lex_available() -> bool:
 
 def lex_points_count() -> int | None:
     try:
-        return CLIENT.request(f"/collections/{config.LEX_COLLECTION}/points/count", "POST",
-                              {"exact": True}).get("result", {}).get("count")
+        return STORE.count(config.LEX_COLLECTION).get("result", {}).get("count")
     except Exception:
         return None
 
@@ -54,9 +53,8 @@ def lexical_hits(query: str, flt: dict | None, limit: int) -> list[dict]:
     vec = lexical.query_vector(query)
     if not vec.get("indices"):
         return []
-    body = lexical.lex_search_body(lexical.LEX_VECTOR, vec, max(limit, 1), flt)
     try:
-        res = CLIENT.request(f"/collections/{config.LEX_COLLECTION}/points/search", "POST", body)
+        res = STORE.sparse_search(config.LEX_COLLECTION, vec, flt, max(limit, 1))
     except QdrantError:
         _lex_ok = False  # format/config diverged — switch to dense
         return []

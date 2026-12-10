@@ -11,7 +11,7 @@ router = APIRouter()
 @router.get("/health")
 def health():
     try:
-        deps.CLIENT.request(f"/collections/{config.COLLECTION}")
+        deps.STORE.collection_info(config.COLLECTION)
         return {"status": "ok", "qdrant": "ok", "lexical": lexical_channel.lex_available()}
     except Exception as e:
         raise HTTPException(status_code=503, detail=deps.redact(f"qdrant: {e}"))

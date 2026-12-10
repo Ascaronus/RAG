@@ -18,8 +18,13 @@ from rag.indexer.settings import (
     QDRANT_API_KEY, QDRANT_URL,
 )
 from rag.qdrant import Qdrant
+from rag.store import QdrantStore
 
 CLIENT = Qdrant(QDRANT_URL, QDRANT_API_KEY)
+# Facade for the backend-neutral operations (step D2a). The raw client and
+# the qdrant() helper below stay for the Qdrant-specific paths: the collection
+# snapshot in the recreate path and the whole lexical channel.
+STORE = QdrantStore(QDRANT_URL, QDRANT_API_KEY)
 
 
 def qdrant(path: str, method: str = "GET", body: dict | None = None) -> dict:
@@ -36,7 +41,7 @@ def ensure_collection(name: str | None = None, dim: int | None = None):
     name = name or COLLECTION
     dim = dim or DIM
     try:
-        info = qdrant(f"/collections/{name}")["result"]
+        info = STORE.collection_info(name)["result"]
         vectors_cfg = (info.get("config", {}).get("params", {}) or {}).get("vectors") or {}
         size = vectors_cfg.get("size") if isinstance(vectors_cfg, dict) else None
         if size is not None and size != dim:
@@ -45,9 +50,10 @@ def ensure_collection(name: str | None = None, dim: int | None = None):
                     f"collection {name}: dim {size} != {dim}. This would delete the entire index. "
                     "Take a snapshot and run with RAG_ALLOW_RECREATE=true if recreation is agreed."
                 )
+            # snapshots have no backend-neutral counterpart: a Qdrant-only safety net
             snap = qdrant(f"/collections/{name}/snapshots", "POST")
             print(f"snapshot before recreating: {snap.get('result', {}).get('name', 'n/a')}", flush=True)
-            qdrant(f"/collections/{name}", "DELETE")
+            STORE.delete_collection(name)
         else:
             # the collection already exists — still bring the payload indexes up to date (idempotent)
             index_payload_fields(name)
@@ -55,11 +61,7 @@ def ensure_collection(name: str | None = None, dim: int | None = None):
     except RuntimeError as e:
         if "HTTP 404" not in str(e):
             raise
-    qdrant(
-        f"/collections/{name}",
-        "PUT",
-        {"vectors": {"size": dim, "distance": "Cosine"}},
-    )
+    STORE.create_collection(name, dim)
     index_payload_fields(name)
 
 
@@ -195,7 +197,7 @@ def upsert_points(points: list[dict]):
     A lexical-channel failure is not counted: without it search remains fully working,
     just without the second channel, and it will be rebuilt during reconciliation.
     """
-    qdrant(f"/collections/{COLLECTION}/points", "PUT", {"points": points})
+    STORE.upsert_points(COLLECTION, points)
     try:
         lex_upsert(points)
     except Exception as e:
@@ -215,7 +217,7 @@ def lex_delete_ids(ids: list[str]):
 
 def collection_points_count(name: str) -> int | None:
     try:
-        return int(qdrant(f"/collections/{name}")["result"].get("points_count", 0))
+        return int(STORE.collection_info(name)["result"].get("points_count", 0))
     except Exception:
         return None
 
@@ -300,10 +302,6 @@ def lex_reconcile():
 def delete_ids(ids: list[str]):
     for start in range(0, len(ids), 256):
         batch = ids[start:start + 256]
-        qdrant(
-            f"/collections/{COLLECTION}/points/delete",
-            "POST",
-            {"points": batch},
-        )
+        STORE.delete_ids(COLLECTION, batch)
         # the same ids in the lexical channel: otherwise dead points remain in the sparse collection
         lex_delete_ids(batch)

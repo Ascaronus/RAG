@@ -214,11 +214,9 @@ def _run_search(req, request_id: str, channel: str) -> dict:
     # fewer documents than Top-K. Golden-set measurement: 3x -> 8x raises
     # MRR, details in eval/. The width is tunable without rebuilding the image.
     fetch = min(max(top_k * settings.SEARCH_FETCH_MULT, settings.SEARCH_FETCH_MIN), 256)
-    body: dict = {"vector": [float(x) for x in vector], "limit": fetch, "with_payload": True}
-    if flt:
-        body["filter"] = flt
     try:
-        res = deps.CLIENT.request(f"/collections/{config.COLLECTION}/points/search", "POST", body)
+        res = deps.STORE.dense_search(config.COLLECTION, [float(x) for x in vector],
+                                      flt, fetch)
     except QdrantError as e:
         message = deps.qdrant_error(e)
         _journal_error("api", "qdrant_search", message, request_id=request_id)

@@ -7,7 +7,7 @@ lexical), resolves the kb with the SAME ``kb_for()`` the indexer uses, and
 stamps only the points whose payload differs (missing or wrong value).
 
 Properties: idempotent (a second run updates nothing), needs no embedding
-models - only the Qdrant client from ``rag.indexer.store``.
+models - only the vector store facade from ``rag.indexer.store``.
 
 Usage:
     python -m rag.indexer.backfill [--dry-run]
@@ -16,7 +16,7 @@ import argparse
 import sys
 
 from rag.indexer import settings
-from rag.indexer.store import qdrant
+from rag.indexer.store import STORE
 from rag.kb import kb_for
 
 # scroll page and set_payload batch sizes (kept in sync with the indexer's
@@ -33,10 +33,9 @@ def scroll_collection(name: str):
     """
     offset = None
     while True:
-        body: dict = {"limit": PAGE_SIZE, "with_payload": ["source", "repo"]}
-        if offset:
-            body["offset"] = offset
-        res = qdrant(f"/collections/{name}/points/scroll", "POST", body).get("result", {})
+        res = STORE.scroll(name, limit=PAGE_SIZE,
+                           with_payload=["source", "repo"],
+                           offset=offset).get("result", {})
         for p in res.get("points", []):
             yield p["id"], p.get("payload") or {}
         offset = res.get("next_page_offset")
@@ -65,8 +64,7 @@ def backfill_collection(name: str, dry_run: bool = False) -> tuple[int, int]:
     if not dry_run:
         for kb, ids in groups.items():
             for start in range(0, len(ids), WRITE_BATCH):
-                qdrant(f"/collections/{name}/points/payload", "POST",
-                       {"payload": {"kb": kb}, "points": ids[start:start + WRITE_BATCH]})
+                STORE.set_payload(name, {"kb": kb}, ids[start:start + WRITE_BATCH])
     return updated, skipped
 
 
