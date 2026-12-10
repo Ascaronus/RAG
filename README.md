@@ -139,7 +139,8 @@ flowchart LR
     subgraph src [Sources]
         git[git repositories]
         gl[GitLab]
-        yt[YouTrack]
+        yt[YouTrack issues]
+        yta[YouTrack attachments]
         jira[Jira]
         kiwi[Kiwi TCMS]
         conf[Confluence]
@@ -150,17 +151,20 @@ flowchart LR
     git --> idx
     gl --> idx
     yt --> idx
+    yta --> idx
     jira --> idx
     kiwi --> idx
     conf --> idx
     logs --> idx
     web --> idx
 
-    idx[rag-indexer<br/>schedule, dedup, chunking,<br/>embeddings] --> q[(rag-qdrant<br/>collections code and code_lex)]
+    idx[rag-indexer<br/>schedule, file claims, dedup, chunking,<br/>embeddings, kb tagging, link graph, OCR] --> st[(vector store facade<br/>Qdrant code+code_lex<br/>or SQLite backend)]
+    idx --> gr[(graph.json<br/>file link graph)]
     idx --> ev[(rag-events<br/>event log)]
     idx -.-> hooks[webhooks / Telegram]
 
-    api[rag-api<br/>/search /status /metrics/prometheus<br/>cache, expansion, reranker] --> q
+    api[rag-api<br/>/search /status /metrics/prometheus<br/>cache, expansion, kb filter,<br/>graph bonus, reranker] --> st
+    api --> gr
     mcp[rag-mcp<br/>MCP server] --> api
     panel[rag-web<br/>panel backend] --> api
     panel --> ctl[(rag-control<br/>commands and audit)]
@@ -185,11 +189,13 @@ flowchart LR
     rq[query + API key] --> cache{query cache<br/>hit?}
     cache -->|hit| resp
     cache -->|miss| exp[query expansion<br/>glossary, optional]
-    exp --> dense[dense channel<br/>vector search]
-    exp --> lex[lexical channel<br/>BM25 on code_lex]
+    exp --> filt[filters:<br/>repo, source, kind, kb,<br/>path_prefix, max_tokens]
+    filt --> dense[dense channel<br/>vector search]
+    filt --> lex[lexical channel<br/>BM25 on code_lex]
     dense --> rrf[RRF merge<br/>+ path/title bonus]
     lex --> rrf
-    rrf --> rerank[stage-2 reranker<br/>cross-encoder, optional]
+    rrf --> gb[link-graph bonus<br/>graph.json, optional]
+    gb --> rerank[stage-2 reranker<br/>cross-encoder, optional]
     rerank --> budget[token budget<br/>real tokenizer]
     budget --> resp[results:<br/>text, address, link]
 ```
