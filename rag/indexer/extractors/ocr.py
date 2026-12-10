@@ -25,7 +25,6 @@ transport receives ``(url, body, headers, timeout)`` and returns
 without a server.
 """
 import json
-import os
 import urllib.error
 import urllib.request
 import uuid
@@ -48,9 +47,16 @@ def _make_boundary() -> str:
 
 
 def _sanitize_filename(filename: str) -> str:
-    """Basename without quotes/CR/LF/backslashes so the part header stays valid."""
-    name = os.path.basename(filename or "")
-    for ch in ('"', "\r", "\n", "\\"):
+    """Basename without quotes/CR/LF/backslashes so the part header stays valid.
+
+    Backslashes are normalized to forward slashes BEFORE the split so the
+    result is identical on every platform (``os.path.basename`` alone treats
+    ``\\`` as a separator only on Windows, which made the sanitized name
+    platform-dependent).
+    """
+    name = (filename or "").replace("\\", "/")
+    name = name.rsplit("/", 1)[-1]
+    for ch in ('"', "\r", "\n"):
         name = name.replace(ch, "_")
     return name or "file"
 

@@ -5,6 +5,8 @@ assembly, response formats, error contract, API-key isolation) and the OCR
 fallback branch of ``rag.indexer.extractors.pdf``. The HTTP transport is
 always injected or monkeypatched: no real network call is ever made.
 """
+import sys
+import types
 import urllib.error
 
 import pytest
@@ -16,6 +18,29 @@ from rag.indexer.extractors.ocr import OcrError, ocr_available, ocr_extract
 from rag.indexer.extractors.pdf import OCR_MIN_CHARS, extract_pdf
 
 OCR_URL = "http://ocr.local/ocr"
+
+
+def install_fake_pypdf(monkeypatch, text: str = ""):
+    """Inject a fake ``pypdf`` module so the fallback tests do not need the
+    real library (CI runs without it; it lives in the indexer image layer).
+
+    The fake ``PdfReader`` reports one page whose ``extract_text()`` returns
+    ``text``; the PDF bytes passed to ``extract_pdf`` are irrelevant to it.
+    """
+    module = types.ModuleType("pypdf")
+
+    class FakePage:
+        def extract_text(self):
+            return text
+
+    class FakeReader:
+        is_encrypted = False
+
+        def __init__(self, stream):
+            self.pages = [FakePage()]
+
+    module.PdfReader = FakeReader
+    monkeypatch.setitem(sys.modules, "pypdf", module)
 
 
 class FakeTransport:
@@ -38,37 +63,6 @@ class FakeTransport:
         if self.exc is not None:
             raise self.exc
         return self.status, self.content_type, self.body
-
-
-def make_pdf(text: str = "") -> bytes:
-    """A minimal valid PDF: empty content stream, or one text-drawing stream.
-
-    Built by hand (no writer in pypdf) with a correct xref table so PdfReader
-    parses it; ``extract_text()`` returns "" for the empty variant and the
-    literal for the text variant.
-    """
-    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() if text else b""
-    objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ]
-    out = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for i, obj in enumerate(objects, 1):
-        offsets.append(len(out))
-        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
-    xref_pos = len(out)
-    out += f"xref\n0 {len(objects) + 1}\n".encode()
-    out += b"0000000000 65535 f \n"
-    for off in offsets:
-        out += f"{off:010d} 00000 n \n".encode()
-    out += (f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
-            f"startxref\n{xref_pos}\n%%EOF\n").encode()
-    return bytes(out)
 
 
 # --- ocr_available ----------------------------------------------------------
@@ -219,13 +213,18 @@ def test_ocr_extract_api_key_sent_as_header_and_never_leaked(monkeypatch):
 
 
 # --- pdf.py fallback branch ---------------------------------------------------
+#
+# These tests inject a fake pypdf (install_fake_pypdf): the real library is
+# optional in this repo (CI runs without it), and the fallback logic under
+# test does not depend on how the text layer was parsed.
 
 
 def test_pdf_fallback_uses_ocr_when_configured(monkeypatch):
+    install_fake_pypdf(monkeypatch)  # one page, empty text layer
     monkeypatch.setattr(settings, "OCR_URL", OCR_URL)
     transport = FakeTransport(body=b"text recovered by ocr")
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
-    body = make_pdf()  # a scan: no text layer
+    body = b"%PDF-1.4 fake scan bytes"
     assert extract_pdf(body, "scan.pdf") == "text recovered by ocr"
     # the original bytes were posted, multipart-wrapped
     call = transport.calls[0]
@@ -234,29 +233,32 @@ def test_pdf_fallback_uses_ocr_when_configured(monkeypatch):
 
 
 def test_pdf_fallback_not_called_without_ocr_url(monkeypatch):
+    install_fake_pypdf(monkeypatch)
     monkeypatch.setattr(settings, "OCR_URL", "")
     transport = FakeTransport()
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
     with pytest.raises(NoTextLayer):
-        extract_pdf(make_pdf())
+        extract_pdf(b"%PDF-1.4 fake")
     assert transport.calls == []  # byte-for-byte the historical behaviour
 
 
 def test_pdf_fallback_ocr_error_does_not_crash(monkeypatch):
+    install_fake_pypdf(monkeypatch)
     monkeypatch.setattr(settings, "OCR_URL", OCR_URL)
     transport = FakeTransport(exc=urllib.error.URLError("connection refused"))
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
     # the OcrError is logged inside; the historical NoTextLayer branch applies
     with pytest.raises(NoTextLayer):
-        extract_pdf(make_pdf())
+        extract_pdf(b"%PDF-1.4 fake")
 
 
 def test_pdf_fallback_empty_ocr_result_keeps_history(monkeypatch):
+    install_fake_pypdf(monkeypatch)
     monkeypatch.setattr(settings, "OCR_URL", OCR_URL)
     transport = FakeTransport(body=b"")
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
     with pytest.raises(NoTextLayer):
-        extract_pdf(make_pdf())
+        extract_pdf(b"%PDF-1.4 fake")
 
 
 def test_pdf_fallback_threshold_is_fixed(monkeypatch):
@@ -266,10 +268,12 @@ def test_pdf_fallback_threshold_is_fixed(monkeypatch):
     monkeypatch.setattr(settings, "OCR_URL", OCR_URL)
     transport = FakeTransport(body=b"ocr text")
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
-    assert extract_pdf(make_pdf("x" * (OCR_MIN_CHARS - 1)), "short.pdf") == "ocr text"
+    install_fake_pypdf(monkeypatch, "x" * (OCR_MIN_CHARS - 1))
+    assert extract_pdf(b"%PDF-1.4 fake", "short.pdf") == "ocr text"
     assert len(transport.calls) == 1
     # ... while an 18-char text layer is kept as-is (NoTextLayer below
     # MIN_CHARS=200, no OCR call)
+    install_fake_pypdf(monkeypatch, "y" * (OCR_MIN_CHARS + 2))
     with pytest.raises(NoTextLayer):
-        extract_pdf(make_pdf("y" * (OCR_MIN_CHARS + 2)), "long.pdf")
+        extract_pdf(b"%PDF-1.4 fake", "long.pdf")
     assert len(transport.calls) == 1  # no second call for the text-layered PDF
