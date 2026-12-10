@@ -33,3 +33,6 @@ include = ["rag*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "live: tests against a deployed RAG instance (opt-in via RAG_LIVE_BASE_URL; skipped otherwise)",
+]
