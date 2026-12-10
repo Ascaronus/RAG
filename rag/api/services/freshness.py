@@ -15,6 +15,14 @@ Fields per source key (git slug or ``name:slug``):
 
 Timestamps are UTC ISO-8601 as written by the indexer; this module only
 forwards them, it does not re-format.
+
+Distributed indexing (plan item 46, TB-58): indexer replicas write
+per-worker state files (``state.{WORKER_ID}.json``) next to ``state.json``
+on the shared volume. This view merges every ``state.*.json`` found next to
+STATE_PATH: the key set is the union (a source may migrate between workers)
+and for a key present in several files the entry with the later
+``last_attempt_at`` wins. With only ``state.json`` present (the normal
+single-worker mode) the behaviour is the historical one.
 """
 import json
 import os
@@ -23,18 +31,56 @@ from pathlib import Path
 STATE_PATH = Path(os.environ.get("RAG_REPOS_DIR", "/repos")) / "state.json"
 
 
-def sources_summary() -> dict | None:
-    """{source key: freshness + stats}, or None when the state is unreadable."""
+def _read_state(path: Path) -> dict | None:
+    """One state file as a dict, or None when missing/unreadable/corrupted."""
     try:
-        state = json.loads(STATE_PATH.read_text())
+        data = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(state, dict):
+    return data if isinstance(data, dict) else None
+
+
+def _state_files() -> list[Path]:
+    """STATE_PATH plus every per-worker state.*.json next to it.
+
+    ``state.*.json`` never matches ``state.json`` itself (the pattern needs
+    a non-empty middle part) nor the ``*.json.tmp`` write-ahead files.
+    """
+    files = [STATE_PATH]
+    try:
+        files.extend(sorted(STATE_PATH.parent.glob("state.*.json")))
+    except OSError:
+        pass
+    return files
+
+
+def _attempt_ts(entry: dict) -> str:
+    """The ``last_attempt_at`` stamp of an entry ("" = missing: sorts last)."""
+    fr = entry.get("freshness") or {}
+    ts = fr.get("last_attempt_at")
+    return ts if isinstance(ts, str) else ""
+
+
+def sources_summary() -> dict | None:
+    """{source key: freshness + stats}, or None when the state is unreadable."""
+    merged: dict[str, dict] = {}
+    found = False
+    for path in _state_files():
+        data = _read_state(path)
+        if data is None:
+            continue  # a corrupted per-worker file is skipped, not fatal
+        found = True
+        for key, st in data.items():
+            if not isinstance(st, dict):
+                continue
+            cur = merged.get(key)
+            # later attempt wins; on a tie the first file read keeps the entry
+            if cur is None or _attempt_ts(st) > _attempt_ts(cur):
+                merged[key] = st
+    if not found:
         return None
     out: dict[str, dict] = {}
-    for key, st in state.items():
-        if not isinstance(st, dict):
-            continue
+    for key, st in merged.items():
         fr = st.get("freshness") or {}
         stats = st.get("stats") or {}
         out[key] = {

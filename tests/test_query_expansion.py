@@ -206,8 +206,8 @@ def _wire_search(monkeypatch, tmp_path, inline=""):
             embedded.extend(texts)
             return [[0.1, 0.2, 0.3]]
 
-    class FakeClient:
-        def request(self, path, method="GET", body=None):
+    class FakeStore:
+        def dense_search(self, collection, vector, flt=None, limit=10, with_payload=True):
             return {"result": []}
 
     def fake_lex_hits(query, flt, limit):
@@ -215,7 +215,7 @@ def _wire_search(monkeypatch, tmp_path, inline=""):
         return []
 
     monkeypatch.setattr(deps, "get_model", lambda: FakeModel())
-    monkeypatch.setattr(deps, "CLIENT", FakeClient())
+    monkeypatch.setattr(deps, "STORE", FakeStore())
     monkeypatch.setattr(lexical_channel, "lex_available", lambda: True)
     monkeypatch.setattr(lexical_channel, "lexical_hits", fake_lex_hits)
     monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path)

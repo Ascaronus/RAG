@@ -75,6 +75,19 @@ QUERY_EXPANSION = os.environ.get("RAG_QUERY_EXPANSION", "").strip().lower() in (
 SYNONYMS_FILE = os.environ.get("RAG_SYNONYMS_FILE", "")
 SYNONYMS = os.environ.get("RAG_SYNONYMS", "")
 
+# ---------------- link graph (plan item 41, TB-58) ----------------
+# File-to-file link graph between code files, built by the indexer during
+# indexing (python imports and path-like strings in git repos) and stored as
+# graph.json on the repos volume (rag/indexer/graph_store.py). A hit whose
+# file is linked (directly or through one intermediate file) by another hit of
+# the same repo gets GRAPH_BONUS added to its score (rag/graph.py::graph_bonus,
+# applied after the RRF merge and before the reranker). ON by default: a
+# missing graph.json means a zero bonus, so the behaviour is unchanged until
+# the indexer produces the file. Only source=git hits participate; static
+# syntax only (no LLM, no semantics), and graph errors never break the search.
+GRAPH_ENABLED = os.environ.get("RAG_GRAPH_ENABLED", "1").strip().lower() not in ("0", "off", "false")
+GRAPH_BONUS = float(os.environ.get("RAG_GRAPH_BONUS", "0.05"))
+
 # Suspicious paths (substrings, case-insensitive) that are dropped from the results before
 # Top-K. Corpus audit (eval/): 312 chunks (2.6%) are agent artifacts (.opencode/,
 # */skills/*), not product knowledge; yet they regularly take the top places for

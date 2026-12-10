@@ -59,6 +59,20 @@ services:
       RAG_WEB_USER: ${RAG_WEB_USER:-}
       RAG_WEB_PASSWORD: ${RAG_WEB_PASSWORD:-}
       RAG_WEB_MIN_CHARS: ${RAG_WEB_MIN_CHARS:-200}
+      # Optional sqlite vector-store backend (plan item 47): for weak hardware /
+      # single-container deploys, no rag-qdrant service needed. Uncomment the
+      # two lines below, mount the shared /data volume in BOTH indexer and api,
+      # then remove the qdrant service and its depends_on blocks. See .env.example.
+      # RAG_VECTOR_BACKEND: sqlite
+      # RAG_VECTOR_SQLITE_PATH: /data/rag.sqlite
+      # Distributed indexing (plan item 46): run several indexer replicas on the
+      # shared rag-repos volume and give each a distinct RAG_WORKER_ID (or rely
+      # on distinct hostnames). The replicas claim disjoint source subsets via
+      # files with a TTL and keep per-worker state/heartbeat files. See
+      # .env.example and the "distributed indexing" section of docs/AGENTS.md.
+      # RAG_DISTRIBUTED: "1"
+      # RAG_WORKER_ID: indexer-1
+      # RAG_CLAIM_TTL_SEC: "900"
     volumes:
       - rag-embed-cache:/root/.cache/fastembed
       # repo clones and state.json survive container recreation
@@ -67,6 +81,9 @@ services:
       - rag-events:/events
       # control plane (TB-55): consumes pause/trigger commands, writes acks
       - rag-control:/control
+      # sqlite backend data (uncomment together with RAG_VECTOR_BACKEND above):
+      # indexer and api must mount the SAME volume at /data
+      # - rag-sqlite-data:/data
     networks: [tamir-rag-net]
     depends_on:
       qdrant:
@@ -90,9 +107,16 @@ services:
     environment:
       OMP_NUM_THREADS: "1"
       FASTEMBED_CACHE_PATH: /root/.cache/fastembed
+      # Optional sqlite vector-store backend (plan item 47): must match the
+      # indexer exactly (same file). See the commented block in the indexer.
+      # RAG_VECTOR_BACKEND: sqlite
+      # RAG_VECTOR_SQLITE_PATH: /data/rag.sqlite
     volumes:
       - rag-embed-cache:/root/.cache/fastembed
       - rag-repos:/repos:ro  # per-source freshness in /status (read-only)
+      # sqlite backend data (uncomment together with RAG_VECTOR_BACKEND above):
+      # indexer and api must mount the SAME volume at /data
+      # - rag-sqlite-data:/data
       # event journal (TB-55): this service is the writer of the "api" stream
       - rag-events:/events
       # control plane (TB-55): reads the panel's reranker toggle (read-only;
@@ -174,6 +198,11 @@ networks:
 volumes:
   rag-qdrant-data:
     name: rag-qdrant-data
+  # Optional sqlite backend (plan item 47): the single shared vector-store file
+  # between indexer and api (uncomment together with the RAG_VECTOR_* lines
+  # and the /data mounts in the two services above)
+  # rag-sqlite-data:
+  #   name: rag-sqlite-data
   rag-embed-cache:
     name: rag-embed-cache
   rag-repos:

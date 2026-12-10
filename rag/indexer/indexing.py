@@ -15,9 +15,11 @@ from typing import TYPE_CHECKING
 
 from rag import config, events
 from rag.chunking import chunk_point_id, chunk_text, get_encoding
+from rag.indexer import settings
 from rag.indexer.files import read_file_chunks
 from rag.indexer.settings import COLLECTION, DIM
 from rag.indexer.store import delete_ids, qdrant, upsert_points
+from rag.kb import kb_for
 from rag.secrets import scrub_secrets
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, fastembed is an image dependency
@@ -82,6 +84,8 @@ def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_di
                     "kind": "code",
                     "source": "git",
                     "repo": slug,
+                    # knowledge base (plan item 23): resolved from RAG_KB_MAP
+                    "kb": kb_for(settings.KB_MAP, settings.KB_DEFAULT, "git", slug),
                     "path": rel,
                     "url": git_blob_url(slug, commit, rel),
                     "commit": commit,
@@ -139,6 +143,8 @@ def index_document(model: "TextEmbedding", src: "Source", doc: "Doc") -> list[st
                     "source": src.name,
                     # repo is kept for filter compatibility: for external ones — the source slug
                     "repo": src.slug,
+                    # knowledge base (plan item 23): resolved from RAG_KB_MAP
+                    "kb": kb_for(settings.KB_MAP, settings.KB_DEFAULT, src.name, src.slug),
                     "space": doc.space,
                     "path": doc.id,
                     "url": doc.url,

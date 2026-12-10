@@ -196,6 +196,8 @@ flowchart LR
 
 </details>
 
+Search also applies a link-graph bonus (plan item 41): the indexer extracts file-to-file links (python imports and path-like strings) into `graph.json` on the repos volume, and a hit whose file is linked, directly or through one intermediate file, by another hit of the same repo gets a small additive score bonus (`RAG_GRAPH_ENABLED=1`, `RAG_GRAPH_BONUS=0.05`; static syntax only, no LLM).
+
 ### Stack composition
 
 | Service | Purpose | Resources |
@@ -207,6 +209,10 @@ flowchart LR
 | `rag-web` | web panel backend | 0.2 CPU / 256 MiB |
 
 Total across services — 2.7 CPU and ~10.5 GiB RAM. These are default values in `docker-compose.yml`, not a hard ceiling: limits are configurable per service via the panel (within the allowed range) — see [Web panel](#web-panel) → "Resources".
+
+**Vector store backend:** the default is `rag-qdrant`. For weak hardware or single-container deploys the stack can run on a plain SQLite file instead — `RAG_VECTOR_BACKEND=sqlite` with `RAG_VECTOR_SQLITE_PATH=/data/rag.sqlite` (one shared `/data` volume between indexer and api): dense search becomes brute-force cosine and the lexical channel runs on SQLite FTS5, with no extra service. `docker-compose.yml` carries the commented switch; the limitations are documented in [`docs/AGENTS.md`](docs/AGENTS.md).
+
+**Distributed indexing:** the indexer can run as several replicas on one shared `/repos` volume — `RAG_DISTRIBUTED=1` makes each replica claim a disjoint subset of sources (file claims with a TTL) and keep its own `state.<id>.json`, while `/status` merges the freshness of all workers; details in [`docs/AGENTS.md`](docs/AGENTS.md).
 
 ## Repository structure
 
@@ -282,6 +288,8 @@ Built-in connectors (the list is not fixed — see [Custom sources](#custom-sour
 
 A source is enabled only if its `.env` variables are set; if the variables are removed, the source stops participating in the cycle and its data is automatically removed from the index. Secrets, `.env`, tokens and binaries are not indexed.
 
+Points can be grouped into **knowledge bases** (`RAG_KB_MAP`, e.g. `git:org/app=team-a, youtrack=team-tickets`): the map routes points by their `(source, repo)` pair to a named `kb`, the indexer stamps every point with it, and search filters by it (`filters.kb`, MCP `search_code(kb=...)`). Points indexed before the feature was enabled are stamped by a one-time idempotent backfill: `python -m rag.indexer.backfill`.
+
 ## Custom sources
 
 The built-in sources (git, GitLab, YouTrack, Jira, Kiwi TCMS, Confluence, log files, web pages) are not the ceiling. The source system is pluggable in both directions: a new source is added with a single connector file in `rag/indexer/sources/`, an existing one is disabled by removing its variables from `.env` — the indexer will remove its data from the index itself. The contract is minimal — two methods and a registration decorator:
@@ -324,7 +332,7 @@ API access — via the `x-api-key` header. `/search` and `/status` — POST only
  "filters": {"repo": "…"} }
 ```
 
-`filters` is a nested object (`repo`, `source`, `path_prefix`, `kind`), not the request root: a top-level `"repo"` is silently dropped. If the server has an allow-list `RAG_REPOS` set, make ticket/test-case queries without `repo` (or with `source`) — otherwise the filter will drop the external sources.
+`filters` is a nested object (`repo`, `source`, `path_prefix`, `kind`, `kb`), not the request root: a top-level `"repo"` is silently dropped. If the server has an allow-list `RAG_REPOS` set, make ticket/test-case queries without `repo` (or with `source`) — otherwise the filter will drop the external sources. `kb` narrows the search to a knowledge base configured via `RAG_KB_MAP` (see [Sources](#sources)).
 
 ### `/search` response
 
@@ -346,7 +354,7 @@ Top-level `tokens` is the sum over the response, never exceeding `budget`. `requ
 
 ## MCP: connecting agents
 
-The MCP server gives agents the `search_code` and `list_repos` tools (the server builds the `repo`/`source` filters into a nested `filters` itself).
+The MCP server gives agents the `search_code` and `list_repos` tools (the server builds the `repo`/`source`/`kb` filters into a nested `filters` itself).
 
 - **streamable HTTP** (default): `http://<host>:8081/mcp`. The server substitutes the API key itself — no authentication needed from the agent. `GET /mcp` returns `406` — this is not a defect.
 - **stdio**: the client runs the container itself and talks via stdin/stdout — nothing is published:

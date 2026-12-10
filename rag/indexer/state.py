@@ -15,11 +15,29 @@ failure or a partial run (some files/documents failed, the document walk was
 interrupted) only updates the attempt fields. The block survives restarts
 with the rest of the state and is additive: old entries without it simply
 report ``null`` everywhere until their next cycle.
+
+Distributed indexing (plan item 46, TB-58): with ``RAG_DISTRIBUTED`` on,
+each replica keeps its OWN state file (``state.{WORKER_ID}.json`` next to
+``state.json``) on the shared volume, so replicas never overwrite each
+other's progress; ``state_path()`` resolves the location and the API
+freshness view merges the per-worker files. There is no silent migration:
+the first distributed start begins from a clean per-worker state and the
+hash-based indexer re-indexes everything.
 """
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
+from rag.indexer import settings
 from rag.indexer.settings import REPOS_DIR
+
+
+def state_path() -> Path:
+    """Location of the state file: ``state.json`` in single-worker mode,
+    ``state.{WORKER_ID}.json`` in distributed mode (plan item 46)."""
+    if settings.DISTRIBUTED_ENABLED:
+        return REPOS_DIR / f"state.{settings.WORKER_ID}.json"
+    return REPOS_DIR / "state.json"
 
 
 def _utc_now() -> str:
@@ -55,18 +73,18 @@ def mark_result(state: dict, key: str, result: str, error: str | None = None):
 
 
 def load_state() -> dict:
-    sp = REPOS_DIR / "state.json"
+    sp = state_path()
     if sp.exists():
         try:
             return json.loads(sp.read_text())
         except json.JSONDecodeError:
-            print("state.json corrupted — starting from a clean state (sweep will restore it)", flush=True)
+            print(f"{sp.name} corrupted - starting from a clean state (sweep will restore it)", flush=True)
             return {}
     return {}
 
 
 def save_state(state: dict):
-    sp = REPOS_DIR / "state.json"
+    sp = state_path()
     tmp = sp.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(state, indent=2))
     tmp.replace(sp)

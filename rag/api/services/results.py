@@ -5,7 +5,7 @@ Top-K with empty fragments before: one batched ``points/get`` against the dense
 collection backfills them and keeps the invariant that ``code_lex`` is a subset
 of ``code`` by id.
 """
-from rag.api.deps import CLIENT
+from rag.api.deps import STORE
 from rag.qdrant import QdrantError
 
 
@@ -63,11 +63,10 @@ def hydrate_texts(items: dict[str, dict]) -> int:
         return 0
     from rag import config
 
-    body = {"ids": need[:256],
-            "with_payload": ["text", "path", "repo", "source", "kind", "commit",
-                             "url", "title", "chunk", "token_count"]}
     try:
-        res = CLIENT.request(f"/collections/{config.COLLECTION}/points", "POST", body)
+        res = STORE.get_points(config.COLLECTION, need[:256],
+                               ["text", "path", "repo", "source", "kind", "commit",
+                                "url", "title", "chunk", "token_count"])
     except QdrantError:
         return 0  # texts are not critical: an empty fragment is better than a search error
     filled = 0
