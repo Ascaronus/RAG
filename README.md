@@ -282,6 +282,8 @@ Built-in connectors (the list is not fixed — see [Custom sources](#custom-sour
 
 A source is enabled only if its `.env` variables are set; if the variables are removed, the source stops participating in the cycle and its data is automatically removed from the index. Secrets, `.env`, tokens and binaries are not indexed.
 
+Points can be grouped into **knowledge bases** (`RAG_KB_MAP`, e.g. `git:org/app=team-a, youtrack=team-tickets`): the map routes points by their `(source, repo)` pair to a named `kb`, the indexer stamps every point with it, and search filters by it (`filters.kb`, MCP `search_code(kb=...)`). Points indexed before the feature was enabled are stamped by a one-time idempotent backfill: `python -m rag.indexer.backfill`.
+
 ## Custom sources
 
 The built-in sources (git, GitLab, YouTrack, Jira, Kiwi TCMS, Confluence, log files, web pages) are not the ceiling. The source system is pluggable in both directions: a new source is added with a single connector file in `rag/indexer/sources/`, an existing one is disabled by removing its variables from `.env` — the indexer will remove its data from the index itself. The contract is minimal — two methods and a registration decorator:
@@ -324,7 +326,7 @@ API access — via the `x-api-key` header. `/search` and `/status` — POST only
  "filters": {"repo": "…"} }
 ```
 
-`filters` is a nested object (`repo`, `source`, `path_prefix`, `kind`), not the request root: a top-level `"repo"` is silently dropped. If the server has an allow-list `RAG_REPOS` set, make ticket/test-case queries without `repo` (or with `source`) — otherwise the filter will drop the external sources.
+`filters` is a nested object (`repo`, `source`, `path_prefix`, `kind`, `kb`), not the request root: a top-level `"repo"` is silently dropped. If the server has an allow-list `RAG_REPOS` set, make ticket/test-case queries without `repo` (or with `source`) — otherwise the filter will drop the external sources. `kb` narrows the search to a knowledge base configured via `RAG_KB_MAP` (see [Sources](#sources)).
 
 ### `/search` response
 
@@ -346,7 +348,7 @@ Top-level `tokens` is the sum over the response, never exceeding `budget`. `requ
 
 ## MCP: connecting agents
 
-The MCP server gives agents the `search_code` and `list_repos` tools (the server builds the `repo`/`source` filters into a nested `filters` itself).
+The MCP server gives agents the `search_code` and `list_repos` tools (the server builds the `repo`/`source`/`kb` filters into a nested `filters` itself).
 
 - **streamable HTTP** (default): `http://<host>:8081/mcp`. The server substitutes the API key itself — no authentication needed from the agent. `GET /mcp` returns `406` — this is not a defect.
 - **stdio**: the client runs the container itself and talks via stdin/stdout — nothing is published:

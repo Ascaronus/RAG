@@ -71,6 +71,8 @@ def index_payload_fields(name: str | None = None):
         ("kind", "keyword"), ("source", "keyword"), ("url", "keyword"),
         # external sources (stage 4): space — project/category, hash — chunk sha256
         ("space", "keyword"), ("hash", "keyword"),
+        # knowledge bases (plan item 23): filter/search by kb name
+        ("kb", "keyword"),
         ("token_count", "integer"),
         ("text", "text"),
     ):
@@ -87,10 +89,11 @@ def index_payload_fields(name: str | None = None):
 # break the "additive operations only" contract. Everything here is additive: `code` is
 # not changed, on any sparse-channel trouble it is disabled and indexing proceeds as before.
 LEX_MIRROR_KEYS = ("kind", "source", "repo", "space", "path", "url", "commit", "title", "chunk",
-                   "token_count")
+                   "token_count", "kb")
 LEX_FILTER_FIELDS = (
     ("kind", "keyword"), ("source", "keyword"), ("repo", "keyword"),
     ("commit", "keyword"), ("space", "keyword"), ("path", "keyword"),
+    ("kb", "keyword"),
     ("token_count", "integer"),
 )
 

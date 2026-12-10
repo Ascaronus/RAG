@@ -10,6 +10,8 @@ before the package split. Tests patch module attributes, not ``os.environ``.
 """
 import os
 
+from rag.kb import parse_kb_map
+
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://qdrant:6333")
 QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY", "")
 
@@ -26,3 +28,11 @@ EMBED_DIM = int(os.environ.get("EMBED_DIM", "384"))
 # baked into the images (TIKTOKEN_CACHE_DIR).
 TOKENIZER_NAME = os.environ.get("RAG_TOKENIZER", "o200k_base")
 MAX_CONTEXT_TOKENS = int(os.environ.get("RAG_MAX_CONTEXT_TOKENS", "2048"))
+
+# Knowledge bases (plan item 23): RAG_KB_MAP routes points to named knowledge
+# bases; the indexer stamps the `kb` payload field and the search API filters
+# by it. Empty RAG_KB_MAP = the feature is off: every point gets KB_DEFAULT.
+# Parsed here as well so the API-side tools (backfill report) can read it.
+KB_MAP_RAW = os.environ.get("RAG_KB_MAP", "")
+KB_DEFAULT = os.environ.get("RAG_KB_DEFAULT", "default")
+KB_MAP = parse_kb_map(KB_MAP_RAW)

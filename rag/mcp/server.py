@@ -71,8 +71,8 @@ def _fmt_hit(h: dict) -> str:
 
 
 @mcp.tool()
-def search_code(query: str, repo: str = "", source: str = "", limit: int = 3,
-                max_tokens: int = 2048, hybrid: bool = False) -> str:
+def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
+                limit: int = 3, max_tokens: int = 2048, hybrid: bool = False) -> str:
     """Search over indexed sources (ru/en/sr) — returns fragments.
 
     retrieval-only: the response is only relevant fragments with source attribution,
@@ -82,6 +82,8 @@ def search_code(query: str, repo: str = "", source: str = "", limit: int = 3,
     query      — a natural-language query;
     repo       — exact repository name from list_repos (for trackers — their domain);
     source     — git | gitlab | youtrack | jira | kiwi | confluence | logs | web;
+    kb         - knowledge-base name (as configured via RAG_KB_MAP on the server);
+                 empty = search across all knowledge bases;
     limit      — how many documents to return (Top-K, default 3);
     max_tokens — context budget;
     hybrid     — true adds a lexical (BM25) channel on top of the vector one.
@@ -95,6 +97,8 @@ def search_code(query: str, repo: str = "", source: str = "", limit: int = 3,
         filters["repo"] = repo
     if source:
         filters["source"] = source
+    if kb:
+        filters["kb"] = kb
     if filters:
         payload["filters"] = filters
     if hybrid:

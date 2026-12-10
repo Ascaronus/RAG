@@ -41,6 +41,17 @@ ALLOW_RECREATE = os.environ.get("RAG_ALLOW_RECREATE", "").strip().lower() in ("1
 # The hybrid's lexical channel (stage 6): indexer-side enable rule (see above).
 LEX_ENABLED = os.environ.get("RAG_LEX_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
 
+# Knowledge bases (plan item 23): RAG_KB_MAP routes (source, repo) pairs to
+# named knowledge bases; every indexed point gets the `kb` payload field
+# resolved by rag.kb.kb_for(). Empty RAG_KB_MAP = the feature is off: all
+# points get KB_DEFAULT ("default" unless RAG_KB_DEFAULT is set). Read here as
+# well as in rag.config so the indexer never depends on the API's settings.
+from rag.kb import parse_kb_map  # noqa: E402
+
+KB_MAP_RAW = os.environ.get("RAG_KB_MAP", "")
+KB_DEFAULT = os.environ.get("RAG_KB_DEFAULT", "default")
+KB_MAP = parse_kb_map(KB_MAP_RAW)
+
 # Convenience aliases so the rest of the package reads like the original code.
 QDRANT_URL = config.QDRANT_URL
 QDRANT_API_KEY = config.QDRANT_API_KEY

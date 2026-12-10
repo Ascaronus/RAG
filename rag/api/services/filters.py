@@ -30,6 +30,9 @@ def build_filter(flt: dict | None, repos: list[str]) -> dict | None:
         must.append({"key": "source", "match": {"any": [flt["source"]] if isinstance(flt["source"], str) else flt["source"]}})
     if flt.get("kind"):
         must.append({"key": "kind", "match": {"any": [flt["kind"]] if isinstance(flt["kind"], str) else flt["kind"]}})
+    if flt.get("kb"):
+        # knowledge bases (plan item 23): same any-shape as source/kind
+        must.append({"key": "kb", "match": {"any": [flt["kb"]] if isinstance(flt["kb"], str) else flt["kb"]}})
     if flt.get("max_tokens") is not None:
         # the `token_count` payload index (integer) — chunks within the model window
         must.append({"key": "token_count", "range": {"lte": int(flt["max_tokens"])}})
