@@ -214,6 +214,8 @@ Total across services — 2.7 CPU and ~10.5 GiB RAM. These are default values in
 
 **Distributed indexing:** the indexer can run as several replicas on one shared `/repos` volume — `RAG_DISTRIBUTED=1` makes each replica claim a disjoint subset of sources (file claims with a TTL) and keep its own `state.<id>.json`, while `/status` merges the freshness of all workers; details in [`docs/AGENTS.md`](docs/AGENTS.md).
 
+**Benchmarking and tuning toolkit:** `bench/` measures indexing throughput and search latency without a live stack (`--fake` mode runs on any machine), `python -m rag.tuning` searches the quality parameters (lex weight, RRF constants, bonuses) over a golden set offline, and scanned PDFs can go through an optional external OCR endpoint (`RAG_OCR_URL`); live-stack checks live under `pytest -m live`. Details in [`docs/AGENTS.md`](docs/AGENTS.md) and [`bench/README.md`](bench/README.md).
+
 ## Repository structure
 
 A single Python package `rag/`: all services share one codebase, Docker images are built from the repository root.
