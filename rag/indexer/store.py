@@ -10,6 +10,7 @@ The lexical channel is strictly additive to `code`: on any sparse-channel
 trouble it is disabled and indexing proceeds as before; the dense channel is
 the source of truth and its failure stops writing the file.
 """
+import os
 import sys
 
 from rag import lexical
@@ -18,17 +19,52 @@ from rag.indexer.settings import (
     QDRANT_API_KEY, QDRANT_URL,
 )
 from rag.qdrant import Qdrant
-from rag.store import QdrantStore
+from rag.store import get_store
+
+# Vector-store backend selection (plan item 47): the same env rag.store reads.
+# The Qdrant-specific parts of the indexer - the lexical mirror collection
+# (ensure_lex_collection / lex_upsert / lex_delete_ids / lex_rebuild /
+# lex_reconcile) and the raw REST paths (collection snapshots, payload
+# indexes) - are gated by this flag. On the sqlite backend the store serves
+# the lexical channel itself (FTS5 inside the dense collection), so every
+# lex call is a no-op and the raw paths are translated or skipped.
+VECTOR_BACKEND = os.environ.get("RAG_VECTOR_BACKEND", "qdrant").strip().lower()
+LEX_BACKEND_ENABLED = VECTOR_BACKEND in ("", "qdrant")
 
 CLIENT = Qdrant(QDRANT_URL, QDRANT_API_KEY)
-# Facade for the backend-neutral operations (step D2a). The raw client and
-# the qdrant() helper below stay for the Qdrant-specific paths: the collection
-# snapshot in the recreate path and the whole lexical channel.
-STORE = QdrantStore(QDRANT_URL, QDRANT_API_KEY)
+# Facade for the backend-neutral operations (step D2a); since step D2b it is
+# the backend selected by RAG_VECTOR_BACKEND (qdrant default, sqlite
+# optional). The raw client and the qdrant() helper below stay for the
+# Qdrant-specific paths: the collection snapshot in the recreate path and the
+# whole lexical channel.
+STORE = get_store()
 
 
 def qdrant(path: str, method: str = "GET", body: dict | None = None) -> dict:
-    return CLIENT.request(path, method, body)
+    """Raw REST helper for the Qdrant-specific paths.
+
+    On the qdrant backend: one call to the shared client, unchanged. On the
+    sqlite backend the raw client has nothing to talk to, so the two raw
+    paths the write path still uses are translated to the equivalent facade
+    calls (the payload-index PUT is a store no-op, the scroll goes to
+    ``STORE.scroll``); anything else raises.
+    """
+    if LEX_BACKEND_ENABLED:
+        return CLIENT.request(path, method, body)
+    if method == "PUT" and path.endswith("/index"):
+        collection = path.split("/")[2]
+        body = body or {}
+        return STORE.put_payload_index(
+            collection, body.get("field_name", ""), body.get("field_type", ""))
+    if method == "POST" and path.endswith("/points/scroll"):
+        collection = path.split("/")[2]
+        body = body or {}
+        return STORE.scroll(collection, flt=body.get("filter"),
+                            limit=body.get("limit", 10),
+                            with_payload=body.get("with_payload", True),
+                            offset=body.get("offset"))
+    raise RuntimeError(
+        f"qdrant backend disabled: raw call not available: {method} {path}")
 
 
 def ensure_collection(name: str | None = None, dim: int | None = None):
@@ -51,8 +87,11 @@ def ensure_collection(name: str | None = None, dim: int | None = None):
                     "Take a snapshot and run with RAG_ALLOW_RECREATE=true if recreation is agreed."
                 )
             # snapshots have no backend-neutral counterpart: a Qdrant-only safety net
-            snap = qdrant(f"/collections/{name}/snapshots", "POST")
-            print(f"snapshot before recreating: {snap.get('result', {}).get('name', 'n/a')}", flush=True)
+            if LEX_BACKEND_ENABLED:
+                snap = qdrant(f"/collections/{name}/snapshots", "POST")
+                print(f"snapshot before recreating: {snap.get('result', {}).get('name', 'n/a')}", flush=True)
+            else:
+                print(f"[store] {name}: recreating without a snapshot (sqlite backend)", flush=True)
             STORE.delete_collection(name)
         else:
             # the collection already exists — still bring the payload indexes up to date (idempotent)
@@ -127,6 +166,12 @@ def lex_collection_config_ok() -> bool:
 def ensure_lex_collection() -> bool:
     """Creates the sparse collection (only if it does not exist) and prepares the payload indexes."""
     global _lex_state
+    if not LEX_BACKEND_ENABLED:
+        # sqlite backend: the store serves the lexical channel itself (FTS5
+        # over the dense collection's texts), there is no separate sparse
+        # collection to manage - every lex call downstream is a no-op.
+        _lex_state = "off"
+        return False
     if not LEX_ENABLED:
         _lex_state = "off"
         return False

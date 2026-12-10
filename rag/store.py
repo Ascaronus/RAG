@@ -13,11 +13,14 @@ keep using the raw client: the collection snapshot in the indexer's recreate
 path and the lexical-channel management in ``rag.indexer.store`` (sparse
 collection config checks, the mirror upsert, rebuild/reconcile).
 
-Future extension (step D2b): ``get_store()`` will select the backend by the
-``RAG_VECTOR_BACKEND`` environment variable (for example ``qdrant`` or
-``sqlite``). The env var is intentionally not introduced yet; today
-``get_store()`` always returns a ``QdrantStore``.
+Backend selection (step D2b, plan item 47): ``get_store()`` reads
+``RAG_VECTOR_BACKEND`` ("qdrant" - the default - or "sqlite", the
+``SqliteStore`` single-file backend for weak hardware / single-container
+deploys) and ``RAG_VECTOR_SQLITE_PATH`` for the sqlite file location.
+``reset_stores()`` drops the cached singleton (tests need it after changing
+the environment).
 """
+import os
 from typing import Protocol
 
 from rag import config
@@ -174,14 +177,33 @@ _store: VectorStore | None = None
 
 
 def get_store() -> VectorStore:
-    """The process-wide store singleton.
+    """The process-wide store singleton, selected by the environment.
 
-    Today this always builds a ``QdrantStore`` from the shared config
-    (``rag.config.QDRANT_URL`` / ``QDRANT_API_KEY``). In step D2b the backend
-    will be selected here by the ``RAG_VECTOR_BACKEND`` environment variable;
-    the env var is intentionally not read yet.
+    ``RAG_VECTOR_BACKEND`` picks the backend: "qdrant" (the default; built
+    from the shared config ``rag.config.QDRANT_URL`` / ``QDRANT_API_KEY``)
+    or "sqlite" (``rag.sqlite_store.SqliteStore``, file location
+    ``RAG_VECTOR_SQLITE_PATH``, default ``/data/rag.sqlite`` - the indexer
+    and the api containers must share one volume there). Any other value
+    raises ``ValueError`` at the first ``get_store()`` call.
     """
     global _store
     if _store is None:
-        _store = QdrantStore(config.QDRANT_URL, config.QDRANT_API_KEY)
+        backend = os.environ.get("RAG_VECTOR_BACKEND", "qdrant").strip().lower()
+        if backend == "qdrant":
+            _store = QdrantStore(config.QDRANT_URL, config.QDRANT_API_KEY)
+        elif backend == "sqlite":
+            from rag.sqlite_store import SqliteStore
+
+            path = os.environ.get("RAG_VECTOR_SQLITE_PATH", "/data/rag.sqlite")
+            _store = SqliteStore(path)
+        else:
+            raise ValueError(
+                f"RAG_VECTOR_BACKEND={backend!r}: unknown backend "
+                "(expected 'qdrant' or 'sqlite')")
     return _store
+
+
+def reset_stores() -> None:
+    """Drop the cached singleton (tests: change the environment, then reset)."""
+    global _store
+    _store = None

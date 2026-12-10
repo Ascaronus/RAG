@@ -208,6 +208,8 @@ flowchart LR
 
 Total across services — 2.7 CPU and ~10.5 GiB RAM. These are default values in `docker-compose.yml`, not a hard ceiling: limits are configurable per service via the panel (within the allowed range) — see [Web panel](#web-panel) → "Resources".
 
+**Vector store backend:** the default is `rag-qdrant`. For weak hardware or single-container deploys the stack can run on a plain SQLite file instead — `RAG_VECTOR_BACKEND=sqlite` with `RAG_VECTOR_SQLITE_PATH=/data/rag.sqlite` (one shared `/data` volume between indexer and api): dense search becomes brute-force cosine and the lexical channel runs on SQLite FTS5, with no extra service. `docker-compose.yml` carries the commented switch; the limitations are documented in [`docs/AGENTS.md`](docs/AGENTS.md).
+
 ## Repository structure
 
 A single Python package `rag/`: all services share one codebase, Docker images are built from the repository root.
