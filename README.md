@@ -10,7 +10,7 @@ English | [Русский](README.ru.md)
 
 Vector search over indexed sources. **Strictly retrieval-only, no LLM**: it only returns relevant fragments from your repositories, issue tracker and test base — what to do with them is up to whoever made the request (agent or human).
 
-Deploys with a single `docker compose` command: five services, CPU-only (no GPU needed), everything configurable via `.env` without editing code.
+Deploys with a single `docker compose` command: CPU-only (no GPU needed), everything configurable via `.env` without editing code. The service composition is a parameter, not a constant: the default stack is five roles (Qdrant, indexer, API, MCP, web), the indexer can run as replicas, and optional external endpoints (e.g. OCR) live outside the compose.
 
 ## Navigation
 
