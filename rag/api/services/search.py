@@ -14,7 +14,13 @@ Stage order (each stage is optional and degrades softly):
    multiplier for files whose path matches the query terms;
 3c. text hydration — ``code_lex`` stores no texts, lexical-only finds get
    their fragments backfilled with one batched points/get;
-3d. stage-2 reranker (TB-50, off by default) — cross-encoder re-order of the
+3d. link-graph bonus (plan item 41, TB-58, on by default) - a hit whose file
+   is linked (directly or through one intermediate file) by another hit of
+   the same repo gets ``GRAPH_BONUS`` added to its score (``graph.json`` on
+   the repos volume, built by the indexer during indexing); applied before
+   the reranker so it sees the final scores, and soft: a missing, corrupted
+   or unreadable graph leaves the results exactly as they were;
+3e. stage-2 reranker (TB-50, off by default) - cross-encoder re-order of the
    top-N; a model failure keeps the stage-1 order and is reported, never
    breaks the search;
 4. junk-path filter + context budget in real BPE tokens (``services.budget``).
@@ -40,6 +46,8 @@ from rag.api.services import budget as budget_svc
 from rag.api.services import filters as filters_svc
 from rag.api.services import lexical_channel, rerank as rerank_svc
 from rag.api.services.results import build_hit, hydrate_texts
+from rag.graph import graph_bonus
+from rag.indexer import graph_store
 from rag.query_expansion import expand_query, expansions_configured, expansion_enabled
 from rag.qdrant import QdrantError
 
@@ -101,6 +109,92 @@ def cache_put(key: tuple, result: dict, max_entries: int):
 def cache_clear():
     with _cache_lock:
         _cache.clear()
+
+
+# ---------------- link graph cache (plan item 41) ----------------
+#
+# graph.json on the repos volume is written by the indexer and read here
+# read-only. It is loaded lazily and cached in-process: the file changes only
+# when an indexer cycle finishes, so it is re-read at most once per
+# GRAPH_CACHE_TTL seconds and the mtime is checked between reloads. A missing
+# or corrupted file is an empty graph - the bonus is simply zero. Like the
+# query cache, this one is per API process: not shared between replicas, not
+# persisted across restarts.
+
+GRAPH_CACHE_TTL = 30.0
+_graph_cache: dict = {"graph": None, "mtime": None, "at": 0.0}
+_graph_cache_lock = threading.Lock()
+
+
+def _reset_graph_cache():
+    """Drop the cached graph (tests must not see a previous test's graph)."""
+    with _graph_cache_lock:
+        _graph_cache["graph"] = None
+        _graph_cache["mtime"] = None
+        _graph_cache["at"] = 0.0
+
+
+def _load_graph_cached() -> dict:
+    """graph.json as ``{repo: {path: [links]}}``, re-read at most once per TTL.
+
+    Never raises: any I/O or parse failure is an empty graph, so a broken
+    graph.json can never break the search.
+    """
+    now = time.monotonic()
+    with _graph_cache_lock:
+        cached = _graph_cache["graph"]
+        if cached is not None and now - _graph_cache["at"] < GRAPH_CACHE_TTL:
+            return cached
+        try:
+            mtime = graph_store.graph_path().stat().st_mtime
+        except OSError:
+            mtime = None
+        if cached is not None and mtime is not None and _graph_cache["mtime"] == mtime:
+            # unchanged file: keep the parsed graph, just refresh the TTL
+            _graph_cache["at"] = now
+            return cached
+        try:
+            graph = graph_store.load_graph()
+        except Exception:
+            graph = {}
+        _graph_cache["graph"] = graph
+        _graph_cache["mtime"] = mtime
+        _graph_cache["at"] = now
+        return graph
+
+
+def _apply_graph_bonus(items: list[dict]) -> list[dict]:
+    """graph_bonus per repo: only git hits with a matching repo participate.
+
+    Returns a new list re-sorted by ``rrf``; hits without a linked partner
+    keep their dicts. The bonus is additive per linked file pair (see
+    ``rag.graph.graph_bonus``) and lands on BOTH ``score`` (displayed
+    relevance) and ``rrf`` (the sort key), so a linked hit actually moves up
+    the result order - the same pattern ``path_bonus`` uses on ``rrf``.
+    """
+    graph = _load_graph_cached()
+    if not graph:
+        return items
+    by_repo: dict[str, list[dict]] = {}
+    for it in items:
+        if it.get("source") == "git" and it.get("repo"):
+            by_repo.setdefault(it["repo"], []).append(it)
+    if not by_repo:
+        return items
+    positions = {id(it): i for i, it in enumerate(items)}
+    out = list(items)
+    for repo, repo_hits in by_repo.items():
+        if repo not in graph:
+            continue
+        boosted = graph_bonus(repo_hits, graph, repo, settings.GRAPH_BONUS)
+        for orig, new in zip(repo_hits, boosted):
+            i = positions.get(id(orig))
+            if i is not None:
+                delta = new.get("score", 0.0) - orig.get("score", 0.0)
+                if delta:
+                    new["rrf"] = orig.get("rrf", 0.0) + delta
+                out[i] = new
+    return sorted(out, key=lambda x: -x.get("rrf", 0.0))
 
 
 def _journal_search(request_id: str, channel: str, req, duration_ms: float,
@@ -268,7 +362,20 @@ def _run_search(req, request_id: str, channel: str) -> dict:
     # empty fragments sit in Top-K, which the budget does not even count.
     hydrated = hydrate_texts(by_id)
 
-    # 3d) stage-2 reranker (TB-50): re-order the top-N candidates by a multilingual
+    # 3d) link-graph bonus (plan item 41, TB-58): graph.json on the repos
+    # volume holds the per-repo file links the indexer extracted during
+    # indexing; a hit whose file is linked (directly or through one
+    # intermediate file) by another hit of the same repo gets GRAPH_BONUS
+    # added to its score. Applied after the hydration and before the reranker
+    # so the reranker sees the final scores. Soft by design: a missing,
+    # corrupted or unreadable graph leaves the results exactly as they were.
+    if settings.GRAPH_ENABLED and settings.GRAPH_BONUS > 0:
+        try:
+            merged = _apply_graph_bonus(merged)
+        except Exception as e:
+            _journal_error("graph", "search_graph_bonus", e, request_id=request_id)
+
+    # 3e) stage-2 reranker (TB-50): re-order the top-N candidates by a multilingual
     # cross-encoder. OFF by default (RAG_RERANK=none); blend mode multiplies the RRF
     # score by the CE probability. Soft degradation: a model failure keeps the
     # stage-1 order and is reported in the response, never breaks the search.

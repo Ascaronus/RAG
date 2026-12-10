@@ -196,6 +196,8 @@ flowchart LR
 
 </details>
 
+Search also applies a link-graph bonus (plan item 41): the indexer extracts file-to-file links (python imports and path-like strings) into `graph.json` on the repos volume, and a hit whose file is linked, directly or through one intermediate file, by another hit of the same repo gets a small additive score bonus (`RAG_GRAPH_ENABLED=1`, `RAG_GRAPH_BONUS=0.05`; static syntax only, no LLM).
+
 ### Stack composition
 
 | Service | Purpose | Resources |

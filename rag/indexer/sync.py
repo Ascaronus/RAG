@@ -15,8 +15,10 @@ from typing import TYPE_CHECKING
 
 from rag import events
 from rag.chunking import CHUNKER_VERSION, indexable
+from rag.graph import build_graph, extract_links
 from rag.indexer import claims, settings
 from rag.indexer.dedup import content_fingerprint, find_original
+from rag.indexer.graph_store import update_repo_graph
 from rag.indexer.gitops import git, sync_repo
 from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep_orphans
 from rag.indexer.settings import DEDUP_ENABLED, MAX_FILE_KB, RAG_REPOS, REPOS_DIR
@@ -99,6 +101,18 @@ def _journal_progress(phase: str, processed: int, added: int, updated: int,
     })
 
 
+def _flush_graph(slug: str, commit: str, links: dict[str, set[str]]):
+    """Persist the repo's link graph (plan item 41). Best effort: the graph is
+    a search-side bonus, so a write failure is journalled and printed but never
+    breaks the sync cycle."""
+    try:
+        update_repo_graph(slug, commit, build_graph(links))
+    except Exception as e:
+        _journal_error("graph_update", e, source=slug)
+        print(f"[{slug}] graph update failed (search bonus unaffected): {e}",
+              flush=True)
+
+
 def _distrib_claim(key: str) -> bool:
     """Distributed-mode gate (plan item 46): may this worker process ``key``?
 
@@ -133,12 +147,18 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         return
     st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
     prev_files = st.get("files", {})
+    # link graph (plan item 41): a moved commit means the whole tree may carry
+    # different links, so every tracked file is re-extracted (see below)
+    prev_commit = st.get("commit", "")
+    commit_changed = bool(prev_commit) and prev_commit != commit
 
     # walk the whole tree by content hash — git-diff is no longer the source of truth
     tracked: dict[str, str] = {}
     # dedup keys (item 35) of the change candidates only: unchanged files are
     # never re-scored, so their fingerprint is not needed this cycle
     fingerprints: dict[str, str] = {}
+    # links per changed file, extracted from the bytes the walk already reads
+    file_links: dict[str, set[str]] = {}
     for rel in git(repo_dir, "ls-files").splitlines():
         if not indexable(rel):
             continue
@@ -150,11 +170,18 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
             h = hashlib.sha256(raw).hexdigest()
             tracked[rel] = h
             prev_rec = prev_files.get(rel) or {}
-            if DEDUP_ENABLED and (prev_rec.get("hash") != h
-                                  or prev_rec.get("chunker") != CHUNKER_VERSION):
+            changed_file = (prev_rec.get("hash") != h
+                            or prev_rec.get("chunker") != CHUNKER_VERSION)
+            if DEDUP_ENABLED and changed_file:
                 # fingerprint of the ORIGINAL text (same contract as the state
                 # hash): the scrubber does not participate in the dedup key
                 fingerprints[rel] = content_fingerprint(raw.decode("utf-8", errors="ignore"))
+            if changed_file or commit_changed:
+                # link graph (plan item 41): extract_links is a cheap regex over
+                # the bytes this walk already read - no second file read and no
+                # impact on the embedding path
+                file_links[rel] = set(
+                    extract_links(raw.decode("utf-8", errors="ignore"), rel))
         except OSError:
             continue
 
@@ -183,6 +210,10 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     added_count = 0
     updated_count = 0
     duplicate_count = 0
+    # links of the files that were actually indexed this cycle (plan item 41):
+    # only successful index_file results reach the graph, so a failed file does
+    # not leave a link to a point that is not in the index
+    indexed_links: dict[str, set[str]] = {}
     for p in changed:
         if control.is_paused():
             # a paused cycle stops at a saved batch boundary: the progress made
@@ -190,6 +221,10 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
             # before save_state so the partial attempt itself reaches the disk.
             mark_result(state, slug, "partial", "paused mid-cycle")
             save_state(state)
+            # the graph is flushed at the pause boundary too: files indexed
+            # before the pause may already be recorded in state, and the next
+            # cycle would not re-extract them (plan item 41)
+            _flush_graph(slug, commit, indexed_links)
             _journal_progress(slug, done, added_count, updated_count,
                               len(tracked) - len(changed), cycle_failures,
                               len(changed) + len(stale_files))
@@ -250,12 +285,20 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         st.get("failed", {}).pop(p, None)
         _journal_upsert(op, "git", p, len(new_ids),
                         title=p, url=git_blob_url(slug, commit, p))
+        # link graph (plan item 41): the file is indexed - keep its links for
+        # the graph flush at the end of the cycle
+        if p in file_links:
+            indexed_links[p] = file_links[p]
         # progress is written in batches: the re-chunking cycle is long, a container restart
         # must not reset what is already done. We count the files processed in this cycle:
         # len(st["files"]) with an already loaded state is constant and % never gives 0
         done += 1
         if done % 25 == 0:
             save_state(state)
+            # the graph is flushed at the same batch boundaries as the state:
+            # a container restart mid-cycle must not leave indexed files
+            # without links (plan item 41)
+            _flush_graph(slug, commit, indexed_links)
             print(f"[{slug}] progress {done}/{len(changed)}", flush=True)
             _journal_progress(slug, done, added_count, updated_count,
                               len(tracked) - len(changed), cycle_failures,
@@ -265,6 +308,9 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     for p in stale_files:
         delete_ids(prev_files[p].get("ids", []))
         st["files"].pop(p, None)
+        # link graph (plan item 41): a deleted file must not keep outgoing
+        # links; an empty list replaces the old ones in the same-commit merge
+        indexed_links[p] = set()
 
     expected = {i for f in st["files"].values() for i in f.get("ids", [])}
     sweep_orphans(slug, expected)
@@ -284,6 +330,9 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     _journal_progress(slug, len(changed) + len(stale_files), added_count, updated_count,
                       len(tracked) - len(changed), cycle_failures,
                       len(changed) + len(stale_files))
+    # link graph (plan item 41): persist the cycle's links before the state is
+    # committed, so the graph and state.json never diverge on a restart
+    _flush_graph(slug, commit, indexed_links)
     save_state(state)
 
 
