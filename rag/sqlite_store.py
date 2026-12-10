@@ -222,14 +222,22 @@ class SqliteStore:
         ("code_lex"): the alias is recognized when ``<alias>_points`` does not
         exist but ``<base>_points`` does (base = the name without "_lex").
         Raises the Qdrant-404-shaped error when neither exists.
+
+        Runs under the connection lock: several public methods resolve the
+        collection BEFORE taking the lock, and the connection is shared
+        between threads (``check_same_thread=False``), so unsynchronized
+        executes here could interleave with another thread's statements and
+        observe a missing table. The lock is reentrant, so calling this from
+        an already-locked section is safe.
         """
         self._check_name(collection)
-        if self._has_table(f"{collection}_points"):
-            return collection
-        if collection.endswith("_lex"):
-            base = collection[: -len("_lex")]
-            if self._has_table(f"{base}_points"):
-                return base
+        with self._lock:
+            if self._has_table(f"{collection}_points"):
+                return collection
+            if collection.endswith("_lex"):
+                base = collection[: -len("_lex")]
+                if self._has_table(f"{base}_points"):
+                    return base
         raise SqliteStoreError(
             "GET", f"/collections/{collection}", 404,
             "Not found: nothing specified")
