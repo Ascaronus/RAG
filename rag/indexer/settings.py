@@ -6,6 +6,7 @@ DIFFERENT default rule here than in the API (``("0", "false", "no", "")`` vs
 ``("0", "off", "false")``) — kept byte-for-byte from the original service.
 """
 import os
+import socket
 from pathlib import Path
 
 # Contract: the whole RAG <= 2 CPU in total; indexer gets 0.3 and one BLAS thread
@@ -37,6 +38,19 @@ DEDUP_ENABLED = os.environ.get("RAG_DEDUP", "1").strip().lower() not in ("0", "f
 
 # Recreating the collection on a dimension mismatch — only with explicit consent.
 ALLOW_RECREATE = os.environ.get("RAG_ALLOW_RECREATE", "").strip().lower() in ("1", "true", "yes")
+
+# Distributed indexing (plan item 46, TB-58): several indexer replicas share
+# one /repos volume and process disjoint source subsets via file claims.
+# Off by default ("0"/empty): the single-worker behaviour stays byte-for-byte
+# the old one (shared state.json, no claim files).
+DISTRIBUTED_ENABLED = os.environ.get("RAG_DISTRIBUTED", "").strip().lower() not in ("", "0", "false", "no")
+# Worker identity for claims and the per-worker state/heartbeat files. The
+# hostname is the default because replicas usually have distinct hostnames.
+WORKER_ID = os.environ.get("RAG_WORKER_ID", "").strip() or socket.gethostname()
+# Claim lifetime in seconds: a claim older than this is stale and may be
+# taken over by another replica. Default 900 (15 min) survives two missed
+# default cycles (SYNC_INTERVAL_SEC = 300) before the work is re-picked.
+CLAIM_TTL_SEC = int(os.environ.get("RAG_CLAIM_TTL_SEC", "900"))
 
 # The hybrid's lexical channel (stage 6): indexer-side enable rule (see above).
 LEX_ENABLED = os.environ.get("RAG_LEX_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")

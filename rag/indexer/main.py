@@ -42,6 +42,7 @@ announced via ``rag.notify`` (webhooks + telegram, both disabled by default:
 the call is a no-op when neither channel is configured). The notification
 never affects the loop: delivery failures are journaled as ``notify_error``.
 """
+import json
 import sys
 import time
 from datetime import datetime
@@ -51,7 +52,8 @@ from fastembed import TextEmbedding
 from rag import control, events, notify
 from rag.indexer import models as embed_models
 from rag.indexer import schedule
-from rag.indexer.settings import RAG_REPOS, SYNC_INTERVAL_SEC, SYNC_ON_START, SYNC_WINDOW
+from rag.indexer.settings import (DISTRIBUTED_ENABLED, RAG_REPOS, SYNC_INTERVAL_SEC,
+                                  SYNC_ON_START, SYNC_WINDOW, WORKER_ID)
 from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
 from rag.indexer.store import ensure_collection
@@ -60,6 +62,28 @@ from rag.indexer.sync import sync_all
 # while window-paused the loop wakes this often: the heartbeat (the liveness
 # signal) must not go stale during a sleep that can last hours
 _WINDOW_WAKE_CHUNK_SEC = 60
+
+
+def _write_heartbeat(info: dict):
+    """Liveness signal for /status and /metrics.
+
+    Distributed mode (plan item 46): one file per worker
+    (``heartbeat.{WORKER_ID}.json``) so replicas never overwrite each
+    other's liveness. Single-worker mode keeps the historical shared
+    ``heartbeat.json`` (byte-for-byte the events.write_heartbeat call).
+    """
+    if not DISTRIBUTED_ENABLED:
+        events.write_heartbeat(info)
+        return
+    try:
+        events.EVENTS_DIR.mkdir(parents=True, exist_ok=True)
+        path = events.EVENTS_DIR / f"heartbeat.{WORKER_ID}.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"ts": events.utc_now(), **info}, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:
+        print(f"[events] heartbeat write failed: {e}", file=sys.stderr, flush=True)
 
 
 def _cycle_stats(state: dict, duration_sec: float) -> dict:
@@ -113,7 +137,7 @@ def main():
         now = datetime.now()  # the activity window is local time
         if not schedule.window_allows(now, SYNC_WINDOW):
             wait = schedule.seconds_until_window_open(now, SYNC_WINDOW)
-            events.write_heartbeat({
+            _write_heartbeat({
                 "cycle": cycle,
                 "phase": "window-paused",
                 "run_id": events.current_run(),
@@ -126,7 +150,7 @@ def main():
         if defer_first:
             defer_first = False
             print("first cycle deferred (RAG_SYNC_ON_START=0)", flush=True)
-            events.write_heartbeat({
+            _write_heartbeat({
                 "cycle": cycle,
                 "phase": "idle",
                 "run_id": events.current_run(),
@@ -139,7 +163,7 @@ def main():
         events.set_run(run_id)
         # the run_id in the log ties the error journal entries to the server log
         print(f"cycle {cycle} start run={run_id}", flush=True)
-        events.write_heartbeat({"cycle": cycle, "phase": "sync", "run_id": run_id})
+        _write_heartbeat({"cycle": cycle, "phase": "sync", "run_id": run_id})
         cycle_started = time.monotonic()
         try:
             sync_all(model, state)
@@ -156,7 +180,7 @@ def main():
             notify.notify_cycle(False, None, str(e))
         else:
             notify.notify_cycle(True, _cycle_stats(state, time.monotonic() - cycle_started))
-        events.write_heartbeat({
+        _write_heartbeat({
             "cycle": cycle,
             "phase": "idle",
             "run_id": run_id,

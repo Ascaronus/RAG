@@ -210,6 +210,8 @@ Total across services — 2.7 CPU and ~10.5 GiB RAM. These are default values in
 
 **Vector store backend:** the default is `rag-qdrant`. For weak hardware or single-container deploys the stack can run on a plain SQLite file instead — `RAG_VECTOR_BACKEND=sqlite` with `RAG_VECTOR_SQLITE_PATH=/data/rag.sqlite` (one shared `/data` volume between indexer and api): dense search becomes brute-force cosine and the lexical channel runs on SQLite FTS5, with no extra service. `docker-compose.yml` carries the commented switch; the limitations are documented in [`docs/AGENTS.md`](docs/AGENTS.md).
 
+**Distributed indexing:** the indexer can run as several replicas on one shared `/repos` volume — `RAG_DISTRIBUTED=1` makes each replica claim a disjoint subset of sources (file claims with a TTL) and keep its own `state.<id>.json`, while `/status` merges the freshness of all workers; details in [`docs/AGENTS.md`](docs/AGENTS.md).
+
 ## Repository structure
 
 A single Python package `rag/`: all services share one codebase, Docker images are built from the repository root.

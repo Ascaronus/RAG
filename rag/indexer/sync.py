@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from rag import events
 from rag.chunking import CHUNKER_VERSION, indexable
+from rag.indexer import claims, settings
 from rag.indexer.dedup import content_fingerprint, find_original
 from rag.indexer.gitops import git, sync_repo
 from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep_orphans
@@ -96,6 +97,24 @@ def _journal_progress(phase: str, processed: int, added: int, updated: int,
         "errors": errors,
         "total": total,
     })
+
+
+def _distrib_claim(key: str) -> bool:
+    """Distributed-mode gate (plan item 46): may this worker process ``key``?
+
+    Always True when DISTRIBUTED_ENABLED is off (the single-worker behaviour
+    is untouched). Otherwise acquires the claim via ``claims.try_claim``; a
+    claim held by another worker skips the source in this cycle (logged as
+    ``[distrib] skip``). Claim IO never raises: a failure inside claims.py
+    means "skip this source", not a broken cycle.
+    """
+    if not settings.DISTRIBUTED_ENABLED:
+        return True
+    if claims.try_claim(key, settings.WORKER_ID, settings.CLAIM_TTL_SEC):
+        return True
+    owner = claims.claim_owner(key) or "?"
+    print(f"[distrib] skip {key}: claimed by {owner}", flush=True)
+    return False
 
 
 def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
@@ -411,6 +430,10 @@ def sync_external(model: "TextEmbedding", state: dict):
     """External sources from the registry; without env creds create_source returns None."""
     from rag import control
     enabled = []
+    # keys claimed by another replica this cycle: they are NOT "disabled"
+    # sources, their state entries must survive the pop sweep below
+    claim_skipped: set[str] = set()
+    claimed: list[str] = []
     for name in source_names():
         if control.is_paused():
             print("[control] indexing paused mid-cycle: stopping at a saved batch boundary", flush=True)
@@ -422,6 +445,12 @@ def sync_external(model: "TextEmbedding", state: dict):
             continue
         if src is None:
             continue  # gate: no creds — no source
+        key = f"{src.name}:{src.slug}"
+        if not _distrib_claim(key):
+            claim_skipped.add(key)
+            continue
+        if settings.DISTRIBUTED_ENABLED:
+            claimed.append(key)
         enabled.append(src)
         try:
             sync_source_index(model, state, src)
@@ -430,14 +459,19 @@ def sync_external(model: "TextEmbedding", state: dict):
             save_state(state)
             _journal_error("cycle", e, source=f"{src.name}:{src.slug}")
             print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
+    if settings.DISTRIBUTED_ENABLED and claimed:
+        claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
     # sources that were disabled (env removed): we clean their points from the index
     active = {f"{s.name}:{s.slug}" for s in enabled}
-    for key in [k for k in list(state) if ":" in k and k not in active]:
+    for key in [k for k in list(state)
+                if ":" in k and k not in active and k not in claim_skipped]:
         try:
             name, slug = key.split(":", 1)
             sweep_orphans(slug, set(), name)
             state.pop(key, None)
             save_state(state)
+            if settings.DISTRIBUTED_ENABLED:
+                claims.release(key, settings.WORKER_ID)
         except Exception as e:
             print(f"[{key}] drop error: {e}", flush=True)
 
@@ -455,10 +489,15 @@ def sync_all(model: "TextEmbedding", state: dict):
         return
     handled = _consume_trigger(model, state)
     if not handled:
+        claimed: list[str] = []
         for slug in RAG_REPOS:
             if control.is_paused():
                 print("[control] indexing paused mid-cycle: stopping at a saved batch boundary", flush=True)
                 return
+            if not _distrib_claim(slug):
+                continue
+            if settings.DISTRIBUTED_ENABLED:
+                claimed.append(slug)
             try:
                 sync_repo_index(model, state, slug)
             except Exception as e:
@@ -466,6 +505,9 @@ def sync_all(model: "TextEmbedding", state: dict):
                 save_state(state)
                 _journal_error("cycle", e, source=slug)
                 print(f"[{slug}] cycle error: {e}", flush=True)
+        if settings.DISTRIBUTED_ENABLED and claimed:
+            # keep the claims of the sources processed this cycle alive
+            claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
         sync_external(model, state)
     # repos removed from RAG_REPOS: we clean their points from the index
     for slug in [s for s in list(state) if ":" not in s and s not in RAG_REPOS]:
@@ -473,6 +515,8 @@ def sync_all(model: "TextEmbedding", state: dict):
             sweep_orphans(slug, set())
             state.pop(slug, None)
             save_state(state)
+            if settings.DISTRIBUTED_ENABLED:
+                claims.release(slug, settings.WORKER_ID)
         except Exception as e:
             print(f"[{slug}] drop error: {e}", flush=True)
     try:
