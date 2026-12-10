@@ -36,6 +36,17 @@ REPOS_DIR = Path(os.environ.get("RAG_REPOS_DIR", "/repos"))
 # Kill switch for the rare corpus that legitimately carries copies.
 DEDUP_ENABLED = os.environ.get("RAG_DEDUP", "1").strip().lower() not in ("0", "false", "no", "")
 
+# Optional external OCR endpoint (plan item 33, TB-58): a scanned PDF whose
+# extracted text is too short is posted to OCR_URL as multipart/form-data.
+# Off by default: an empty URL keeps the historical extractor behaviour
+# byte-for-byte (see rag.indexer.extractors.pdf / .ocr).
+OCR_URL = os.environ.get("RAG_OCR_URL", "")
+# Optional Bearer token for the endpoint; sent only as a request header and
+# never written into log or error texts.
+OCR_API_KEY = os.environ.get("RAG_OCR_API_KEY", "")
+# Per-request timeout in seconds for the OCR call.
+OCR_TIMEOUT_SEC = int(os.environ.get("RAG_OCR_TIMEOUT", "30"))
+
 # Recreating the collection on a dimension mismatch — only with explicit consent.
 ALLOW_RECREATE = os.environ.get("RAG_ALLOW_RECREATE", "").strip().lower() in ("1", "true", "yes")
 
