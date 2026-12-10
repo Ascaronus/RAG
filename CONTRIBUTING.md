@@ -18,7 +18,7 @@
 - Формат коммитов — [Conventional Commits](https://www.conventionalcommits.org/):
   `feat(scope): ...`, `fix(scope): ...`, `docs(scope): ...`, `test(scope): ...`.
 - Один PR — одна логическая задача.
-- Все тесты должны проходить: `python -m pytest tests -o addopts="" -q`.
+- Все тесты должны проходить: `python -m pytest tests/`.
 - Не добавляйте секреты, токены и реальные пути инфраструктуры в код, документы и
   примеры конфигурации. Для примеров используйте плейсхолдеры (`example.com`,
   `your-org/repo`).
@@ -31,15 +31,31 @@ cd RAG
 python -m venv .venv
 .venv\Scripts\activate        # Windows; Linux/macOS: source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest tests -o addopts="" -q
+python -m pytest tests/
 ```
 
 Стек поднимается через `docker compose up -d --build` (нужен Docker).
 Конфигурация — через `.env` (см. `.env.example`).
 
+## Структура репозитория
+
+- `rag/` — единый Python-пакет: сервисы `api/` (HTTP API: `/search`, `/status`,
+  `/health`, `/metrics`), `indexer/` (инкрементальная индексация, коннекторы
+  источников `sources/`, экстракторы документов `extractors/`), `mcp/`
+  (MCP-сервер — тонкий прокси к API), `web/` (бэкенд веб-панели); общие модули
+  (`lexical.py`, `chunking.py`, `store.py`, `sqlite_store.py`, `tuning.py` и т.д.).
+- `tests/` — тесты pytest (запускаются из корня репозитория).
+- `bench/` — бенчмарки индексации и поиска (режим `--fake` работает без живого стенда).
+- `eval/` — харнесс оценки качества retrieval; golden set приватный, в git не коммитится.
+- `sdk/` — клиентские SDK: `python/` и `typescript/`.
+- `deploy/` — k8s Helm-чарт (`k8s/`) и дашборд Grafana (`grafana/`).
+- `docs/` — документация: `AGENTS.md`, `FAQ.md`, `integrations.md`.
+- `docker/` — Dockerfiles сервисов и закреплённые requirements; `scripts/` —
+  установочные скрипты и упаковка (tar/deb).
+
 ## Сообщения о проблемах
 
-Используйте шаблоны Issue: «Ошибка» — для багов, «Предложение» — для новых функций.
+Используйте шаблоны Issue: «Bug report» — для багов, «Feature request» — для новых функций.
 Описывайте шаги воспроизведения и ожидаемое поведение; при возможности прикладывайте
 фрагменты логов (без секретов).
 

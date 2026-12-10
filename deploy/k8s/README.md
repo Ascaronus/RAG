@@ -26,7 +26,7 @@ helm install rag ./deploy/k8s \
 | Значение | По умолчанию | Назначение |
 | --- | --- | --- |
 | `imageRegistry` | `ghcr.io/ascaronus` | registry образов сервисов |
-| `imageTag` | версия chart'а | тег образов |
+| `imageTag` | версия `appVersion` из `Chart.yaml` | тег образов |
 | `qdrant.image` | `qdrant/qdrant:v1.16.0` | образ Qdrant |
 | `qdrant.persistence.size` | `8Gi` | PVC под данные Qdrant |
 | `indexer.replicas` | `1` | больше 1 безопасно только с distributed indexing |
@@ -61,8 +61,14 @@ Qdrant — единственный поддерживаемый режим).
 
 ## Что не перенесено из compose
 
-- **Reranker-веса** (`./rerank-model`): stage-2 выключен по умолчанию, для
-  включения добавьте PVC/init-контейнер с весами и смонтируйте в `/rerank-model`.
+- **Reranker-веса**: stage-2 выключен по умолчанию (`RAG_RERANK=none`). В
+  отличие от compose (там каталог `./rerank-model` монтируется в
+  `/app/rerank-model`), в образе `rag-api` веса скачиваются на этапе сборки из
+  закреплённого HF-репозитория в `/app/rerank-model`, поэтому для включения
+  достаточно задать `config.extra.RAG_RERANK=blend` (или `ce`). Свой
+  PVC/init-контейнер с весами нужен только если вы управляете весами сами:
+  смонтируйте каталог с `tokenizer.json` + `model.onnx` в `/app/rerank-model`
+  и задайте `RERANK_MODEL_DIR`.
 - **Управление контейнерами** (`/var/run/docker.sock`): выключено
   (`web.dockerSocket: false`) — это root-эквивалентный доступ к узлу.
 - **Привязка портов к loopback/Tailscale**: в кластере всё ClusterIP;

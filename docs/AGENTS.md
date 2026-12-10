@@ -23,7 +23,7 @@
 
 | Инструмент | Параметры | Что делает |
 |---|---|---|
-| `search_code` | `query`, `repo=""`, `source=""`, `limit=3`, `max_tokens=2048`, `hybrid=false` | поиск по индексу, `limit` ограничена 1..20 |
+| `search_code` | `query`, `repo=""`, `source=""`, `kb=""`, `limit=3`, `max_tokens=2048`, `hybrid=false` | поиск по индексу, `limit` ограничена 1..20 |
 | `list_repos` | — | что проиндексировано и сколько чанков |
 
 
@@ -33,10 +33,12 @@
    которого нет в индексе.
 2. `search_code` с коротким конкретным запросом (3–8 слов), а не одной длинной фразой.
 3. Если поиск дал мимо — **переформулировать** запрос (синонимы, другой язык), а не
-   поднимать `limit`. Пустой ответ приходит текстом `Ничего не найдено.`
+   поднимать `limit`. Пустой ответ приходит текстом `Nothing found. Sources scanned:
+   dense=…, lexical=…` (с числом хитов обоих каналов).
 
-Через MCP доступны фильтры `repo` и `source` — сервер сам складывает их во вложенный
-объект `filters`. Остальные (`path_prefix`, `kind`) — только через HTTP API (см. п. 4).
+Через MCP доступны фильтры `repo`, `source` и `kb` — сервер сам складывает их во
+вложенный объект `filters`. Остальные (`path_prefix`, `kind`, `max_tokens`) — только
+через HTTP API (см. п. 4).
 
 ## 3. Что индексировано
 
@@ -48,6 +50,7 @@
 | `git` | рабочие репозитории GitHub | `your-org/qa-automation`, `your-org/app` | путь файла в репозитории |
 | `gitlab` | проекты GitLab | хост GitLab | `project/путь-файла` (project — slug вида `group%2Frepo`) |
 | `youtrack` | задачи трекера | хост трекера | id задачи (`SHORTNAME-NN`) |
+| `youtrack-att` | вложения задач YouTrack (PDF/Office-документы) | хост трекера | `<id задачи>/<id вложения>` |
 | `jira` | задачи Jira | хост Jira | ключ задачи (`SHORTNAME-NN`) |
 | `kiwi` | тест-кейсы TCMS | хост TCMS | id тест-кейса |
 | `confluence` | страницы Confluence | хост Confluence | id страницы |
@@ -60,7 +63,8 @@
 ## 4. Фильтры и главная ловушка
 
 HTTP `POST /search` принимает `filters`: `repo`, `source`, `path_prefix`,
-`kind`, `kb`, `max_tokens` (все значения — строка или список строк):
+`kind`, `kb`, `max_tokens` (`repo`/`source`/`kind`/`kb`/`path_prefix` — строка
+или список строк, `max_tokens` — целое число):
 
 ```json
 {"query": "password reset", "top_k": 5, "filters": {"source": "youtrack"}}
@@ -111,10 +115,12 @@ python -m rag.indexer.backfill [--dry-run]
 
 ## 5. Гибридный режим и настройка качества
 
-По умолчанию работает **гибрид** (`RAG_LEX_DEFAULT=1`); `hybrid: false` в запросе
-возвращает чистый dense. Lexical-канал — BM25 поверх отдельной sparse-коллекции
-`code_lex`, дальше взвешенный RRF с отдельными `k` для dense- и lex-рангов и
-бонус за совпадение терминов запроса с путём/заголовком карточки.
+В штатной конфигурации стенда работает **гибрид** (`RAG_LEX_DEFAULT=1` в
+`.env.example`; дефолт в коде — `0`, то есть dense как базовый режим, гибрид
+по явному запросу). `hybrid: false` в запросе всегда возвращает чистый dense.
+Lexical-канал — BM25 поверх отдельной sparse-коллекции `code_lex`, дальше
+взвешенный RRF с отдельными `k` для dense- и lex-рангов и бонус за совпадение
+терминов запроса с путём/заголовком карточки.
 
 Ранжер подобран свипом по размеченному набору запросов (на тот момент свипа — 48
 кейсов; набор с тех пор вырос до 172, см. `eval/README.md`; харнес `eval/gs_eval.py`,
@@ -381,9 +387,9 @@ RRF-слияния и до ранжера stage-2 каждый hit с `source=gi
 `path_bonus`, `path_bonus_cap`, `graph_bonus`) по golden set:
 
 - `python -m rag.tuning --golden eval/golden-set.json --out tuning.json` —
-  перебор сетки (кап 512 комбинаций, сужается через overrides), метрики
-  recall@k и MRR (семантика как в `eval/gs_eval.py`), отчёт с лучшей
-  конфигурацией и топ-5.
+  перебор сетки (кап 1024 комбинации по умолчанию, флаг `--max-grid`; сужается
+  через overrides), метрики recall@k и MRR (семантика как в `eval/gs_eval.py`),
+  отчёт с лучшей конфигурацией и топ-5.
 - По умолчанию search_fn — детерминированный фейк (CLI прогоняется без
   стенда); для реального прогона — hook `--search-module module:attr`.
 - Результат оператор применяет сам через существующие env-переменные
@@ -410,16 +416,18 @@ In-process integration-покрытие API — `tests/test_e2e_smoke.py` (бе�
 ## 6. Как ссылаться на находки
 
 HTTP `POST /search` отдаёт `{"query", "results", "tokens", "budget", "hybrid",
-"dense_hits", "lexical_hits", "merged", "request_id"}`, где `hybrid` — сработал ли lexical-канал
+"dense_hits", "lexical_hits", "merged", "request_id"}` (плюс служебные `junk_dropped`,
+`hydrated`, `rerank`), где `hybrid` — сработал ли lexical-канал
 (`false`, если режим выключен или `code_lex` недоступна), а `request_id` связывает ответ
 с журналом событий и серверным логом (сообщайте его оператору при инцидентах). Если на
 сервере включено словарное расширение запросов (`RAG_QUERY_EXPANSION`) и словарь сработал,
 в ответе появляется аддитивное поле `expanded` — список применённых записей словаря
 (`"ключ -> варианты"`); сам `query` при этом остаётся исходным. Каждый hit:
-`rank`, `id`, `score`, `rrf`, `dense_rank`, `lex_rank`, `lex_score`, `boost`,
+`rank`, `id`, `score`, `rrf`, `dense_rank`, `lex_rank`, `lex_score`,
 `path`, `repo`,
-`chunk`, `source`, `kind`, `title`, `text`, `commit`, `url`, `tokens` и `truncated`
-(присутствует, только если текст обрезан). В ответе пользователю называйте
+`chunk`, `source`, `kind`, `title`, `text`, `commit`, `url`, `tokens` и условные
+`boost` (только если коэффициент ≠ 1.0), `truncated` (только если текст обрезан)
+и `rerank` (когда включён ранжер stage-2). В ответе пользователю называйте
 `repo`/`path` и номер чанка — это проверяемый адрес; `url` ведёт в исходную систему.
 
 Чанк — 96 токенов, а окно эмбеддинга модели — 128 токенов: текст фрагмента мог быть

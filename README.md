@@ -116,8 +116,8 @@ Faster via the install script (see [Installation](#installation-scripts-and-pack
 |---|---|---|
 | Linux | [`scripts/install.sh`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.sh) | checks Docker, creates `.env` with generated secrets, builds and brings up the stack |
 | Windows | [`scripts/install.ps1`](https://github.com/Ascaronus/RAG/blob/main/scripts/install.ps1) | the same for PowerShell + Docker Desktop |
-| tar package | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | stack archive for transfer to another server; installed by the same `install.sh`. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag-0.5.0c-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag-0.5.0c-linux.tar.gz) |
-| deb package | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` for Ubuntu/Debian. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag_0.5.0c_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.5.0c/rag_0.5.0c_all.deb) |
+| tar package | [`scripts/package.sh --format tar`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | stack archive for transfer to another server; installed by the same `install.sh`. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag-0.6.0-linux.tar.gz`](https://github.com/Ascaronus/RAG/releases/download/v0.6.0/rag-0.6.0-linux.tar.gz) |
+| deb package | [`scripts/package.sh --format deb`](https://github.com/Ascaronus/RAG/blob/main/scripts/package.sh) | `.deb` for Ubuntu/Debian. Ready package — in [releases](https://github.com/Ascaronus/RAG/releases): [`rag_0.6.0_all.deb`](https://github.com/Ascaronus/RAG/releases/download/v0.6.0/rag_0.6.0_all.deb) |
 | Kubernetes | [`deploy/k8s/`](https://github.com/Ascaronus/RAG/blob/main/deploy/k8s) | Helm chart: the full stack in a k8s cluster; service images are published to GHCR on every tag |
 
 **Ready packages** for each version are attached to the repository's [releases](https://github.com/Ascaronus/RAG/releases) (built from tags: `rag-<version>-linux.tar.gz` and `rag_<version>_all.deb`) — they can be installed without building from source:
@@ -223,13 +223,17 @@ A single Python package `rag/`: all services share one codebase, Docker images a
 ```
 rag/
   config.py qdrant.py lexical.py secrets.py chunking.py  # shared modules (one copy)
+  store.py sqlite_store.py  # VectorStore facade + Qdrant/SQLite backends
+  graph.py kb.py tuning.py  # link graph bonus, knowledge bases, offline tuning
   api/         # HTTP API for search/status (FastAPI)
   indexer/     # incremental indexer + sources/ (git/GitLab/YouTrack/Jira/Kiwi/Confluence/logs/web)
   mcp/         # MCP server (thin proxy to the API)
   web/         # web panel backend (auth, control, aggregation) — API-only
 docker/        # service Dockerfiles + pinned requirements
 scripts/       # install scripts and packaging (tar/deb)
-tests/         # pytest: chunking, secrets, lexical/RRF, filters, budget, HTTP contract
+tests/         # pytest: unit, e2e smoke over a fake store, live tests under -m live
+bench/         # indexing/search benchmarks (dependency-free --fake mode)
+sdk/           # ready clients: Python (no dependencies) and TypeScript
 eval/          # golden set and search quality measurements
 deploy/        # k8s Helm chart and Grafana dashboard
 docs/          # documentation: agents, FAQ, integrations
@@ -270,7 +274,7 @@ All settings are in `.env`; the full set with comments is in [`.env.example`](.e
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `EMBED_MODEL` / `EMBED_DIM` | `paraphrase-multilingual-MiniLM-L12-v2` / 384 | embedding model (ru/en/sr, CPU) |
+| `EMBED_MODEL` / `EMBED_DIM` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` / 384 | embedding model (ru/en/sr, CPU) |
 | `RAG_CHUNK_TOKENS` | 96 | chunk size in tokens (model window is 128, hence 96) |
 
 ## Sources
@@ -282,6 +286,7 @@ Built-in connectors (the list is not fixed — see [Custom sources](#custom-sour
 | git | repositories from `RAG_REPOS` | GitHub Contents API, clone into that `rag-repos` |
 | GitLab | projects from `GITLAB_PROJECTS` | REST, token `GITLAB_TOKEN` (`rag/indexer/sources/gitlab.py`) |
 | YouTrack | issues of project `YOUTRACK_PROJECT` (or filter `YOUTRACK_QUERY`) | REST, Bearer token (`rag/indexer/sources/youtrack.py`) |
+| YouTrack attachments | PDF/Office files attached to issues (`RAG_YT_ATTACHMENTS=1`) | download + local extractors (`rag/indexer/sources/youtrack_att.py`) |
 | Jira | issues matching `JIRA_JQL` (or projects `JIRA_PROJECTS`) | REST, Bearer token `JIRA_TOKEN` (`rag/indexer/sources/jira.py`) |
 | Kiwi TCMS | QA test cases | JSON-RPC 2.0 (`rag/indexer/sources/kiwi.py`) |
 | Confluence | pages of `CONFLUENCE_SPACES` (or CQL `CONFLUENCE_CQL`) | REST, Bearer token `CONFLUENCE_TOKEN` (`rag/indexer/sources/confluence.py`) |
@@ -422,7 +427,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-Tests cover pure logic: chunking and embedding window, secrets stripping, lexical channel (RRF, path bonus), request filters, token budget, HTTP contract — without Qdrant and the model. Integration with a live Qdrant and quality measurements — in `eval/` (`eval/gs_eval.py`: recall@1/3/5, MRR, misses; methodology — in [`eval/README.md`](eval/README.md)).
+Tests cover pure logic: chunking and embedding window, secrets stripping, lexical channel (RRF, path bonus), request filters, token budget, HTTP contract, knowledge bases, the SQLite backend, the link graph and distributed indexing — without Qdrant and the model (530 tests in 38 files). On top of that, end-to-end smoke tests run the real FastAPI stack (auth, filters, RRF, budget, journaling) against a fake store (`tests/test_e2e_smoke.py`). Tests against a deployed instance live under the `live` marker: `pytest -m live` (opt-in via `RAG_LIVE_BASE_URL`, skipped otherwise). Indexing/search benchmarks — in `bench/` (run anywhere in `--fake` mode). Quality measurements against a live Qdrant — in `eval/` (`eval/gs_eval.py`: recall@1/3/5, MRR, misses; methodology — in [`eval/README.md`](eval/README.md)).
 
 History of accepted decisions and development plan — in [`CHANGE-PLAN.md`](CHANGE-PLAN.md).
 

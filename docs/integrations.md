@@ -21,7 +21,7 @@ RAG — **retrieval-only**: внутри нет LLM, только поиск п�
 
 Все вызовы API — с заголовком `x-api-key` (ключ живёт на сервере, в браузер
 никогда не уходит). Ответ поиска: массив `results`, у каждого хита — `text`,
-`path`, `repo`, `title`, `url`, `score`, `rank`, `source`, `kind`, `token_count`.
+`path`, `repo`, `title`, `url`, `score`, `rank`, `source`, `kind`, `tokens`.
 
 ## Быстрый старт (Python SDK)
 
@@ -160,6 +160,7 @@ MCP-сервер RAG (`rag-mcp`, порт 8081, streamable HTTP `/mcp`) пред
 {
   "mcpServers": {
     "rag": {
+      "type": "streamable-http",
       "url": "http://127.0.0.1:8081/mcp"
     }
   }
