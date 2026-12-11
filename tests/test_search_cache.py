@@ -70,7 +70,7 @@ def test_cache_key_covers_all_request_fields():
 # ---------------- run_search integration ----------------
 
 def _fake_run(calls):
-    def fake_run(req, request_id, channel):
+    def fake_run(req, request_id, channel, principal=None):
         calls.append(req.query)
         return {"query": req.query, "results": [{"rank": 1, "text": "t"}],
                 "tokens": 42, "budget": 2048, "hybrid": False}
@@ -115,7 +115,7 @@ def test_run_search_errors_not_cached(tmp_path, monkeypatch):
     monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path)
     calls = []
 
-    def failing_run(req, request_id, channel):
+    def failing_run(req, request_id, channel, principal=None):
         calls.append(req.query)
         from fastapi import HTTPException
         raise HTTPException(status_code=500, detail="boom")

@@ -23,7 +23,8 @@ client, embedding model, reranker) in ``rag.api.deps``. Started with
 """
 from fastapi import FastAPI
 
-from rag import __version__
+from rag import __version__, events
+from rag.api import deps
 from rag.api.routes import health, metrics, search, status
 
 app = FastAPI(title="RAG API", version=__version__)
@@ -31,3 +32,29 @@ app.include_router(health.router)
 app.include_router(status.router)
 app.include_router(search.router)
 app.include_router(metrics.router)
+
+
+@app.on_event("startup")
+def _warn_unscoped_keys():
+    """Journal a startup warning for unscoped (full-access) API keys.
+
+    TB-59 phase 1 key lifecycle (confirmed by the owner 2026-12-11): legacy
+    keys without scopes keep working (backward compatibility) but are marked
+    -- the journal carries the warning here, /status lists the names. Only
+    names (env keys resolve to irreversible fingerprints) ever reach the log;
+    secrets stay in the store.
+    """
+    unscoped = [p.name for p in deps.ACL_STORE.unscoped_principals()]
+    if not unscoped:
+        return
+    message = ("unscoped API keys have full access to the whole index: "
+               + ", ".join(unscoped))
+    print(f"[acl] warning: {message}", flush=True)
+    events.append_event("api", {
+        "type": "acl_warning",
+        "component": "api",
+        "operation": "startup",
+        "source": None,
+        "message": message,
+        "request_id": None,
+    })

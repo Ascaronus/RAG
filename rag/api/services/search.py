@@ -41,6 +41,7 @@ from collections import OrderedDict
 from fastapi import HTTPException
 
 from rag import config, control, events, lexical
+from rag.acl import ScopeError
 from rag.api import deps, settings
 from rag.api.services import budget as budget_svc
 from rag.api.services import filters as filters_svc
@@ -69,13 +70,21 @@ _cache: "OrderedDict[tuple, tuple[float, dict]]" = OrderedDict()
 _cache_lock = threading.Lock()
 
 
-def _cache_key(req) -> tuple:
+def _cache_key(req, principal=None) -> tuple:
     return (
         req.query,
         req.top_k,
         req.max_tokens,
         json.dumps(req.filters or {}, sort_keys=True, ensure_ascii=False),
         req.hybrid,
+        # TB-59 phase 1: the scope is per-principal -- a cached result must
+        # never be served to a key with a different scope (a full-access key
+        # caching "q" and a scoped key reading it back would be a leak). The
+        # full scope signature goes in, not just the name: two principals
+        # sharing a name with different scopes get different entries, and
+        # identical name+scope means identical visibility anyway, so a name
+        # collision can never leak across principals.
+        principal.scope_signature() if principal is not None else "",
     )
 
 
@@ -233,13 +242,13 @@ def _journal_error(component: str, operation: str, message: str,
     })
 
 
-def run_search(req, channel: str = "api") -> dict:
+def run_search(req, channel: str = "api", principal=None) -> dict:
     """Journal wrapper: one search event per call, whatever the outcome."""
     request_id = uuid.uuid4().hex[:12]
     started = time.monotonic()
     cache_ttl = settings.SEARCH_CACHE_TTL
     if cache_ttl > 0:
-        key = _cache_key(req)
+        key = _cache_key(req, principal)
         cached = cache_get(key, cache_ttl)
         if cached is not None:
             cached["request_id"] = request_id
@@ -247,7 +256,12 @@ def run_search(req, channel: str = "api") -> dict:
                             True, None, cached_hit=True)
             return cached
     try:
-        result = _run_search(req, request_id, channel)
+        result = _run_search(req, request_id, channel, principal)
+    except ScopeError as e:
+        # TB-59 phase 1: an explicit out-of-scope filter is a 403 (the owner
+        # rejected the silent empty result); journaled like any other failure
+        _journal_search(request_id, channel, req, _ms(started), None, False, str(e))
+        raise HTTPException(status_code=403, detail=str(e))
     except HTTPException as e:
         _journal_search(request_id, channel, req, _ms(started), None, False, str(e.detail))
         raise
@@ -266,7 +280,7 @@ def run_search(req, channel: str = "api") -> dict:
     return result
 
 
-def _run_search(req, request_id: str, channel: str) -> dict:
+def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="query is empty")
     # filter validation before any embedding (TB-63 history filters)
@@ -291,7 +305,7 @@ def _run_search(req, request_id: str, channel: str) -> dict:
         search_text, expanded_applied = expand_query(req.query, True)
     top_k = max(1, min(req.top_k, 20))
     budget = min(req.max_tokens or config.MAX_CONTEXT_TOKENS, config.MAX_CONTEXT_TOKENS)
-    flt = filters_svc.build_filter(req.filters, settings.RAG_REPOS)
+    flt = filters_svc.build_filter(req.filters, settings.RAG_REPOS, principal)
 
     # 1) dense channel: cosine over MiniLM (model window 128 tokens, see probes/)
     embed_started = time.monotonic()
