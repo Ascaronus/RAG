@@ -122,9 +122,11 @@ services:
       # control plane (TB-55): reads the panel's reranker toggle (read-only;
       # the web service is the only writer of the control files)
       - rag-control:/control:ro
-      # stage-2 reranker weights (TB-50): host directory, not in git; the stage
-      # is off unless RAG_RERANK is set (see .env.example / rag/api/services/rerank.py)
-      - ./rerank-model:/app/rerank-model:ro
+      # stage-2 reranker (TB-50): weights are baked into the image at build time
+      # (docker/api.Dockerfile downloads the pinned HF model into /app/rerank-model);
+      # a host bind mount would shadow them and diverge from the GHCR image. The
+      # stage stays off unless RAG_RERANK is set. Custom weights: point
+      # RERANK_MODEL_DIR at your own mount.
     networks: [tamir-rag-net]
     depends_on:
       qdrant:
