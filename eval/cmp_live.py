@@ -79,7 +79,7 @@ def main():
             continue
         if lv_rank and not off_rank:
             only_live.append(c["id"])
-        if off_rank and not off_rank:
+        if off_rank and not lv_rank:
             only_off.append(c["id"])
         lines.append(f"== {c['id']} {q}")
         lines.append(f"   live: n={len(lv)} dense_hits={res.get('dense_hits')} "

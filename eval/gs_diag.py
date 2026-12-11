@@ -18,7 +18,9 @@ Three bugs that were underestimating the metrics in an earlier version of the of
 
 Separately: the divergence of offline metrics from live metrics was explained not by the model, but by
 a stale copy of the golden set in the working directory. The set is defined by the
-`GS_SET` variable and is always checked by md5 against the reference before the run.
+`GS_SET` variable; there is no reference hash in the repository (the set is rebuilt
+per staging), so its md5 is printed in the report header for provenance - a fresh
+hash makes a stale copy of the set easy to spot.
 
 The steps mirror rag/api/services/search.py: dense pool -> lex pool -> by_id (dense order, then
 lex-only) -> rrf_scores(id lists, (k_dense,k_lex), (1.0, w_lex)) -> path_bonus
@@ -28,6 +30,7 @@ lex-only) -> rrf_scores(id lists, (k_dense,k_lex), (1.0, w_lex)) -> path_bonus
 Environment variables: GS_SET (path to the set), HYBRID=0 (pure dense), PT/ES
 (path token modes), DIAG_TOPK, DIAG_BUDGET, TUNE_CACHE (pool cache), DIAG_OUT.
 """
+import hashlib
 import json
 import os
 import sys
@@ -43,12 +46,16 @@ BUDGET = int(os.environ.get("DIAG_BUDGET", "6000"))
 MULT = int(os.environ.get("FETCH_MULT", os.environ.get("RAG_SEARCH_FETCH_MULT", "8")))
 FMIN = int(os.environ.get("FETCH_MIN", os.environ.get("RAG_SEARCH_FETCH_MIN", "64")))
 DEPTH = int(os.environ.get("TUNE_DEPTH", "0")) or min(max(TOPK * MULT, FMIN), 256)
-LEX_LIMIT = int(os.environ.get("LEX_LIMIT", os.environ.get("RAG_LEX_LIMIT", "128")))
+# Ranking defaults below mirror rag/api/settings.py (the API contract); a run
+# with no env set reproduces the API default configuration, not the staging
+# one (.env.example uses RAG_LEX_WEIGHT=2.0, RAG_LEX_LIMIT=128, RAG_PATH_BONUS=3.0,
+# RAG_PATH_BONUS_CAP=0, RAG_PATH_BONUS_MIN_TERMS=1 - pass those to match it).
+LEX_LIMIT = int(os.environ.get("LEX_LIMIT", os.environ.get("RAG_LEX_LIMIT", "30")))
 KD = int(os.environ.get("KD", os.environ.get("RAG_RRF_K_DENSE", "20")))
 KL = int(os.environ.get("KL", os.environ.get("RAG_RRF_K_LEX", "60")))
-WLEX = float(os.environ.get("WLEX", os.environ.get("RAG_LEX_WEIGHT", "2.0")))
-PB = float(os.environ.get("PB", os.environ.get("RAG_PATH_BONUS", "0.5")))
-PBCAP = float(os.environ.get("PBCAP", os.environ.get("RAG_PATH_BONUS_CAP", "2.0")))
+WLEX = float(os.environ.get("WLEX", os.environ.get("RAG_LEX_WEIGHT", "0.6")))
+PB = float(os.environ.get("PB", os.environ.get("RAG_PATH_BONUS", "0")))
+PBCAP = float(os.environ.get("PBCAP", os.environ.get("RAG_PATH_BONUS_CAP", "1.0")))
 PBMIN = int(os.environ.get("PBMIN", os.environ.get("RAG_PATH_BONUS_MIN_TERMS", "2")))
 PBT = os.environ.get("PBT", os.environ.get("RAG_PATH_BONUS_TITLE", "1")) != "0"
 # The live API after fixing backfills text of lex-only finds with one points/get
@@ -267,6 +274,7 @@ def finalize(window, topk, budget):
 def main():
     gs = json.load(open(SET_PATH, encoding="utf-8"))
     cases = gs["cases"] if isinstance(gs, dict) else gs
+    gs_md5 = hashlib.md5(open(SET_PATH, "rb").read()).hexdigest()
     h = Harness()
     lines = [
         f"{'HYBRID' if HYBRID else 'DENSE'} kd={KD} kl={KL} wlex={WLEX} pb={PB} cap={PBCAP} "
@@ -343,6 +351,7 @@ def main():
 
     n = len(cases)
     head = [
+        f"gs_set={SET_PATH} md5={gs_md5} cases={n}",
         f"cases={n} in_results={stats['hit']} below_topk_but_in_window={stats['in_dedupe_below']} "
         f"outside_dedupe_window={stats['out_of_dedupe']} not_in_pool={stats['nopool']}",
         " ".join(f"hit@{k}={rk[k]}" for k in sorted(rk)) + f" MRR={mrr/n:.3f}"
