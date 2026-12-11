@@ -15,4 +15,4 @@ Every service is started as a module: ``uvicorn rag.api.main:app``,
 ``python -m rag.indexer``, ``python -m rag.mcp``, ``uvicorn rag.web.main:app``.
 """
 
-__version__ = "0.9.0a"
+__version__ = "0.9.0a1"
