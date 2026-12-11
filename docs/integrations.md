@@ -1,3 +1,5 @@
+[← Документация](README.md)
+
 # Интеграции: Ollama, LM Studio, OpenAI-compatible API, MCP
 
 RAG — **retrieval-only**: внутри нет LLM, только поиск по проиндексированным

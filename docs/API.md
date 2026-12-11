@@ -1,0 +1,410 @@
+[← Документация](README.md)
+
+# REST API
+
+Справочник HTTP API сервиса RAG: эндпоинты, контракты запросов и ответов, коды ошибок.
+RAG — retrieval-only поисковый сервис: API отдаёт найденные фрагменты индекса, без
+генеративной модели. Источник истины — код в `rag/api/` (`main.py`, `routes/`,
+`schemas.py`, `auth.py`, `services/`).
+
+## Обзор
+
+- Базовый адрес: `http://127.0.0.1:8080`. Порт публикуется только на loopback
+  (`127.0.0.1:8080:8080` в [docker-compose.yml](../docker-compose.yml)); доступ с других
+  машин — через SSH-туннель или Tailscale, см. [QUICKSTART.md](QUICKSTART.md) и
+  [SECURITY.md](../SECURITY.md).
+- Аутентификация — заголовок `x-api-key`. Ключи задаются в `RAG_API_KEYS` (несколько
+  ключей через запятую; также принимается одиночный `RAG_API_KEY`). MCP-сервер
+  использует первый ключ из списка; веб-панель подставляет свой ключ только
+  сервер-side (см. [WEB-PANEL.md](WEB-PANEL.md)).
+- Единственное исключение — `GET /health`: работает без ключа (probes готовности).
+- Все эндпоинты, кроме `/health`, отвечают `401` без корректного ключа.
+- Каждый вызов `/search` привязан к `request_id` (поле ответа), который связывает
+  ответ, журнал событий и серверный лог.
+
+## Каталог эндпоинтов
+
+| Метод | Путь | Назначение | Аутентификация |
+|---|---|---|---|
+| `GET` | `/health` | Проверка готовности: доступность Qdrant и наличие lexical-канала | нет |
+| `POST` | `/search` | Поисковый эндпоинт: dense + опциональный lexical (hybrid) + реранкер, бюджет токенов | `x-api-key` |
+| `POST` | `/status` | Статистика коллекции, facets, lexical-канал, конфигурация поиска, freshness источников | `x-api-key` |
+| `GET` | `/metrics` | JSON-агрегация журнала событий: метрики запросов 1ч/24ч/7д + состояние индексатора | `x-api-key` |
+| `GET` | `/metrics/prometheus` | Те же числа в Prometheus text exposition format | `x-api-key` |
+
+Других роутеров в `rag/api/routes/` нет: `main.py` подключает ровно эти четыре
+роутера (`health`, `status`, `search`, `metrics`).
+
+## Аутентификация
+
+Проверка — `rag/api/auth.py::check_key`: значение заголовка `x-api-key` должно входить
+в множество ключей из `RAG_API_KEYS`/`RAG_API_KEY`.
+
+```
+curl -sS -H 'x-api-key: <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"query": "..."}' http://127.0.0.1:8080/search
+```
+
+- Нет ключа или ключ не совпадает → `401` с телом `{"detail": "invalid or missing x-api-key"}`.
+- Ключи-заглушки (`change-me`, `changeme` в любом регистре) отклоняются при чтении
+  настроек; если валидных ключей нет, приложение не стартует
+  (`RuntimeError: not_configured: set RAG_API_KEYS or RAG_API_KEY`).
+- Тексты ошибок Qdrant проходят через redaction: известные секреты (ключи API,
+  `QDRANT_API_KEY`) вырезаются из ответов (`rag/api/deps.py::redact`).
+
+## `POST /search`
+
+Поисковый конвейер (`rag/api/services/search.py`): dense-канал (cosine по MiniLM в
+коллекции `code`) + опциональный lexical-канал (BM25-sparse в `code_lex`) + слияние RRF,
+бонус графа связей, опциональный реранкер, затем фильтр junk-путей и бюджет контекста
+в реальных BPE-токенах.
+
+### Тело запроса
+
+Модель `SearchRequest` (`rag/api/schemas.py`):
+
+| Поле | Тип | По умолчанию | Назначение |
+|---|---|---|---|
+| `query` | `str` | — | Текстовый запрос. Пустая строка → `400` |
+| `top_k` | `int` | `3` | Число результатов; фактически зажимается в диапазон 1..20 |
+| `max_tokens` | `int \| null` | `null` | Бюджет токенов ответа; не может превышать `RAG_MAX_CONTEXT_TOKENS` (значение больше — молча урезается) |
+| `filters` | `dict \| null` | `null` | Вложенный объект фильтров (см. ниже) |
+| `hybrid` | `bool \| null` | `null` | `null` — режим по умолчанию из `RAG_LEX_DEFAULT` (по умолчанию выключен); `true` — подключить lexical-канал |
+
+Необязательный заголовок `X-RAG-Channel` (`mcp` | `web` | `api`): помечает, откуда пришёл
+запрос; значение нормализуется (нижний регистр, не длиннее 16 символов) и пишется в
+журнал событий. Неаутентифицированная метка — на авторизацию не влияет.
+
+### Фильтры
+
+Фильтры передаются только внутри вложенного объекта `filters` (поля верхнего уровня
+модель `SearchRequest` отбрасывает). Поддерживаемые ключи — `rag/api/services/filters.py`:
+
+| Ключ | Тип | Назначение |
+|---|---|---|
+| `repo` | строка или список строк | Фильтр по репозиторию. Явный `repo` — жёсткий: внешние источники (YouTrack, Kiwi и т. п.) выпадają |
+| `source` | строка или список строк | Источник: `git`, `gitlab`, `youtrack`, `youtrack-att`, `jira`, `confluence`, `kiwi`, `logs`, `web` |
+| `kb` | строка или список строк | База знаний из `RAG_KB_MAP` (строится индексатором) |
+| `kind` | строка или список строк | Тип точки (`code` и др.) |
+| `path_prefix` | строка | Префикс пути (полнотекстовое совпадение по payload-полю `path`) |
+| `max_tokens` | число | Ограничение `token_count` точки (`range lte`) |
+
+Главная ловушка фильтров (allow-list `RAG_REPOS`, `kb`, вложенность `filters`) подробно
+разобрана в [AGENTS.md](AGENTS.md#4-фильтры-и-главная-ловушка) — не дублируется здесь.
+
+### Режимы dense/hybrid
+
+- По умолчанию (`hybrid: null`, `RAG_LEX_DEFAULT=0`) работает только dense-канал.
+- `hybrid: true` подключает BM25-канал по коллекции `code_lex`, если коллекция
+  доступна и её sparse-конфигурация совпадает с ожидаемой (`modifier: "idf"`); иначе
+  канал молча отключается и ответ приходит с `hybrid: false`.
+- Слияние — RRF с отдельными константами на канал (`RAG_RRF_K_DENSE`, `RAG_RRF_K_LEX`)
+  и весом lexical-канала (`RAG_LEX_WEIGHT`, по умолчанию 0.6).
+
+### Бюджет токенов
+
+Бюджет считается точным токенайзером tiktoken `o200k_base` (переменная `RAG_TOKENIZER`),
+тот же, что у чанкера индексатора. По умолчанию — `RAG_MAX_CONTEXT_TOKENS=2048`
+(см. [CONFIGURATION.md](CONFIGURATION.md)). Правила (`rag/api/services/budget.py`):
+
+- кандидаты просматриваются в порядке ранжирования после дедупликации
+  «один чанк на документ» (`repo|path`);
+- чанк, который не помещается в бюджет, пропускается (могут помещаться следующие,
+  более короткие);
+- если первый чанк не влезает целиком, берётся его токенный префикс, результат
+  помечается `"truncated": true`.
+
+### Пример запроса
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/search \
+  -H 'x-api-key: <API_KEY>' \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "query": "как устроен control plane",
+        "top_k": 3,
+        "filters": {"source": "git", "kb": "default"}
+      }'
+```
+
+Тот же запрос с гибридным режимом и лимитом бюджета:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/search \
+  -H 'x-api-key: <API_KEY>' \
+  -H 'Content-Type: application/json' \
+  -d '{"query": "pbkdf2_sha256", "top_k": 5, "max_tokens": 1024, "hybrid": true}'
+```
+
+### Пример ответа
+
+Dense-only режим (поля `lex_rank`/`lex_score` — `null`, пока lexical-канал не
+использовался; `boost` появляется только при включённом `RAG_PATH_BONUS`,
+`rerank` — только при включённом реранкере):
+
+```json
+{
+  "query": "как устроен control plane",
+  "results": [
+    {
+      "rank": 1,
+      "id": "<POINT_ID>",
+      "score": 0.62,
+      "rrf": 0.016129,
+      "dense_rank": 1,
+      "lex_rank": null,
+      "lex_score": null,
+      "path": "rag/control.py",
+      "repo": "example-org/RAG",
+      "chunk": 0,
+      "source": "git",
+      "kind": "code",
+      "title": "control.py",
+      "text": "<фрагмент индекса>",
+      "commit": "<COMMIT_SHA>",
+      "url": "<ССЫЛКА_НА_ИСТОЧНИК>",
+      "tokens": 412
+    }
+  ],
+  "tokens": 412,
+  "budget": 2048,
+  "hybrid": false,
+  "dense_hits": 64,
+  "lexical_hits": 0,
+  "merged": 64,
+  "junk_dropped": 0,
+  "hydrated": 0,
+  "rerank": {"mode": "none", "n": 0, "scored": 0, "error": null},
+  "request_id": "<REQUEST_ID>"
+}
+```
+
+Поля верхнего уровня (`rag/api/services/search.py`):
+
+| Поле | Назначение |
+|---|---|
+| `query` | Исходный запрос (без query expansion) |
+| `expanded` | Только если включён query expansion (`RAG_QUERY_EXPANSION`): список добавленных вариантов |
+| `results` | Отобранные результаты (не более `top_k`) |
+| `tokens` | Сколько токенов реально отдано как контекст (никогда не больше `budget`) |
+| `budget` | Действующий бюджет |
+| `hybrid` | Фактически ли использовался lexical-канал |
+| `dense_hits` / `lexical_hits` | Число кандидатов в каждом канале до слияния |
+| `merged` | Число кандидатов после слияния/бонусов |
+| `junk_dropped` | Сколько кандидатов снял фильтр `RAG_JUNK_PATHS` |
+| `hydrated` | Сколько точек только из lexical-канала получили тексты доборным `points/get` |
+| `rerank` | Статистика реранкера: `mode`, `n`, `scored`, `error` |
+| `request_id` | Идентификатор запроса: связывает ответ с журналом событий и логом |
+
+Поля результата (`rank`, `id`, `score`, `rrf`, `dense_rank`, `lex_rank`, `lex_score`,
+`path`, `repo`, `chunk`, `source`, `kind`, `title`, `text`, `commit`, `url`, `tokens`),
+условные `boost`, `truncated`, `rerank` — строго по коду ответа в `services/search.py`
+(модуль `schemas.py` содержит только модель запроса). Поля `kb` в результате нет:
+`kb` работает как фильтр запроса, но не возвращается в результатах.
+
+### Коды ошибок
+
+| Код | Когда |
+|---|---|
+| `400` | `{"query": ""}` — пустой запрос (`detail: "query is empty"`) |
+| `401` | Нет/неверный `x-api-key` |
+| `422` | Тело не соответствует `SearchRequest` (стандартная валидация FastAPI) |
+| `500` | Сбой эмбеддинга (`detail: "embedding failed"`) |
+| `502` | Ошибка Qdrant (`detail` — замаскированный текст ошибки) |
+
+## `POST /status`
+
+Сводка состояния индекса и конфигурация поиска (`rag/api/services/status.py`).
+Тело запроса не требуется. Раздел `sources` — freshness по каждому источнику из
+`state.json` индексатора (read-only том; `rag/api/services/freshness.py`): время и
+результат последней попытки (`ok` | `partial` | `error`), время последней полностью
+успешной проверки, счётчики `documents`/`chunks`/`failed`. Отсутствующее измерение —
+`null`, а не ноль; метки времени — UTC ISO-8601.
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/status -H 'x-api-key: <API_KEY>'
+```
+
+Пример ответа (значения — плейсхолдеры):
+
+```json
+{
+  "collection": "code",
+  "points": 1234,
+  "indexed": true,
+  "embed_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "embed_dim": 384,
+  "embed_model_loaded": true,
+  "max_context_tokens": 2048,
+  "by_repo": {"example-org/RAG": 900},
+  "by_source": {"git": 900, "youtrack": 300, "kiwi": 34},
+  "lexical": {
+    "collection": "code_lex",
+    "enabled": true,
+    "points": 1234,
+    "rrf_k": 60,
+    "lex_weight": 0.6,
+    "lex_limit": 30,
+    "lex_default": false,
+    "modifier": "idf"
+  },
+  "search": {
+    "fetch_mult": 8,
+    "fetch_min": 64,
+    "dedupe": "document",
+    "junk_paths": [],
+    "rrf_k_dense": 60,
+    "rrf_k_lex": 60,
+    "path_bonus": 0.0,
+    "path_bonus_cap": 1.0,
+    "path_bonus_min_terms": 2,
+    "path_bonus_title": true,
+    "path_tokens": 1,
+    "path_ext_stop": 1,
+    "rerank_mode": "none",
+    "rerank_n": 30,
+    "rerank_weight": 3.0,
+    "rerank_requested": null,
+    "rerank_effective": "none",
+    "rerank_model_available": false,
+    "rerank_model_loaded": false,
+    "rerank_last_error": null
+  },
+  "sources": {
+    "example-org/RAG": {
+      "last_attempt_at": "2026-12-10T22:05:00Z",
+      "last_attempt_result": "ok",
+      "last_attempt_error": null,
+      "last_success_at": "2026-12-10T22:05:00Z",
+      "documents": 120,
+      "chunks": 340,
+      "failed": 0
+    }
+  }
+}
+```
+
+Замечания:
+
+- `by_repo`/`by_source` — facet-счётчики Qdrant; при сбое facets могут быть `null`
+  (статус из-за этого не падает).
+- `rerank_requested` — переключатель панели (control-том), `rerank_effective` — режим,
+  который `/search` использует сейчас; `rerank_model_available`/`rerank_model_loaded` —
+  наличие и загрузка файлов модели (стадия ленивая), `rerank_last_error` — последняя
+  ошибка загрузки/инференса.
+- `sources: null`, если `state.json` индексатора недоступен.
+
+Коды ошибок: `401` (ключ), `502` (ошибка Qdrant; сбой дополнительно журналируется как
+событие `error`).
+
+## `GET /health`
+
+Единственный эндпоинт без ключа. Проверяет доступность хранилища векторов: вызывает
+`collection_info` для основной коллекции; дополнительно сообщает, доступен ли
+lexical-канал (`rag/api/routes/health.py`).
+
+```bash
+curl -sS http://127.0.0.1:8080/health
+```
+
+```json
+{"status": "ok", "qdrant": "ok", "lexical": true}
+```
+
+При недоступности хранилища — `503` с замаскированным текстом ошибки
+(`{"detail": "qdrant: ..."}`).
+
+## `GET /metrics`
+
+JSON-агрегация журнала событий (`rag/api/services/metrics.py`), не прометеевский
+формат. Разделы:
+
+- `search` — по каждому периоду `1h`, `24h`, `7d`: `count` (истинный ноль),
+  `error_rate`, `median_ms`, `p95_ms`, `tokens_delivered`, `tokens_avg`, `cached_hits`;
+  отсутствующее измерение — `null`, а не ноль;
+- `indexer` — `heartbeat` (liveness индексатора) и последний `run_progress`
+  (`processed`, `added`, `updated`, `skipped`, `errors`; проценты не выдумываются,
+  если объём работы заранее неизвестен).
+
+```bash
+curl -sS http://127.0.0.1:8080/metrics -H 'x-api-key: <API_KEY>'
+```
+
+```json
+{
+  "search": {
+    "generated_at": "2026-12-10T22:10:00Z",
+    "1h": {
+      "count": 12,
+      "error_rate": 0.0,
+      "median_ms": 143.2,
+      "p95_ms": 310.5,
+      "tokens_delivered": 4820,
+      "tokens_avg": 401.7,
+      "cached_hits": 2
+    },
+    "24h": {"count": null, "error_rate": null, "median_ms": null, "p95_ms": null,
+            "tokens_delivered": null, "tokens_avg": null, "cached_hits": 0},
+    "7d": {"count": null, "error_rate": null, "median_ms": null, "p95_ms": null,
+           "tokens_delivered": null, "tokens_avg": null, "cached_hits": 0}
+  },
+  "indexer": {"heartbeat": null, "last_run": null}
+}
+```
+
+Код ошибки: `401`.
+
+## `GET /metrics/prometheus`
+
+Те же числа в текстовом exposition-формате Prometheus
+(`text/plain; version=0.0.4`). Это gauge, а не counter: журнал событий обрезается по
+retention, монотонно растущий счётчик был бы неправдой. Метрики:
+
+- `rag_search_requests_total{period}`, `rag_search_errors_total{period}`;
+- `rag_search_duration_ms{period,quantile}` (0.5 и 0.95);
+- `rag_search_tokens_delivered{period}`, `rag_search_tokens_avg{period}`;
+- `rag_search_cache_hits_total{period}`;
+- `rag_indexer_last_heartbeat_unix_seconds`;
+- `rag_indexer_last_run_{processed,added,updated,skipped,errors}`.
+
+```bash
+curl -sS http://127.0.0.1:8080/metrics/prometheus -H 'x-api-key: <API_KEY>'
+```
+
+Готовый дашборд Grafana и правила скрейпа — в [`deploy/grafana/`](../deploy/grafana/),
+подробнее в [MONITORING.md](MONITORING.md).
+
+## Ограничения и особенности
+
+- **Бюджет 2048 токенов по умолчанию** (`RAG_MAX_CONTEXT_TOKENS`); `max_tokens` запроса
+  не может увеличить бюджет, только уменьшить. Токенайзер — tiktoken `o200k_base`.
+- **Кэш запросов** (`RAG_SEARCH_CACHE_TTL`, по умолчанию 0 — выключен): одинаковые
+  запросы внутри TTL отдаются без пере-эмбеддинга; ключ кэша покрывает `query`,
+  `top_k`, `max_tokens`, `filters`, `hybrid`; ошибки не кэшируются. Кэш in-memory на
+  процесс: не разделяется между репликами и не переживает рестарт
+  (`RAG_SEARCH_CACHE_MAX`, по умолчанию 128 записей).
+- **Реранкер** выключен по умолчанию (`RAG_RERANK=none`; режимы `none|blend|ce`).
+  Режим можно переопределить переключателем панели (control-том `rerank.json`) — см.
+  [CONTROL.md](CONTROL.md) и [WEB-PANEL.md](WEB-PANEL.md); фактическое состояние
+  модели видно в `/status`. Сбой модели не ломает поиск: сохраняется порядок stage-1.
+- **Фильтры и «главная ловушка»** (allow-list `RAG_REPOS`, вложенность `filters`,
+  `kb`): см. [AGENTS.md](AGENTS.md), раздел про фильтры.
+- **Дедупликация**: в Top-K — по одному чанку на документ (`repo|path`).
+- **Junk-пути** (`RAG_JUNK_PATHS`): кандидаты с подозрительными путями (артефакты
+  агентов) срезаются до Top-K; счётчик — `junk_dropped`.
+- **Бонус графа связей** (`RAG_GRAPH_ENABLED`, по умолчанию включён): связанные файлы
+  одного репозитория немного повышаются в выдаче; ошибка графа поиск не ломает.
+- **Журналирование**: каждый вызов `/search` пишет событие `search` (включая нулевые
+  выдачи и ошибки) и `embed_search`; журнал хранит только обрезанные превью запросов,
+  без ключей и полных текстов. Подробнее — [MONITORING.md](MONITORING.md).
+
+## Связанные документы
+
+- [MCP.md](MCP.md) — MCP-обёртка над этим API (тулзы `search_code`, `list_repos`);
+  [integrations.md](integrations.md) — подключение внешних инструментов.
+- [WEB-PANEL.md](WEB-PANEL.md) — backend панели управления (прокси к этому API,
+  управление индексацией и ресурсами).
+- SDK: [`sdk/python`](../sdk/python/) и [`sdk/typescript`](../sdk/typescript/) —
+  клиентские обёртки; подробности в их README и в [integrations.md](integrations.md).
+- [SEARCH.md](SEARCH.md) — как устроен поиск; [CONFIGURATION.md](CONFIGURATION.md) —
+  переменные окружения; [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — диагностика.

@@ -1,0 +1,416 @@
+[← Документация](README.md)
+
+# Веб-панель (backend)
+
+Справочник серверной части панели управления RAG: API, аутентификация, роли,
+управление сервисами. Источник истины — код в `rag/web/` (`main.py`, `auth.py`,
+`settings.py`, `resources.py`, `clients.py`, `dockerctl.py`, `events_view.py`,
+`proxy.py`, `tools.py`) и `rag/control.py`.
+
+## Назначение и текущий статус
+
+Реализована **серверная часть (backend)** панели и её API: сессии, обзор
+состояния стека, журнал событий, управление индексацией, реранкером, ресурсами и
+docker-сервисами, готовые сниппеты подключения клиентов.
+
+**Графический фронтенд в репозиторий не входит**: в `rag-web` живёт только
+FastAPI-приложение (`rag/web/main.py`). Все описанные эндпоинты — это API,
+которое может использовать любой UI или скрипт; все права проверяются на
+сервере, фронтенд не считается доверенным.
+
+## Развёртывание
+
+Сервис `web` в [docker-compose.yml](../docker-compose.yml):
+
+- контейнер `rag-web`, внутри слушает порт 8080, на хост публикуется как
+  `${RAG_BIND_IP:-127.0.0.1}:8082:8080` — по умолчанию только loopback;
+  `RAG_BIND_IP` может указывать, например, на Tailscale-адрес хоста;
+- `env_file: .env`, плюс `RAG_API_URL: http://api:8080` — панель ходит в REST API
+  только по внутренней docker-сети;
+- тома: `rag-control` (панель — единственный писатель команд и аудита),
+  `rag-events` (read-only: просмотр журнала и heartbeat индексатора),
+  `/var/run/docker.sock` (docker-операции);
+- лимиты ресурсов: 0.2 CPU / 256 MiB (контракт в комментариях compose-файла).
+
+**Требование защищённости.** Доступ к `/var/run/docker.sock` равнозначен root на
+хосте. Панель нельзя публиковать в открытый интернет: только loopback/Tailscale
+или реверс-прокси с аутентификацией. Подробнее — [SECURITY.md](../SECURITY.md).
+
+Запуск вне compose (локальная разработка): `uvicorn rag.web.main:app`
+(порт внутри контейнера — 8080). Без `RAG_WEB_SESSION_SECRET` приложение не
+стартует.
+
+## Аутентификация и сессии
+
+Модель — `rag/web/auth.py`:
+
+- Сессия — подписанная cookie `rag_web_session`:
+  `base64url(payload).base64url(hmac_sha256(payload))`, где payload —
+  `{"u": user, "r": role, "s": sensitive, "e": exp_epoch}`. Серверного хранилища
+  сессий нет: отзыв — поворотом `RAG_WEB_SESSION_SECRET` (разлогинивает всех)
+  или истечением срока.
+- Cookie ставится с `httponly`, `samesite=strict`, `path=/`; флаг `Secure`
+  включается `RAG_WEB_COOKIE_SECURE` (нужно за TLS-реверс-прокси).
+- `RAG_WEB_SESSION_SECRET` — обязателен: без него модуль настроек падает при
+  импорте (`RuntimeError: not_configured`), панель не стартует.
+- TTL сессии — `RAG_WEB_SESSION_TTL_HOURS` (по умолчанию 12, минимум 1).
+- Пользователь, удалённый из `RAG_WEB_USERS`, теряет доступ сразу:
+  `current_user` сверяет имя из cookie с текущим конфигом, а не доверяет cookie.
+- Право `sensitive` всегда читается из текущего конфига, а не из cookie.
+- Пароли проверяются за константное время (PBKDF2-HMAC-SHA256, 200 000 итераций).
+- Троттлинг входа: 10 неудачных попыток за 5 минут на IP → `429`
+  (`rag/web/main.py::_throttle`). Проверка выполняется и для несуществующего
+  пользователя, чтобы время ответа не выдавало наличие учётной записи.
+
+## Пользователи
+
+Пользователи задаются JSON-картой в `RAG_WEB_USERS` (переменная окружения):
+
+```
+RAG_WEB_USERS='{"admin": {"password_hash": "pbkdf2_sha256$200000$<SALT_HEX>$<HASH_HEX>", "role": "manage", "sensitive": true}}'
+```
+
+- `role` — `view` или `manage` (по умолчанию `view`);
+- `sensitive` — отдельное право (по умолчанию `false`), см. ниже;
+- хэш пароля генерируется утилитой `rag/web/tools.py`:
+
+```bash
+python -m rag.web.tools <PASSWORD>
+# печатает: pbkdf2_sha256$200000$<SALT_HEX>$<HASH_HEX>
+```
+
+Хэш в git, логи и панель не попадает; в примерах ниже — только плейсхолдеры.
+JSON в `.env` берите в одинарные кавычки: compose интерполирует `$` в значениях
+env-файла, и `$` в хэше будет съеден. Пример карты — в
+[.env.example](../.env.example).
+
+## Роли и права
+
+Проверка — `rag/web/auth.py` (`require_user`, `require_manage`) и
+`rag/web/events_view.py`:
+
+| Право | Что даёт |
+|---|---|
+| Аутентификация (любая валидная сессия) | Чтение: `/overview`, `/api/status`, `/api/metrics`, `/events/*`, `/connection`, `/resources`, `/control/state`, `/auth/me` |
+| Роль `manage` | Управляющие действия: `/control/pause`, `/control/sync`, `/control/rerank`, `/control/docker`, `/control/audit`, `POST /resources` |
+| Право `sensitive` (отдельное, не роль) | Полные превью запросов и детали ошибок в журнале событий; полные значения API-ключей и ключ в curl-сниппетах на `/connection` |
+
+Механика:
+
+- Нет/просрочена/неподписана сессия → `401` (`authentication required`).
+- Не-`manage` на управляющем эндпоинте → `403` (`manage role required`).
+- Без `sensitive` поля `query_preview`, `error`, `message` в журнале заменяются
+  на `"[redacted]"` — форма ответа не меняется, фронтенду не нужно ветвиться
+  (`rag/web/events_view.py`).
+- Каждый запрос проверяется на сервере заново; права из cookie не доверяются.
+
+## Каталог API панели
+
+Полный список роутеров — `rag/web/main.py`. Колонка «Роль»: `—` без аутентификации,
+`user` — любая валидная сессия, `manage` — роль `manage`.
+
+| Метод | Путь | Роль | Назначение |
+|---|---|---|---|
+| `GET` | `/health` | — | Живость backend: `{"status": "ok", "version": "..."}` |
+| `POST` | `/auth/login` | — | Вход; ставит сессионную cookie; троттлинг 10/5 мин на IP |
+| `POST` | `/auth/logout` | — | Удаляет cookie сессии |
+| `GET` | `/auth/me` | user | Текущий пользователь: `{"user", "role", "sensitive"}` |
+| `GET` | `/api/status` | user | Прокси `POST /status` к REST API (ключ сервер-side) |
+| `GET` | `/api/metrics` | user | Прокси `GET /metrics` к REST API |
+| `GET` | `/events/search` | user | События `search` журнала: `limit` (1..1000, по умолчанию 100), `since` |
+| `GET` | `/events/recent` | user | Последние добавления/обновления документов (`doc_upsert`): `limit` (по умолчанию 50) |
+| `GET` | `/events/errors` | user | Ошибки обоих потоков журнала: `limit` (по умолчанию 100) |
+| `GET` | `/overview` | user | Один polling-запрос: сервисы, статистика, диск, индексатор, модели |
+| `GET` | `/connection` | user | Эндпоинты + готовые сниппеты клиентов (ключи — с учётом `sensitive`) |
+| `GET` | `/resources` | user | Лимиты/потребление/рекомендации по сервисам + сохранённый выбор |
+| `POST` | `/resources` | manage | Применить и зафиксировать лимиты CPU/RAM (`docker update`) |
+| `GET` | `/control/state` | user | Пауза, последний ack, ожидающий trigger, запрошенный режим реранкера, статусы сервисов |
+| `POST` | `/control/pause` | manage | Пауза/возобновление индексации |
+| `POST` | `/control/sync` | manage | Запуск синхронизации, в том числе полной переиндексации |
+| `POST` | `/control/rerank` | manage | Переключить режим реранкера |
+| `POST` | `/control/docker` | manage | Docker-операции по allow-list |
+| `GET` | `/control/audit` | manage | Аудит-лог (`limit`, по умолчанию 200) |
+
+### Сессии
+
+```bash
+# вход (cookie складываем в файл)
+curl -sS -X POST http://127.0.0.1:8082/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username": "admin", "password": "<PASSWORD>"}' \
+  -c cookies.txt
+```
+
+```json
+{"user": "admin", "role": "manage", "sensitive": true}
+```
+
+Ошибка: `401` (`invalid username or password`); `429` при превышении троттлинга.
+Выход: `POST /auth/logout` → `{"ok": true}`. Текущий пользователь:
+`GET /auth/me` с cookie → `{"user": "...", "role": "...", "sensitive": ...}`.
+
+### Прокси к REST API
+
+`GET /api/status` и `GET /api/metrics` ходят в REST API с серверным ключом
+(первый ключ из `RAG_API_KEYS` в отсортированном порядке, `rag/web/settings.py`)
+и меткой `X-RAG-Channel: web`. Ключ в браузер не передаётся, сессионная cookie
+в API не пересылается (`rag/web/proxy.py`). Ошибки: `502`, если API недоступен;
+иначе код и `detail` API проходят наружу (API сам маскирует свои ошибки).
+
+### Журнал событий
+
+Пример элемента `GET /events/search` (новые сверху; поля `query_preview`/`error`
+без права `sensitive` — `"[redacted]"`):
+
+```json
+[
+  {
+    "ts": "2026-12-10T22:05:11Z",
+    "request_id": "<REQUEST_ID>",
+    "channel": "api",
+    "query_preview": "<PREVIEW>",
+    "filters": {"source": "git"},
+    "duration_ms": 143.2,
+    "results": 3,
+    "hybrid": false,
+    "first_source": "git",
+    "first_url": "<URL>",
+    "ok": true,
+    "error": null
+  }
+]
+```
+
+`GET /events/recent` — поля `ts`, `run_id`, `op`, `source`, `path`, `chunks`,
+`title`, `url` (title/url — идентификаторы отображения, видны и без `sensitive`).
+`GET /events/errors` — поля `ts`, `component`, `operation`, `source`, `message`,
+`request_id`, `run_id`.
+
+### Обзор
+
+`GET /overview` собирает за один запрос (`rag/web/main.py::overview`):
+
+```json
+{
+  "services": [
+    {"service": "qdrant", "container": "rag-qdrant", "status": "running"}
+  ],
+  "stats": {
+    "rag-api": {"cpu_percent": "0.5%", "mem_usage": "312MiB / 3.5GiB", "mem_percent": "8.7%"}
+  },
+  "disk": [
+    {"type": "Images", "total": "5", "active": "3", "size": "2.1GB", "reclaimable": "0B"}
+  ],
+  "indexer": {"paused": false, "heartbeat": null},
+  "model": {
+    "embed_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+    "embed_loaded": true,
+    "rerank_requested": null,
+    "rerank_effective": "none",
+    "rerank_model_available": false,
+    "rerank_model_loaded": false,
+    "rerank_last_error": null
+  }
+}
+```
+
+- `services` — `docker inspect` всех пяти контейнеров (`running`/`exited`/.../`unknown`);
+- `stats` — `docker stats --no-stream` только по запущенным контейнерам;
+- `disk` — `docker system df` хоста;
+- `indexer.heartbeat` — heartbeat индексатора из журнала событий (`null`, если его нет);
+- `model` — данные через `/status` API; `null`, если API недоступен (отсутствующее
+  измерение — не сбой).
+
+### Подключение клиентов
+
+`GET /connection` (`rag/web/clients.py`) отдаёт сетевые параметры и готовые
+сниппеты. База ссылок — `RAG_PUBLIC_URL`, иначе `http://<RAG_BIND_IP>`
+(по умолчанию `127.0.0.1`). Пример для пользователя без `sensitive`:
+
+```json
+{
+  "endpoints": {
+    "api": {"url": "http://127.0.0.1:8080", "auth": "x-api-key header", "scope": "loopback-only"},
+    "mcp": {"url": "http://127.0.0.1:8081/mcp", "transport": "streamable-http"},
+    "web": {"url": "http://127.0.0.1:8082"},
+    "qdrant": {"internal": true, "scope": "docker network only"}
+  },
+  "network": {"bind_ip": "127.0.0.1", "api_port": 8080, "mcp_port": 8081, "web_port": 8082},
+  "api_keys": [{"index": 0, "preview": "abcd...wxyz", "value": null}],
+  "snippets": {
+    "opencode": {"mcp": {"rag": {"type": "remote", "url": "http://127.0.0.1:8081/mcp", "enabled": true}}},
+    "mcp_generic": {"mcpServers": {"rag": {"type": "streamable-http", "url": "http://127.0.0.1:8081/mcp"}}},
+    "curl_search": "curl -sS -X POST -H 'x-api-key: <KEY>' -H 'Content-Type: application/json' -d '{\"query\": \"...\", \"top_k\": 3}' http://127.0.0.1:8080/search",
+    "curl_status": "curl -sS -X POST -H 'x-api-key: <KEY>' http://127.0.0.1:8080/status"
+  }
+}
+```
+
+Маскирование ключей: превью — `first4...last4` (для ключей длиннее 8, иначе
+`****`); полное значение (`api_keys[].value`) и реальный ключ в curl-сниппетах
+только у пользователей с правом `sensitive`, остальные получают `null` и
+плейсхолдер `<KEY>`. `QDRANT_API_KEY` не раскрывается никогда. Порт MCP берётся
+из `MCP_PORT` (по умолчанию 8081). Сниппеты для агентов — также в
+[MCP.md](MCP.md) и [integrations.md](integrations.md).
+
+### Ресурсы
+
+`GET /resources` — по каждому сервису (`qdrant`, `indexer`, `api`, `mcp`, `web`):
+текущие лимиты (`docker inspect`), фактическое потребление (`docker stats`,
+best-effort), рекомендуемые значения из контракта docker-compose и статус
+допустимости: `ok` | `unlimited` | `below_min` | `critical` | `missing`. Плюс
+`allowed_range` (cpus 0.1..4.0, memory_mb 128..8192), суммы `totals` и сохранённый
+выбор `selected` (control-том, `resources.json`).
+
+`POST /resources` (роль `manage`) применяет выбор через `docker update` без
+рестарта и фиксирует его в `resources.json`; при каждом старте панели выбор
+применяется заново (`docker update` не переживает пересоздание контейнера):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8082/resources \
+  -H 'Content-Type: application/json' -b cookies.txt \
+  -d '{"service": "api", "cpus": 0.5, "memory_mb": 3584}'
+```
+
+```json
+{"ok": true, "service": "api", "applied": {"cpus": 0.5, "memory_mb": 3584}, "selected": {"api": {"cpus": 0.5, "memory_mb": 3584, "updated_at": "2026-12-10T22:20:00Z", "by": "admin"}}}
+```
+
+Коды ошибок: `404` — неизвестный сервис; `422` — не задан ни `cpus`, ни
+`memory_mb`, либо значение вне диапазона; `502` — сбой `docker update`. Диапазоны и
+рекомендации по сервисам подробно — в [RESOURCES.md](RESOURCES.md).
+
+### Управление индексацией и сервисами
+
+Все управляющие эндпоинты — роль `manage`, каждая команда аудируется
+(`rag/control.py::audit`).
+
+**Пауза/возобновление индексации** — `POST /control/pause`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8082/control/pause \
+  -H 'Content-Type: application/json' -b cookies.txt \
+  -d '{"paused": true}'
+```
+
+```json
+{"paused": true, "requested_at": "2026-12-10T22:21:00Z", "requested_by": "admin", "command_id": "cmd-<ID>"}
+```
+
+Индексатор останавливается на сохранённой границе батча: прогресс сохранён,
+поиск продолжает работать по существующему индексу.
+
+**Синхронизация / полная переиндексация** — `POST /control/sync`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8082/control/sync \
+  -H 'Content-Type: application/json' -b cookies.txt \
+  -d '{"scope": "source", "source": "youtrack:TAM", "full": false}'
+```
+
+Поля: `scope` — `all` | `source` (обязателен `source`: `owner/repo` или
+`name:slug`); `full` — полная переиндексация со сбросом state. Ответ — та же
+структура, что у pause, с `command_id`. Ошибка валидации — `400`.
+
+**Реранкер** — `POST /control/rerank`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8082/control/rerank \
+  -H 'Content-Type: application/json' -b cookies.txt \
+  -d '{"mode": "blend"}'
+```
+
+Режимы — `none` | `blend` | `ce` (иначе `400`). Включение (`mode != "none"`)
+разрешено только при наличии файлов модели в контейнере API (проверка через
+`/status`); иначе `409` (`reranker model files are not present in the API
+container`). `502` от API проходит наружу: без проверки включение недопустимо.
+Режим переживает рестарт API (control-том), фактическое состояние модели —
+в `/status` REST API.
+
+**Docker-операции** — `POST /control/docker`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8082/control/docker \
+  -H 'Content-Type: application/json' -b cookies.txt \
+  -d '{"op": "restart", "service": "indexer"}'
+```
+
+```json
+{"ok": true, "op": "restart", "service": "indexer", "detail": "ok"}
+```
+
+Allow-list (`rag/control.py`): операции `start` | `stop` | `restart` | `status`;
+сервисы `qdrant` | `indexer` | `api` | `mcp` | `web` (контейнеры `rag-*`).
+«Сырой» docker-вызов панель не получает; любая вне allow-list — `400`.
+
+**Состояние управления** — `GET /control/state` (роль `user`):
+
+```json
+{
+  "paused": false,
+  "ack": {"command_id": "cmd-<ID>", "result": "ok", "message": "", "finished_at": "2026-12-10T22:22:00Z"},
+  "pending_trigger": null,
+  "rerank_requested": null,
+  "services": [{"service": "qdrant", "container": "rag-qdrant", "status": "running"}]
+}
+```
+
+**Аудит** — `GET /control/audit?limit=200` (роль `manage`): append-only
+журнал control-команд (поле `limit`, oldest-first):
+
+```json
+[
+  {"ts": "2026-12-10T22:21:00Z", "component": "web", "operation": "pause",
+   "params": {"paused": true}, "initiator": "admin", "command_id": "cmd-<ID>", "result": "ok"}
+]
+```
+
+## Control plane
+
+Файловый канал команд между панелью и сервисами (`rag/control.py`): индексатор —
+poll-цикл без HTTP-эндпоинта, а API не должен открывать привилегированный порт,
+поэтому команды передаются как маленькие JSON-файлы на томе `rag-control`
+(`RAG_CONTROL_DIR`, по умолчанию `/control`). Один писатель на файл — блокировки
+не нужны.
+
+| Файл | Пишет | Читает | Содержание |
+|---|---|---|---|
+| `pause.json` | web | indexer | Пауза/возобновление: `{"paused", "requested_at", "requested_by", "command_id"}` |
+| `trigger.json` | web | indexer | Команда синхронизации: `{"command_id", "scope", "source", "full", ...}` |
+| `ack.json` | indexer | web | Результат последней команды: `{"command_id", "result", "message", "finished_at"}` |
+| `rerank.json` | web | api | Запрошенный режим реранкера: `{"mode", ...}`; переживает рестарты API |
+| `resources.json` | web | web | Сохранённые лимиты CPU/RAM (переживает рестарт панели) |
+| `audit.jsonl` | web | web | Append-only аудит: инициатор, время, команда, параметры, результат |
+
+Идемпотентность: индексатор ack'ует команды по `command_id` — повторный trigger с
+уже подтверждённым id не выполняется (двойной клик безопасен). Формат и
+подробности управления — в [CONTROL.md](CONTROL.md).
+
+## Безопасность
+
+- `x-api-key` REST API живёт только сервер-side: панель читает его из `.env` и
+  подставляет в прокси-запросы; в браузер он не уходит, сессионная cookie в API
+  не пересылается.
+- В `/connection` ключи маскируются: превью и `<KEY>`-плейсхолдеры для всех,
+  кроме пользователей с правом `sensitive`; `QDRANT_API_KEY` не раскрывается.
+- Журнал событий сам по себе хранит только обрезанные превью запросов; право
+  `sensitive` управляет только слоем отображения панели.
+- Docker-операции — строго по allow-list; доступ к docker.sock равнозначен root,
+  поэтому панель держится вне публичного интернета (loopback/Tailscale или
+  реверс-прокси с аутентификацией).
+- Вход ограничен троттлингом (10 неудачных попыток за 5 минут на IP); сессии
+  подписаны HMAC-SHA256, отзыв — поворотом секрета или удалением пользователя
+  из `RAG_WEB_USERS`.
+- Политика безопасности проекта — [SECURITY.md](../SECURITY.md).
+
+## Связанные документы
+
+- [API.md](API.md) — REST API, к которому ходит панель.
+- [CONTROL.md](CONTROL.md) — control plane и управление сервисами.
+- [MONITORING.md](MONITORING.md) — журнал событий, метрики, Grafana.
+- [RESOURCES.md](RESOURCES.md) — требования и рекомендации по ресурсам.
+- [MCP.md](MCP.md), [integrations.md](integrations.md) — подключение клиентов;
+  сниппеты отдаёт `GET /connection`.
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [FAQ.md](FAQ.md) — диагностика.
+- [INSTALLATION.md](INSTALLATION.md), [QUICKSTART.md](QUICKSTART.md) — запуск стека;
+  [CONFIGURATION.md](CONFIGURATION.md) — переменные окружения панели.

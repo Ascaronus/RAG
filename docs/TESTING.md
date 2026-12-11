@@ -1,0 +1,298 @@
+[← Документация](README.md)
+
+# Тестирование: автотесты, бенчмарки, оценка качества
+
+Три уровня проверки качества RAG: pytest-набор в `tests/` (чистая логика и
+контракты, без живого стенда), бенчмарки в `bench/` (пропускная способность
+индексации и латентность поиска) и оценка качества retrieval в `eval/`
+(golden set, recall@k, MRR). Настройка окружения разработки — в
+[DEVELOPMENT.md](DEVELOPMENT.md); правила вкладу — в
+[`../CONTRIBUTING.md`](../CONTRIBUTING.md).
+
+## Автотесты
+
+### Запуск
+
+Из корня репозитория (установка зависимостей — `pip install -e ".[dev]"`,
+подробности в [DEVELOPMENT.md](DEVELOPMENT.md)):
+
+```bash
+python -m pytest tests/        # или просто pytest: testpaths = ["tests"], addopts = "-q"
+```
+
+Конфигурация — в [`../pyproject.toml`](../pyproject.toml): `testpaths =
+["tests"]`, `addopts = "-q"`, объявлен маркер `live`.
+
+### Что покрывают тесты
+
+В `tests/` — **38 файлов** `test_*.py` (+ `conftest.py` с фикстурами: dummy
+`RAG_API_KEYS`, `RAG_WEB_SESSION_SECRET`, пользователи панели для тестов
+входа). Тесты покрывают чистую логику без живого Qdrant и модели
+эмбеддингов. Группы файлов:
+
+| Область | Файлы |
+|---|---|
+| HTTP-контракт API, e2e | `test_api.py` (проверка ключа и валидация, без Qdrant и модели), `test_e2e_smoke.py` (полный HTTP-стек поверх фейкового хранилища), `test_e2e_live.py` (живой стенд, маркер `live`) |
+| чанкинг | `test_chunking.py` (окна, границы строк, point ids, фильтр индексируемости), `test_chunking_adaptive.py` (смещение границы под токен-бюджет) |
+| секреты | `test_secrets.py` (вырезание и маскирование значений) |
+| lexical-канал | `test_lexical.py` (RRF-фьюжн, path/title bonus) |
+| фильтры запроса | `test_filters.py` (фильтры → constraint Qdrant, чистая логика) |
+| бюджет токенов | `test_budget.py` (влезание, усечение первого чанка, skip) |
+| результаты выдачи | `test_results.py` (формат хитов, дедуп один чанк на документ) |
+| хранилище | `test_store.py` (контракт QdrantStore: каждый метод — один REST-вызов), `test_sqlite_store.py` (контракт и функционал SQLite-бэкенда) |
+| control plane | `test_control.py` (pause, triggers, rerank override, audit), `test_control_indexer.py` (пауза пропускает циклы, triggers выполняются один раз), `test_rerank_state.py` (доступность модели, память загрузки, последняя ошибка) |
+| журнал событий и метрики | `test_events.py` (append/read/prune, heartbeat, превью), `test_metrics.py` (count/error rate/перцентили, null без выборок) |
+| свежесть индекса | `test_freshness_api.py` (секция `sources` в `/status`), `test_freshness_state.py` (семантика attempt vs success в state) |
+| веб-панель | `test_web.py` (auth, роли, маскирование журнала, control, прокси), `test_web_overview.py` (`/overview`), `test_web_connection.py` (`/connection`: агрегация, маскирование ключей), `test_web_resources.py` (GET/POST `/resources` и re-apply при старте) |
+| источники данных | `test_sources_ext.py` (gitlab, jira, confluence, logs), `test_sources_youtrack.py` (гейты и пагинация YouTrack) |
+| распределённая индексация | `test_distributed.py` (протокол клеймов) |
+| дедупликация | `test_dedup.py` (отпечаток, поиск оригинала, интеграция с sync) |
+| расписание | `test_schedule.py` (арифметика окна, разрешение интервала) |
+| embedding-модели | `test_embed_models.py` (парсинг `RAG_EMBED_MODELS`, дефолты) |
+| базы знаний, граф, расширение запросов | `test_kb.py` (`RAG_KB_MAP`, разрешение kb), `test_graph.py` (граф связей файлов), `test_query_expansion.py` (словарное расширение) |
+| кэш запросов | `test_search_cache.py` (`RAG_SEARCH_CACHE_TTL`, поля журнала токен-экономии) |
+| уведомления | `test_notify.py` (webhook-доставка, ретраи) |
+| OCR | `test_ocr.py` (клиент внешнего OCR-эндпоинта) |
+| тюнинг и бенчмарки | `test_tuning.py` (`rag.tuning`: grid, evaluation, selection, report, CLI), `test_bench.py` (смоук-тесты логики `bench/`) |
+| версионирование | `test_version.py` (согласованность `VERSION` и `rag.__version__`) |
+
+Точное число тестовых функций здесь не фиксируется: оно меняется вместе с
+кодом и снимается прогоном `pytest`. Историческая справка: архивный
+справочник (`.archive-v3/docs/TECHNICAL.ru.md`) на момент архивации насчитывал
+530 тестов в тех же 38 файлах.
+
+### Маркер `live`: тесты против живого стенда
+
+`tests/test_e2e_live.py` ходит в реально развёрнутый стек (API + Qdrant +
+индекс) и поэтому **пропускается по умолчанию**: запускается только когда в
+окружении задан `RAG_LIVE_BASE_URL`.
+
+```bash
+RAG_LIVE_BASE_URL=http://127.0.0.1:8080 pytest -m live
+```
+
+Переменные: `RAG_LIVE_BASE_URL` (включение), `RAG_LIVE_API_KEY`
+(опционально, заголовок `x-api-key`), `RAG_LIVE_QUERY` (текст поискового
+запроса, дефолт `config`). Безопасность: только read-only трафик — один
+`GET /health`, один `POST /search`, один `POST /status`; индекс не
+мутируется. В CI живые тесты не выполняются.
+
+## Бенчмарки (`bench/`)
+
+Два скрипта для замеров на слабом железе и в CI; оба работают в двух
+режимах: `--fake` (по умолчанию — детерминированные хэш-эмбеддинги, без
+внешних пакетов) и `--real` (эмбеддинги через fastembed). Подробности и
+формат результата — в [`../bench/README.md`](../bench/README.md).
+
+### `bench/bench_index.py` — скорость индексации
+
+Замеряет CPU-часть write path (текст файла → чанки → эмбеддинги, батчи по 8 —
+тот же паттерн, что в `rag/indexer/indexing.py`). Запись в Qdrant
+намеренно отсутствует: сетевая и дисковая часть пути в замеры не входит.
+Метрики: files/sec, chunks/sec, embeddings/sec, число ошибок.
+
+```bash
+python -m bench.bench_index --fake --files 20             # CI / слабое железо
+python -m bench.bench_index --fake --files 100 --out idx.json
+python -m bench.bench_index --real --files 100            # эталонный прогон (нужен fastembed)
+```
+
+Флаги: `--files N` (синтетические файлы, дефолт 50), `--repo-size N` (размер
+корпуса в КБ, дефолт 512), `--seed N` (дефолт 20261210), `--out`. Поле
+`chunker` в результате показывает, использовался ли production-чанкер
+(`rag.chunking`, требует tiktoken) или stdlib-фолбэк — числа фолбэка не
+сравнимы с production напрямую.
+
+### `bench/bench_search.py` — латентность и качество поиска
+
+Самодостаточный пайплайн, повторяющий порядок стадий
+`rag/api/services/search.py` (эмбеддинг запроса → dense-косинус по корпусу →
+дедуп по документу → токен-бюджет → top_k) по in-memory store из
+синтетического корпуса. Метрики латентности: min/p50/p95/mean/max мс
+(nearest-rank перцентили). Если golden set найден — дополнительно
+recall@1/3/5/top_k, MRR и miss по тем же формулам, что в `eval/gs_eval.py`.
+
+```bash
+python -m bench.bench_search --fake --iterations 5
+python -m bench.bench_search --real --queries-file eval/golden-set.json
+```
+
+Флаги: `--queries-file` (golden set; без файла латентность меряется на
+сгенерированных запросах, quality-блок пропускается), `--iterations N`
+(дефолт 3), `--corpus-files N` (дефолт 120), `--top-k K` (дефолт 5),
+`--seed N`, `--out`.
+
+### `bench/common.py` — общая логика
+
+Генерация детерминированного синтетического корпуса, хэш-эмбеддинги
+(`fake_embed`), загрузка production-чанкера или stdlib-фолбэка, загрузка
+реальной модели (`get_real_model`). Прямой точкой входа не является.
+
+Ограничения (полностью — в `bench/README.md`): fake-режим меряет только
+CPU-часть; даже `--real` не трогает живой Qdrant и сеть; синтетический
+корпус не равен реальному — абсолютные числа сопоставимы только между
+прогонами одного seed/режима. Для эталонной end-to-end латентности и
+качества по живому индексу используйте `eval/gs_eval.py` против API.
+
+## Оценка качества поиска (`eval/`)
+
+Репозиторий retrieval-only: наружу отдаются фрагменты, а не ответы. Качество
+измеряется как **попадание нужного источника в выдачу**. Методика, таблицы
+замеров и правила состава набора — в [`../eval/README.md`](../eval/README.md);
+история решений — в [`../CHANGE-PLAN.md`](../CHANGE-PLAN.md).
+
+### Golden set
+
+- Текущий размер — **172 кейса** (расширен с исходных 48); покрытие
+  git/QA, YouTrack, Kiwi, вложения, web; языки ru/en/sr.
+- Файл `golden-set.json` **в git не хранится**: кейсы построены на структуре
+  приватных репозиториев и трекеров и сами являются фрагментами индексируемого
+  содержимого. Актуальный файл лежит на стенде; путь задаётся `GS_SET`
+  (дефолт — `golden-set.json` рядом со скриптом).
+- Метрики: `recall@1/3/5/top_k` (нужный источник на позиции ≤ k), `MRR`
+  (средняя 1/позиция первого попадания), `miss` (промахи внутри top_k).
+- `top_k` замера по умолчанию 5 — сознательно глубже рабочего значения (3):
+  так видно разницу между dense и hybrid до того, как жёсткий бюджет её срежёт.
+
+Формат кейса:
+
+```json
+{
+  "id": "G-07",
+  "query": "password reset link expired handling",
+  "lang": "en",
+  "source": "git",
+  "expect": ["backend/src/api/example-route.ts"]
+}
+```
+
+### `eval/gs_eval.py` — основной харнес
+
+Прогоняет каждый кейс через `POST /search` живого API и считает метрики.
+Один прогон = один режим:
+
+```bash
+export RAG_KEY=<ключ из .env>
+python3 gs_eval.py                              # режим по умолчанию API
+GS_HYBRID=1 python3 gs_eval.py                  # hybrid явно
+GS_TOPK=3 GS_BUDGET=2048 python3 gs_eval.py     # рабочий бюджет вместо широкого
+```
+
+Переменные окружения:
+
+| Переменная | Дефолт | Назначение |
+|---|---|---|
+| `RAG_BASE` | `http://127.0.0.1:8080` | адрес API |
+| `RAG_KEY` | пусто | ключ из `RAG_API_KEYS`, наружу не печатается |
+| `GS_SET` | `golden-set.json` рядом со скриптом | путь к набору кейсов |
+| `GS_TOPK` | 5 | глубина выдачи замера |
+| `GS_BUDGET` | 6000 | бюджет токенов замера |
+| `GS_HYBRID` | пусто | пусто — режим по умолчанию API; `0`/`1` — явно dense/hybrid |
+| `GS_STRICT` | 0 | `1` — засчитывать только точное совпадение ожидаемого документа |
+| `GS_DUMP` | 0 | `1` — печатать полную выдачу по каждому кейсу (разбор промахов) |
+| `GS_VERBOSE` | 1 | `0` — только итоговые метрики |
+| `GS_OUT` | пусто | путь для машиночитаемого результата |
+
+Сравнение ожиданий — по идентичности документа (точный путь, суффикс пути,
+фолбэк по source/URL); `GS_STRICT=1` отключает фолбэки.
+
+### `eval/gs_diag.py` — диагностика промахов
+
+Отвечает на вопрос «почему не попал»: один раз поднимает dense- и lex-пулы
+прямо из Qdrant и пересобирает ранжирование в памяти, шаг в шагом повторяя
+`rag/api/services/search.py` (pool → merge по id чанка → RRF → бонус пути →
+sort → дедуп по документу → бюджет). Выдача: метрики по каждому режиму,
+классы промаха (`в выдаче` / `ниже top_k, но в окне дедупа` / `выбит из окна
+дедупа` / `нет в пуле`), потолок метрики при текущем окне и доля чанков,
+отброшенных бюджетом. Кэш пулов — `TUNE_CACHE`; остальные переменные:
+`GS_SET`, `DIAG_TOPK`, `DIAG_BUDGET`, `DIAG_OUT`.
+
+### `eval/cmp_live.py` — сверка офлайн-модели с живым API
+
+Офлайн-симуляция (`gs_diag.py`) может использоваться для отбора кандидатов
+только после сверки с живым `/search`: `cmp_live.py` прогоняет каждый кейс
+двумя способами — `POST /search` и ранжирование в памяти — и требует
+совпадения списка id по позициям. Историческая точка совпадения 48/48
+относилась к исходному набору из 48 кейсов; после роста коллекции у
+офлайн-модели находились расхождения с живым API, поэтому актуальное
+совпадение нужно мерить заново, а не ориентироваться на 48/48. Переменные:
+`RAG_BASE`, `RAG_KEY`, `GS_SET`, `DIAG_TOPK`, `DIAG_BUDGET`, `TUNE_CACHE`,
+`CMP_OUT`.
+
+### Запуск внутри контейнера индексатора
+
+Харнесы работают по HTTP-контракту API, поэтому на стенде их удобно
+запускать внутри контейнера индексатора, где есть сеть до API (оттуда
+`http://api:8080`, а дефолтный `RAG_BASE=http://127.0.0.1:8080` не работает —
+задайте явно):
+
+```bash
+docker cp eval/gs_eval.py rag-indexer:/tmp/gs_eval.py
+docker cp eval/golden-set.json rag-indexer:/tmp/golden-set.json   # файл с стенда
+docker exec -e RAG_BASE=http://api:8080 \
+  -e RAG_KEY="$(grep -m1 '^RAG_API_KEYS=' .env | cut -d= -f2 | cut -d, -f1)" \
+  -e GS_SET=/tmp/golden-set.json rag-indexer python3 /tmp/gs_eval.py
+```
+
+Ключ наружу не печатается. Аналогично копируются `gs_diag.py` и `cmp_live.py`
+(команды — в `eval/README.md`).
+
+Конкретные значения MRR/recall здесь не приводятся: они зависят от состояния
+корпуса и замеров; актуальная база метрик — в `eval/README.md` и
+`CHANGE-PLAN.md`. Перед прогоном набор сверяется по md5 с эталоном:
+расхождения метрик между прогонами почти всегда объясняются устаревшей
+копией набора, а не кодом.
+
+Смежный инструмент — офлайн-тюнинг `python -m rag.tuning` (grid/evaluation/
+selection по golden set; см. [DEVELOPMENT.md](DEVELOPMENT.md) и
+`test_tuning.py`).
+
+## CI и релизный конвейер
+
+### [`../.github/workflows/ci.yml`](../.github/workflows/ci.yml)
+
+Запускается на push в `main` и на каждый pull request. Два job:
+
+- **test**: ubuntu-latest, Python 3.12, `pip install -e ".[dev]"`, затем
+  `pytest` (живые тесты под маркером `live` без `RAG_LIVE_BASE_URL`
+  пропускаются);
+- **docker** (матрица `api`, `indexer`, `mcp`, `web`, без fail-fast):
+  `docker build -f docker/<service>.Dockerfile` из корня контекста — сломанный
+  Dockerfile или отсутствующий пакетный файл падает здесь, а не на стенде.
+
+### Релиз и публикация образов
+
+Оба workflow срабатывают на теги версий `v*`:
+
+- [`../.github/workflows/release.yml`](../.github/workflows/release.yml):
+  `scripts/package.sh` собирает tar- и deb-пакеты, GitHub Release создаётся
+  (или дополняется) с этими артефактами;
+- [`../.github/workflows/publish.yml`](../.github/workflows/publish.yml):
+  четыре образа сервисов собираются и пушатся в GHCR
+  (`ghcr.io/<owner>/rag-<service>`), теги — версия (`v0.6.0` → `0.6.0`) и
+  `latest`.
+
+## Как добавить тесты и кейсы оценки
+
+- Новый тест — файл `tests/test_<тема>.py`; правила вкладу и требование
+  «тесты должны проходить» — в [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
+  Для pure-логики живые зависимости не нужны; e2e-смоук поверх фейкового
+  хранилища — образец `test_e2e_smoke.py`.
+- Новые кейсы golden set — по правилам из `eval/README.md`: формулировка как
+  вопрос пользователя, разные языки запросов, терминологические кейсы, без
+  заведомо неверных ожиданий (иначе цифры молча деградируют). Набор
+  приватный: изменения живут на стенде, в git не выносятся.
+
+## Связанные документы
+
+- [DEVELOPMENT.md](DEVELOPMENT.md) — структура репозитория, установка зависимостей
+- [CONFIGURATION.md](CONFIGURATION.md) — переменные окружения сервисов
+- [API.md](API.md) — HTTP-контракт `/search`, `/status`, `/metrics`
+- [SEARCH.md](SEARCH.md) — поисковый пайплайн, который замеряет eval
+- [INDEXING.md](INDEXING.md) — индексация, которую замеряет bench_index
+- [WEB-PANEL.md](WEB-PANEL.md) — что тестируют тесты панели
+- Корень: [`../tests/`](../tests/), [`../eval/`](../eval/),
+  [`../bench/`](../bench/), [`../.github/workflows/ci.yml`](../.github/workflows/ci.yml),
+  [`../pyproject.toml`](../pyproject.toml),
+  [`../CHANGE-PLAN.md`](../CHANGE-PLAN.md),
+  [`../CONTRIBUTING.md`](../CONTRIBUTING.md)
