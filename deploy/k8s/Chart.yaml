@@ -3,7 +3,7 @@ name: rag
 description: Retrieval-only vector search stack (Qdrant + indexer + API + MCP + web panel backend)
 type: application
 version: 0.1.0
-appVersion: "0.5.2"
+appVersion: "0.8.1"
 keywords:
   - rag
   - vector-search
