@@ -7,13 +7,20 @@ status — the facets are wrapped in their own try/except.
 """
 from fastapi import HTTPException
 
-from rag import config, control, lexical
+from rag import acl, config, control, lexical
 from rag.api import deps, settings
 from rag.api.services import freshness, lexical_channel, rerank as rerank_svc
 from rag.qdrant import QdrantError
 
 
-def build_status() -> dict:
+def build_status(principal=None) -> dict:
+    """Assemble the status for the authenticated principal.
+
+    TB-59 phase 1: for a scoped key the facet counts are restricted to the
+    principal's own scope (a foreign repo/source name must not leak through
+    the status), and an ``acl`` section reports the key configuration
+    (enabled flag, key count, unscoped principal names -- never secrets).
+    """
     try:
         info = deps.STORE.collection_info(config.COLLECTION)["result"]
         out = {
@@ -31,10 +38,12 @@ def build_status() -> dict:
         # Qdrant >= 1.12: POST /collections/{name}/facet with the "key" field
         # (the /facets + facet_name variants in 1.16.0 give 404). The facade
         # maps one call to one facet key, so the two keys are two calls.
-        facets = deps.STORE.facet(config.COLLECTION, "repo")
+        # TB-59: a scoped key sees only its own facet counts.
+        scope = acl.scope_filter(principal) if principal is not None else None
+        facets = deps.STORE.facet(config.COLLECTION, "repo", flt=scope)
         out["by_repo"] = {f["value"]: f["count"]
                           for f in facets.get("result", {}).get("hits", [])}
-        facets = deps.STORE.facet(config.COLLECTION, "source")
+        facets = deps.STORE.facet(config.COLLECTION, "source", flt=scope)
         out["by_source"] = {f["value"]: f["count"]
                             for f in facets.get("result", {}).get("hits", [])}
     except Exception:
@@ -93,4 +102,11 @@ def build_status() -> dict:
         out["history"]["points"] = result.get("result", {}).get("count")
     except Exception:
         pass  # points are not critical: the section keeps null on any error
+    # TB-59 phase 1: the key configuration. Names only -- secrets never leave
+    # the store; unscoped (full-access) keys are listed per the key lifecycle
+    out["acl"] = {
+        "enabled": deps.ACL_STORE.enabled,
+        "keys": len(deps.ACL_STORE.by_key),
+        "unscoped": [p.name for p in deps.ACL_STORE.unscoped_principals()],
+    }
     return out

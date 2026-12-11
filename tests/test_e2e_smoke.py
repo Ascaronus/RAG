@@ -14,13 +14,19 @@ budget pipeline and the real journaling. Only the edges are faked:
 
 The tests are deterministic: no sleeps, no clocks beyond fixed ISO stamps in
 the fake state files, no environment beyond the dummies conftest.py sets.
+
+TB-59 phase 1 additions: scoped keys reach the store with their forced
+kb/source/repo clauses, an explicit out-of-scope filter is a 403 before any
+embedding, /status carries the acl section and scopes the facet calls, the
+lexical channel receives the same scoped filter, the query cache is isolated
+per principal, and history points outside the key scope are filtered out.
 """
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
-from rag import config, control, events
+from rag import acl, config, control, events
 from rag.api import deps, settings
 from rag.api.main import app
 from rag.api.services import freshness, lexical_channel, results
@@ -461,3 +467,313 @@ def test_status_history_points_null_on_count_failure(client, store, monkeypatch)
     body = r.json()
     assert body["history"]["enabled"] is False
     assert body["history"]["points"] is None
+
+
+# ---------------- TB-59: scoped keys at the HTTP edge -------------------------------
+
+SCOPED_KEY = "scoped-key-alpha"
+SCOPED_HEADERS = {"x-api-key": SCOPED_KEY}
+
+
+def _acl_file(tmp_path, entries):
+    """Write an ACL file with the given entries and return its path."""
+    path = tmp_path / "acl.json"
+    path.write_text(json.dumps({"version": 1, "keys": entries}), encoding="utf-8")
+    return str(path)
+
+
+def _wire_store(monkeypatch, fake):
+    """Point every STORE binding at ``fake`` (the client fixture did it once)."""
+    monkeypatch.setattr(deps, "STORE", fake)
+    monkeypatch.setattr(lexical_channel, "STORE", fake)
+    monkeypatch.setattr(results, "STORE", fake)
+
+
+class CountingModel:
+    """Embedding stub with a call counter: proves 403 happens before embedding."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def embed(self, batch):
+        self.calls += 1
+        return [[0.25] * 4 for _ in batch]
+
+
+class FacetRecordingStore(FakeStore):
+    """FakeStore that also records the flt argument of every facet call."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.facet_flts: list[tuple[str, dict | None]] = []
+
+    def facet(self, collection, key, flt=None, exact=True, limit=20):
+        self.facet_flts.append((key, flt))
+        return super().facet(collection, key, flt, exact, limit)
+
+
+class KbRoutingStore(FakeStore):
+    """Returns hits that depend on the forced kb clause of the filter.
+
+    Used to prove the query cache is isolated per principal: each scoped key
+    must get its own hits back, never another key's cached result.
+    """
+
+    def dense_search(self, collection, vector, flt=None, limit=10, with_payload=True):
+        self._dispatch("dense_search", collection, [float(x) for x in vector], flt, limit)
+        kb = None
+        for clause in (flt or {}).get("must", []):
+            if clause.get("key") == "kb" and "match" in clause:
+                kb = clause["match"]["any"][0]
+        if kb is None:
+            return {"result": [_hit("p-all", "src/all.py", "org/all")]}
+        return {"result": [_hit(f"p-{kb}", f"src/{kb}.py", f"org/{kb}")]}
+
+
+def _payload_matches(payload: dict, flt: dict | None) -> bool:
+    """Minimal Qdrant-like evaluation of the must clauses build_filter emits."""
+    for clause in (flt or {}).get("must", []):
+        if "must_not" in clause:
+            c = clause["must_not"]
+            if payload.get(c["key"]) == c["match"]["value"]:
+                return False
+        elif "key" in clause:
+            match = clause.get("match", {})
+            if "any" in match and payload.get(clause["key"]) not in match["any"]:
+                return False
+            if "value" in match and payload.get(clause["key"]) != match["value"]:
+                return False
+    return True
+
+
+class PayloadFilteringStore(FakeStore):
+    """Applies the received filter to the canned points, like Qdrant would."""
+
+    def dense_search(self, collection, vector, flt=None, limit=10, with_payload=True):
+        self._dispatch("dense_search", collection, [float(x) for x in vector], flt, limit)
+        return {"result": [h for h in self.hits if _payload_matches(h["payload"], flt)]}
+
+
+def _hist_hit(pid: str, kb: str, is_history: bool) -> dict:
+    """A point with the access fields the scope filter checks."""
+    hit = _hit(pid, path=f"{'hist' if is_history else 'src'}/{pid}.py")
+    hit["payload"]["kb"] = kb
+    hit["payload"]["is_history"] = is_history
+    return hit
+
+
+def test_search_scoped_key_forces_scope_clauses_to_store(client, store, tmp_path, monkeypatch):
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "kb": ["team-a"], "repo": ["org/repo"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+    store.hits = [_hit()]
+    r = client.post("/search", json={"query": "config"}, headers=SCOPED_HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    # the forced clauses come first (kb, then repo: source is unrestricted)
+    assert flt == {"must": [
+        {"key": "kb", "match": {"any": ["team-a"]}},
+        {"key": "repo", "match": {"any": ["org/repo"]}},
+        HIST_OFF,
+    ]}
+
+
+def test_search_out_of_scope_filter_is_403_before_embedding(client, store, tmp_path, monkeypatch):
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "kb": ["team-a"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+    model = CountingModel()
+    monkeypatch.setattr(deps, "get_model", lambda: model)
+    r = client.post("/search",
+                    json={"query": "config", "filters": {"kb": "team-b"}},
+                    headers=SCOPED_HEADERS)
+    assert r.status_code == 403
+    assert "team-b" in r.json()["detail"]
+    # the scope boundary is checked before any embedding and any store I/O
+    assert model.calls == 0
+    assert not any(method == "dense_search" for method, _ in store.calls)
+    # the failure is journaled like any other search failure
+    events_list = events.read_events("api")
+    search_events = [e for e in events_list if e.get("type") == "search"]
+    assert search_events and search_events[-1]["ok"] is False
+
+
+@pytest.mark.parametrize("dim,value", [
+    ("source", "youtrack"), ("repo", "org/other"),
+])
+def test_search_out_of_scope_list_filter_is_403(client, store, tmp_path, monkeypatch, dim, value):
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "kb": ["team-a"],
+         "source": ["git"], "repo": ["org/repo"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+    model = CountingModel()
+    monkeypatch.setattr(deps, "get_model", lambda: model)
+    r = client.post("/search",
+                    json={"query": "config", "filters": {dim: [value]}},
+                    headers=SCOPED_HEADERS)
+    assert r.status_code == 403
+    assert model.calls == 0
+
+
+def test_search_unscoped_key_unchanged_with_acl_store_present(client, store, tmp_path, monkeypatch):
+    # the env key keeps working exactly as before, even when a file is loaded
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "kb": ["team-a"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+    r = client.post("/search",
+                    json={"query": "config", "filters": {"kb": "team-b"}},
+                    headers=HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    # no forced clauses: only the user's own filter and the history scope
+    assert flt == {"must": [
+        {"key": "kb", "match": {"any": ["team-b"]}},
+        HIST_OFF,
+    ]}
+
+
+def test_status_acl_section_env_only_store(client, store):
+    """Without an ACL file: disabled, one env key, listed as unscoped."""
+    r = client.post("/status", headers=HEADERS)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["acl"] == {
+        "enabled": False,
+        "keys": 1,
+        "unscoped": [acl.env_principal_name(KEY)],
+    }
+
+
+def test_status_acl_section_with_file_and_secrets_never_leak(client, store, tmp_path, monkeypatch):
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "kb": ["team-a"]},
+        {"name": "full", "key": "scoped-key-full"},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+    r = client.post("/status", headers=HEADERS)
+    assert r.status_code == 200
+    acl_section = r.json()["acl"]
+    assert acl_section["enabled"] is True
+    assert acl_section["keys"] == 3  # env key + two file entries
+    # only names: the unscoped ones are the env key and the scope-less file key
+    assert sorted(acl_section["unscoped"]) == sorted([
+        acl.env_principal_name(KEY), "full"])
+    text = r.text
+    assert SCOPED_KEY not in text
+    assert "scoped-key-full" not in text
+
+
+def test_status_facets_receive_scope_filter_for_scoped_key(client, store, tmp_path, monkeypatch):
+    fake = FacetRecordingStore()
+    _wire_store(monkeypatch, fake)
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "source": ["youtrack"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+    scope = {"must": [{"key": "source", "match": {"any": ["youtrack"]}}]}
+    r = client.post("/status", headers=SCOPED_HEADERS)
+    assert r.status_code == 200
+    assert fake.facet_flts[:2] == [("repo", scope), ("source", scope)]
+    # the unscoped env key still gets flt=None (the pre-TB-59 behaviour)
+    r = client.post("/status", headers=HEADERS)
+    assert r.status_code == 200
+    assert fake.facet_flts[2:] == [("repo", None), ("source", None)]
+
+
+def test_search_lexical_channel_receives_same_scope_filter(client, store, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "LEX_ENABLED", True)
+    monkeypatch.setattr(lexical_channel, "lex_available", lambda: True)
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "kb": ["team-a"], "repo": ["org/repo"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+    r = client.post("/search",
+                    json={"query": "config", "hybrid": True},
+                    headers=SCOPED_HEADERS)
+    assert r.status_code == 200
+    _coll, lex_flt, _limit = _call(store, "sparse_search")
+    _dcoll, _vec, dense_flt, _dlimit = _call(store, "dense_search")
+    # one code path: the lexical channel gets the very same scoped filter
+    assert lex_flt == dense_flt
+    assert lex_flt == {"must": [
+        {"key": "kb", "match": {"any": ["team-a"]}},
+        {"key": "repo", "match": {"any": ["org/repo"]}},
+        HIST_OFF,
+    ]}
+
+
+def test_search_cache_is_isolated_per_principal(client, store, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "SEARCH_CACHE_TTL", 300.0)
+    fake = KbRoutingStore()
+    _wire_store(monkeypatch, fake)
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": "key-alpha", "kb": ["alpha"]},
+        {"name": "beta", "key": "key-beta", "kb": ["beta"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+
+    def dense_calls():
+        return [m for m, _ in fake.calls if m == "dense_search"]
+
+    r1 = client.post("/search", json={"query": "q"},
+                     headers={"x-api-key": "key-alpha"})
+    assert r1.status_code == 200
+    assert r1.json()["results"][0]["id"] == "p-alpha"
+    r2 = client.post("/search", json={"query": "q"},
+                     headers={"x-api-key": "key-beta"})
+    assert r2.status_code == 200
+    # no cross-talk: beta gets its own hits, not alpha's cached result
+    assert r2.json()["results"][0]["id"] == "p-beta"
+    assert len(dense_calls()) == 2
+    # alpha again: served from the cache (no third dense call), own result
+    r3 = client.post("/search", json={"query": "q"},
+                     headers={"x-api-key": "key-alpha"})
+    assert r3.json()["results"][0]["id"] == "p-alpha"
+    assert len(dense_calls()) == 2
+    # the unscoped env key has its own cache entry: the full-corpus hit
+    r4 = client.post("/search", json={"query": "q"}, headers=HEADERS)
+    assert r4.json()["results"][0]["id"] == "p-all"
+    assert len(dense_calls()) == 3
+
+
+def test_search_history_points_outside_scope_are_filtered(client, store, tmp_path, monkeypatch):
+    """TB-63 integration: history points carry the same access fields, so the
+    scope filter drops the foreign ones without any special history logic."""
+    fake = PayloadFilteringStore()
+    fake.hits = [
+        _hist_hit("h-own-history", "team-a", True),    # in scope, history
+        _hist_hit("h-foreign-history", "team-b", True),  # foreign kb
+        _hist_hit("h-own-current", "team-a", False),    # in scope, current
+        _hist_hit("h-foreign-current", "team-b", False),  # foreign kb
+    ]
+    _wire_store(monkeypatch, fake)
+    path = _acl_file(tmp_path, [
+        {"name": "alpha", "key": SCOPED_KEY, "kb": ["team-a"]},
+    ])
+    monkeypatch.setattr(deps, "ACL_STORE", acl.build_store({KEY}, path))
+
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"history": "history"}},
+                    headers=SCOPED_HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(fake, "dense_search")
+    # the scope clause plus the history-only clause, no must_not is_history
+    assert flt == {"must": [
+        {"key": "kb", "match": {"any": ["team-a"]}},
+        {"key": "is_history", "match": {"value": True}},
+    ]}
+    assert [item["id"] for item in r.json()["results"]] == ["h-own-history"]
+
+    # "all" drops the history clause but keeps the scope: both own points
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"history": "all"}},
+                    headers=SCOPED_HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(fake, "dense_search")
+    assert flt == {"must": [{"key": "kb", "match": {"any": ["team-a"]}}]}
+    assert sorted(item["id"] for item in r.json()["results"]) == [
+        "h-own-current", "h-own-history"]

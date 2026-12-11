@@ -10,9 +10,9 @@ router = APIRouter()
 
 @router.post("/status")
 def status(request: Request):
-    check_key(request)
+    principal = check_key(request)
     try:
-        return status_svc.build_status()
+        return status_svc.build_status(principal)
     except HTTPException as e:
         if e.status_code == 502:
             # journal the outage (component/operation for the error filters);

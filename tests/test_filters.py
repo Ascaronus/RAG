@@ -4,9 +4,15 @@ TB-63: every filter set now carries a history scope clause by default:
 absent or "current" excludes the history points, "history" selects only
 them, "all" drops the clause. An invalid scope value or a non-integer
 date bound raises ValueError (the API layer turns these into 400).
+
+TB-59 phase 1: an optional principal adds forced kb/source/repo clauses
+first in the must list and raises ScopeError (the API layer turns it into
+403) when an explicit filter value is outside the principal's scope. An
+unscoped principal keeps the output byte-identical to the no-principal call.
 """
 import pytest
 
+from rag.acl import Principal, ScopeError, principal_clauses
 from rag.api.services.filters import build_filter
 
 # the two history clauses the contract fixes
@@ -124,3 +130,131 @@ def test_date_bounds_must_be_integer_timestamps():
         build_filter({"date_from": "x"}, [])
     with pytest.raises(ValueError):
         build_filter({"date_to": "not-a-number"}, [])
+
+
+# --- TB-59 phase 1: principal scope ------------------------------------------------
+
+def _kb_clause(*values):
+    return {"key": "kb", "match": {"any": list(values)}}
+
+
+def test_scoped_principal_clauses_come_first_in_must():
+    p = Principal(name="alpha", kb=("team-a",), source=("git",), repo=("org/repo",))
+    flt = build_filter(None, [], p)
+    assert flt == {"must": [
+        _kb_clause("team-a"),
+        {"key": "source", "match": {"any": ["git"]}},
+        {"key": "repo", "match": {"any": ["org/repo"]}},
+        HIST_OFF,
+    ]}
+    # the scope block is exactly principal_clauses, at the head of the list
+    assert flt["must"][:3] == principal_clauses(p)
+
+
+def test_scoped_principal_single_dimension_each():
+    kb_only = Principal(name="p", kb=("team-a",))
+    assert build_filter(None, [], kb_only) == {"must": [_kb_clause("team-a"), HIST_OFF]}
+    src_only = Principal(name="p", source=("git",))
+    assert build_filter(None, [], src_only) == {
+        "must": [{"key": "source", "match": {"any": ["git"]}}, HIST_OFF]}
+    repo_only = Principal(name="p", repo=("org/repo",))
+    assert build_filter(None, [], repo_only) == {
+        "must": [{"key": "repo", "match": {"any": ["org/repo"]}}, HIST_OFF]}
+
+
+def test_in_scope_explicit_value_keeps_user_and_scope_clauses():
+    # the intersection: the user's own kb clause AND the forced scope clause
+    p = Principal(name="alpha", kb=("team-a",))
+    flt = build_filter({"kb": "team-a"}, [], p)
+    kb_clauses = [m for m in flt["must"] if m.get("key") == "kb"]
+    assert kb_clauses == [_kb_clause("team-a"), _kb_clause("team-a")]
+    assert flt["must"] == [_kb_clause("team-a"), _kb_clause("team-a"), HIST_OFF]
+
+
+@pytest.mark.parametrize("dim,value", [
+    ("kb", "team-b"), ("source", "youtrack"), ("repo", "org/other"),
+])
+def test_explicit_out_of_scope_string_raises(dim, value):
+    p = Principal(name="alpha", **{dim: ("in-scope",)})
+    with pytest.raises(ScopeError):
+        build_filter({dim: value}, [], p)
+
+
+@pytest.mark.parametrize("dim,value", [
+    ("kb", ["team-b"]), ("source", ["youtrack"]), ("repo", ["org/other"]),
+])
+def test_explicit_out_of_scope_list_raises(dim, value):
+    p = Principal(name="alpha", **{dim: ("in-scope",)})
+    with pytest.raises(ScopeError):
+        build_filter({dim: value}, [], p)
+
+
+def test_partial_list_with_one_out_of_scope_raises():
+    # strict 403: a partially out-of-scope list is rejected, never narrowed
+    p = Principal(name="alpha", kb=("team-a", "team-b"))
+    with pytest.raises(ScopeError):
+        build_filter({"kb": ["team-a", "team-c"]}, [], p)
+
+
+def test_scope_check_runs_before_other_filter_validation():
+    # an out-of-scope value together with an invalid history value: the
+    # scope boundary wins (check_scope is the first step of build_filter)
+    p = Principal(name="alpha", kb=("team-a",))
+    with pytest.raises(ScopeError):
+        build_filter({"kb": "team-b", "history": "bogus"}, [], p)
+
+
+def test_unscoped_principal_output_identical_to_no_principal():
+    p = Principal(name="legacy")
+    cases = [
+        (None, []),
+        ({}, ["r1"]),
+        ({"source": "git"}, ["r1", "r2"]),
+        ({"kb": "team-b", "repo": "org/x"}, ["r1"]),
+        ({"history": "all"}, []),
+        ({"history": "history", "commit": "abc"}, []),
+        ({"date_from": 1, "date_to": 2, "max_tokens": 100}, []),
+    ]
+    for flt, repos in cases:
+        assert build_filter(flt, repos, p) == build_filter(flt, repos)
+
+
+def test_principal_and_repo_allowlist_coexist():
+    # the scope clause comes first, then the allow-list should-clause
+    p = Principal(name="alpha", source=("git",))
+    flt = build_filter(None, ["r1"], p)
+    assert flt["must"][0] == {"key": "source", "match": {"any": ["git"]}}
+    assert "should" in flt["must"][1]
+    assert flt["must"][1]["should"][0] == {"key": "repo", "match": {"any": ["r1"]}}
+    assert flt["must"][2] == HIST_OFF
+
+
+def test_principal_history_all_has_scope_clauses_but_no_history_clause():
+    p = Principal(name="alpha", kb=("team-a",))
+    assert build_filter({"history": "all"}, [], p) == {"must": [_kb_clause("team-a")]}
+
+
+def test_principal_history_current_and_default_keep_must_not_is_history():
+    p = Principal(name="alpha", repo=("org/repo",))
+    repo_clause = {"key": "repo", "match": {"any": ["org/repo"]}}
+    assert build_filter({"history": "current"}, [], p) == {
+        "must": [repo_clause, HIST_OFF]}
+    assert build_filter(None, [], p) == {"must": [repo_clause, HIST_OFF]}
+
+
+def test_principal_history_history_flips_the_clause():
+    p = Principal(name="alpha", repo=("org/repo",))
+    repo_clause = {"key": "repo", "match": {"any": ["org/repo"]}}
+    assert build_filter({"history": "history"}, [], p) == {
+        "must": [repo_clause, HIST_ON]}
+
+
+def test_principal_with_explicit_repo_filter_intersects_with_scope():
+    # both clauses present: the forced one and the user's one
+    p = Principal(name="alpha", repo=("org/repo",))
+    flt = build_filter({"repo": "org/repo"}, [], p)
+    assert flt["must"] == [
+        {"key": "repo", "match": {"any": ["org/repo"]}},
+        {"key": "repo", "match": {"any": ["org/repo"]}},
+        HIST_OFF,
+    ]

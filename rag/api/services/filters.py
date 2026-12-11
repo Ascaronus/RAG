@@ -10,7 +10,14 @@ Supported filter fields: ``repo``, ``path_prefix``, ``source``, ``kind``,
 ``kb``, ``max_tokens`` and the history filters (TB-63): ``history`` (scope:
 ``current``/``history``/``all``), ``commit``, ``branch`` and the
 ``date_from``/``date_to`` unix-second range over ``payload.commit_ts``.
+
+TB-59 phase 1: an optional ``principal`` (the authenticated key's scope) adds
+forced kb/source/repo clauses so out-of-scope points can never reach the
+results, and raises ``ScopeError`` (HTTP 403) when an explicit filter asks
+for a value outside the principal's scope. The same filter is handed to the
+lexical channel, so both channels are covered by one code path.
 """
+from rag.acl import Principal, ScopeError, check_scope, principal_clauses
 
 
 def _as_unix(value, name: str) -> int:
@@ -21,16 +28,25 @@ def _as_unix(value, name: str) -> int:
         raise ValueError(f"{name} must be an integer unix timestamp")
 
 
-def build_filter(flt: dict | None, repos: list[str]) -> dict | None:
-    """Index constraint: allowed repositories + user filters.
+def build_filter(flt: dict | None, repos: list[str],
+                 principal: Principal | None = None) -> dict | None:
+    """Index constraint: allowed repositories + user filters + key scope.
 
     The history clause (default: exclude history points) is applied
     independently of the repository allow-list, except for the ``all`` mode.
-    Raises ``ValueError`` on an invalid ``history`` value or a non-integer
-    ``date_from``/``date_to`` (the API layer turns these into 400).
+    The principal scope clauses (TB-59) are applied first and independently
+    of everything else. Raises ``ValueError`` on an invalid ``history`` value
+    or a non-integer ``date_from``/``date_to`` (the API layer turns these
+    into 400) and ``ScopeError`` on an explicit out-of-scope filter value
+    (the API layer turns it into 403).
     """
     must: list[dict] = []
     flt = flt or {}
+    # TB-59 phase 1: the key scope is the security boundary -- checked first,
+    # strict 403 on an explicit out-of-scope value, forced clauses otherwise
+    if principal is not None and not principal.unscoped:
+        check_scope(principal, flt)
+        must.extend(principal_clauses(principal))
     if repos and not flt.get("repo"):
         # The repository allow-list applies only to git points: for external
         # connectors payload.repo = host (youtrack.example.com), and a bare

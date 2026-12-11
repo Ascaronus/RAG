@@ -16,6 +16,6 @@ router = APIRouter()
 
 @router.post("/search")
 def search(request: Request, req: SearchRequest):
-    check_key(request)
+    principal = check_key(request)
     channel = (request.headers.get("x-rag-channel") or "api").strip().lower()[:16] or "api"
-    return search_svc.run_search(req, channel=channel)
+    return search_svc.run_search(req, channel=channel, principal=principal)

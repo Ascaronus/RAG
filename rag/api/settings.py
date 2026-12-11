@@ -143,3 +143,8 @@ SECRET_ENV = tuple(
     )
     if s
 )
+
+# The API-key ACL store (named keys with kb/source/repo scopes, TB-59 phase 1)
+# is built in rag.api.deps (ACL_STORE), not here: settings.py is the shared
+# key contract imported by the web panel too, and the ACL file belongs to the
+# api service alone (the web container does not mount the repos volume).
