@@ -70,6 +70,8 @@ The search combines meaning-based matching with keyword matching, including file
 
 > RAG stands for Retrieval-Augmented Generation. This project implements only the retrieval part: it does not generate answers or run a chat LLM. It uses a compact embedding model to represent text for search. An external AI assistant can use the retrieved excerpts to generate an answer, but search relevance and AI-generated conclusions are not guaranteed to be correct.
 
+![RAG demo: connect an AI agent via MCP](assets/rag-demo-preview.gif)
+
 ## Features
 
 ### Search and knowledge freshness
