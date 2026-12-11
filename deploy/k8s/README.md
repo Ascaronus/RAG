@@ -35,7 +35,22 @@ helm install rag ./deploy/k8s \
 | `secrets.existingSecret` | — | внешний Secret вместо генерируемого чартом |
 | `web.dockerSocket` | `false` | доступ к docker.sock для управления контейнерами |
 | `config.repos` | — | список `org/repo` для индексации |
+| `config.vectorBackend` | `""` | `RAG_VECTOR_BACKEND`: `qdrant` (default) или `sqlite`; api и indexer должны использовать один и тот же бэкенд |
+| `config.vectorSqlitePath` | `""` | `RAG_VECTOR_SQLITE_PATH`; api и indexer должны смотреть в один файл |
+| `config.distributed` | `false` | `RAG_DISTRIBUTED`; включите ПЕРЕД тем, как поднимать `indexer.replicas` > 1 (claims с TTL, TB-58). `RAG_WORKER_ID` намеренно не выставляется — по умолчанию это hostname пода |
+| `config.claimTtlSec` | `""` | `RAG_CLAIM_TTL_SEC` (default 900 в коде) |
+| `config.graphEnabled` | `""` | `RAG_GRAPH_ENABLED` (default в API: on) |
+| `config.graphBonus` | `""` | `RAG_GRAPH_BONUS` (default в API: 0.05) |
+| `config.kbMap` | `""` | `RAG_KB_MAP`; пусто = выключено |
+| `config.ocrUrl` | `""` | `RAG_OCR_URL`; пусто = OCR выключен |
+| `config.ocrTimeoutSec` | `""` | `RAG_OCR_TIMEOUT` (default 30 в коде) |
+| `secrets.ocrApiKey` | `""` | `RAG_OCR_API_KEY` — ключ внешнего OCR (секрет) |
 | `config.extra` | `{}` | произвольные переменные окружения всем сервисам |
+
+Batch D+E (vector backend, distributed indexing, graph bonus, KB map, OCR)
+теперь first-class в `config.*` и `secrets.ocrApiKey` — пробрасывать эти
+переменные через `config.extra` больше не нужно (хотя `config.extra` по-прежнему
+работает как passthrough во все сервисы).
 
 Полный список — в `values.yaml`.
 

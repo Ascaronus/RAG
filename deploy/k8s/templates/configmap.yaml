@@ -55,6 +55,33 @@ data:
   {{- with .Values.config.logPaths }}
   RAG_LOG_PATHS: {{ . | quote }}
   {{- end }}
+  {{- with .Values.config.vectorBackend }}
+  RAG_VECTOR_BACKEND: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.vectorSqlitePath }}
+  RAG_VECTOR_SQLITE_PATH: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.distributed }}
+  RAG_DISTRIBUTED: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.claimTtlSec }}
+  RAG_CLAIM_TTL_SEC: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.graphEnabled }}
+  RAG_GRAPH_ENABLED: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.graphBonus }}
+  RAG_GRAPH_BONUS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.kbMap }}
+  RAG_KB_MAP: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.ocrUrl }}
+  RAG_OCR_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.ocrTimeoutSec }}
+  RAG_OCR_TIMEOUT: {{ . | quote }}
+  {{- end }}
   {{- range $key, $value := .Values.config.extra }}
   {{ $key }}: {{ $value | quote }}
   {{- end }}

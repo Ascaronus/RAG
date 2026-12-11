@@ -6,7 +6,10 @@ metadata:
     {{- include "rag.labels" . | nindent 4 }}
     app.kubernetes.io/component: indexer
 spec:
-  # >1 replica is unsafe: two indexers writing one collection race each other.
+  # >1 replica is allowed only with config.distributed=true (RAG_DISTRIBUTED):
+  # indexers coordinate via claims with TTL (TB-58). Without distributed
+  # indexing keep 1 replica — two indexers writing one collection race each
+  # other.
   replicas: {{ .Values.indexer.replicas }}
   # Recreate: the shared RWO PVC must detach before the new pod attaches.
   strategy:
