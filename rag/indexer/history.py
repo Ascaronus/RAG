@@ -1,0 +1,382 @@
+"""History indexing (TB-63): old commits and branches in the same collection.
+
+Opt-in (``RAG_HISTORY_ENABLED``, default off): when off the module is inert
+and the index stays byte-for-byte like 0.6.0. When on, each sync cycle
+backfills the commits between the recorded branch tips and the current tips,
+and a retention pass keeps at most ``RAG_HISTORY_KEEP`` versions per
+(branch, path), with an optional age cap (``RAG_HISTORY_MAX_AGE_DAYS``).
+
+History points carry the same access fields (kind/source/repo/kb/path) as the
+current ones, so the TB-59 ACL enforcement applies to them without separate
+logic; they are additionally marked with ``is_history``/``branch``/``commit_ts``
+and get their own point ids (``history_point_id``), so an old version never
+overwrites the current one and a re-run of a backfill is an idempotent upsert.
+
+Branch tips advance incrementally: only commits newer than the recorded tip are
+backfilled. A force-push (the recorded tip is no longer an ancestor of the new
+tip) drops the branch's history points and re-backfills the window; a branch
+deleted on origin has its history points removed. The current tip itself is
+never written as history: the regular sync indexes it as current points.
+
+Distributed mode: the per-repo job runs under its own file claim
+``history:<slug>`` (the same primitives as the sync claims), so exactly one
+replica backfills a repo per cycle.
+"""
+from __future__ import annotations
+
+import hashlib
+import time
+import uuid
+from typing import TYPE_CHECKING
+
+from rag import events
+from rag.chunking import chunk_point_id, chunk_text, get_encoding, indexable
+from rag.indexer import settings
+from rag.indexer import store as idx_store
+from rag.indexer.gitops import (
+    commit_timestamp, ensure_history_clone, git, git_bytes, is_ancestor,
+    remote_branches,
+)
+from rag.indexer.indexing import git_blob_url
+from rag.indexer.state import save_state
+from rag.kb import kb_for
+from rag.secrets import scrub_secrets
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, fastembed is an image dependency
+    from fastembed import TextEmbedding
+
+# Claim key prefix of the per-repo history job (distributed mode, TB-63).
+HISTORY_CLAIM_PREFIX = "history:"
+
+
+def _journal(event_type: str, body: dict):
+    events.append_event("indexing", {
+        "type": event_type,
+        "run_id": events.current_run(),
+        **body,
+    })
+
+
+def history_point_id(branch: str, commit: str, text: str) -> str:
+    """Content-addressed id of a history chunk: stable per (branch, commit, text).
+
+    Deliberately different from the current point id (``chunk_point_id``): an
+    old version must never overwrite the current one, and re-running a backfill
+    over the same commit is an idempotent upsert.
+    """
+    return str(uuid.uuid5(uuid.NAMESPACE_URL,
+                          f"history:{branch}:{commit}:{chunk_point_id(text)}"))
+
+
+def selected_branches(repo_dir, available: list[str]) -> list[str]:
+    """Branch names to process, per ``RAG_HISTORY_BRANCHES``.
+
+    Empty = the default branch (the checked-out branch, then "main", then the
+    first available); "*" = every remote branch; otherwise the explicit list
+    (names missing on origin are skipped).
+    """
+    raw = settings.HISTORY_BRANCHES
+    if isinstance(raw, (list, tuple)):
+        wanted = [str(b).strip() for b in raw if str(b).strip()]
+    else:
+        raw = str(raw).strip()
+        if raw == "*":
+            return list(available)
+        wanted = [b.strip() for b in raw.split(",") if b.strip()]
+    if not wanted:
+        try:
+            head = git(repo_dir, "rev-parse", "--abbrev-ref", "HEAD")
+        except RuntimeError:
+            head = ""
+        if head and head in available:
+            return [head]
+        if "main" in available:
+            return ["main"]
+        return available[:1]
+    return [b for b in wanted if b in available]
+
+
+def branch_commits(repo_dir, tip: str, old: str | None = None,
+                   depth: int = 50) -> list[tuple[str, int]]:
+    """Commits to backfill for a branch: ``(old, tip]`` minus the tip, oldest first.
+
+    The tip commit is indexed as current points by the regular sync, so the
+    history covers everything strictly older. ``old`` is the previously
+    recorded tip (a normal advance); without it the last ``depth`` commits are
+    used (the first backfill over a branch or a force-push re-window).
+    """
+    if old:
+        shas = git(repo_dir, "rev-list", "--reverse", f"{old}..{tip}").split()
+    else:
+        shas = git(repo_dir, "rev-list", "--reverse",
+                   "--max-count", str(depth + 1), tip).split()
+    if shas and shas[-1] == tip:
+        shas.pop()
+    return [(sha, commit_timestamp(repo_dir, sha)) for sha in shas]
+
+
+def commit_files(repo_dir, sha: str) -> list[str]:
+    """Files changed in a commit.
+
+    A root or shallow-boundary commit (no parent object in the clone) is
+    treated as "the whole tree changed here": its file versions are the oldest
+    available. Merge commits produce an empty diff-tree list without -m, so
+    their conflict resolutions are not backfilled (documented limitation).
+    """
+    parents = git(repo_dir, "rev-list", "--no-walk", "--parents", sha).split()
+    if len(parents) <= 1:
+        out = git(repo_dir, "ls-tree", "-r", "--name-only", sha)
+    else:
+        out = git(repo_dir, "diff-tree", "--no-commit-id", "--name-only", "-r", sha)
+    return [line for line in out.splitlines() if line]
+
+
+def backfill_commit(model: "TextEmbedding", slug: str, repo_dir, branch: str,
+                    sha: str, ts: int) -> int:
+    """One commit: its changed files become history points. Returns the count.
+
+    Same write order as the current path: ALL the embeddings first, then the
+    upsert; a file whose content cannot be read at this commit (added later,
+    deleted here, too large) is skipped without touching anything else.
+    """
+    made = 0
+    enc = get_encoding()
+    kb = kb_for(settings.KB_MAP, settings.KB_DEFAULT, "git", slug)
+    for rel in commit_files(repo_dir, sha):
+        if not indexable(rel):
+            continue
+        try:
+            raw = git_bytes(repo_dir, "show", f"{sha}:{rel}")
+        except RuntimeError:
+            continue  # the file does not exist at this commit
+        if len(raw) > settings.MAX_FILE_KB * 1024:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        text, scrubbed = scrub_secrets(text)
+        if scrubbed:
+            print(f"[secret-scrub] history {slug}@{sha[:8]}:{rel}: {scrubbed} "
+                  f"values replaced with [REDACTED]", flush=True)
+        if not text.strip():
+            continue
+        chunks = chunk_text(text, rel)
+        prepared = []  # (id, text, vector)
+        for start in range(0, len(chunks), 8):
+            batch = chunks[start:start + 8]
+            vectors = list(model.embed(batch))
+            for vec, txt in zip(vectors, batch):
+                vec = [float(x) for x in vec]
+                if len(vec) != settings.DIM:
+                    raise RuntimeError(
+                        f"vector {len(vec)} != EMBED_DIM {settings.DIM} "
+                        f"— model and config diverged")
+                prepared.append((history_point_id(branch, sha, txt), txt, vec))
+        for start in range(0, len(prepared), 8):
+            points = []
+            for i, (pid, txt, vec) in enumerate(prepared[start:start + 8], start=start):
+                points.append({
+                    "id": pid,
+                    "vector": vec,
+                    "payload": {
+                        "kind": "code",
+                        "source": "git",
+                        "repo": slug,
+                        "kb": kb,
+                        "path": rel,
+                        "url": git_blob_url(slug, sha, rel),
+                        "commit": sha,
+                        "hash": hashlib.sha256(
+                            txt.encode("utf-8", errors="ignore")).hexdigest(),
+                        "chunk": i,
+                        "title": rel,
+                        "text": txt[:8000],
+                        "token_count": len(enc.encode_ordinary(txt[:8000])),
+                        # history markers (TB-63): the access fields above are
+                        # the same as on current points, so the TB-59 enforcement
+                        # applies to history without separate logic
+                        "is_history": True,
+                        "branch": branch,
+                        "commit_ts": ts,
+                    },
+                })
+            idx_store.upsert_points(points)
+            made += len(points)
+    return made
+
+
+def _scroll_history(slug: str, extra_must: list[dict] | None = None,
+                    with_payload: bool = False) -> list[dict]:
+    """All history points of a repo (paginated scroll over the dense collection)."""
+    flt = {
+        "must": [
+            {"key": "repo", "match": {"value": slug}},
+            {"key": "is_history", "match": {"value": True}},
+        ],
+    }
+    if extra_must:
+        flt["must"].extend(extra_must)
+    points, offset = [], None
+    try:
+        while True:
+            res = idx_store.STORE.scroll(
+                settings.COLLECTION, flt=flt, limit=256,
+                with_payload=with_payload, offset=offset,
+            ).get("result", {})
+            points.extend(res.get("points", []))
+            offset = res.get("next_page_offset")
+            if not offset:
+                return points
+    except Exception as e:
+        # a missing collection (nothing indexed yet) or a store failure is not
+        # a history-job failure: the pass simply has nothing to act on, and a
+        # partial page only ever leaves unseen points untouched
+        print(f"[history] scroll failed for {slug}: {str(e)[:200]}", flush=True)
+        return points
+
+
+def delete_branch_points(slug: str, branch: str) -> int:
+    """Removes every history point of one branch (force-push, branch deleted)."""
+    points = _scroll_history(slug, extra_must=[
+        {"key": "branch", "match": {"value": branch}},
+    ])
+    ids = [p["id"] for p in points]
+    if ids:
+        idx_store.delete_ids(ids)
+    return len(ids)
+
+
+def delete_repo_history(slug: str) -> int:
+    """Removes every history point of a repo dropped from RAG_REPOS.
+
+    ``sweep_orphans`` never touches history points (they are not orphans of the
+    current state), so the removal path in sync_all calls this explicitly.
+    """
+    points = _scroll_history(slug)
+    ids = [p["id"] for p in points]
+    if ids:
+        idx_store.delete_ids(ids)
+    return len(ids)
+
+
+def apply_retention(slug: str) -> dict | None:
+    """Prunes the history of a repo down to the retention policy.
+
+    Computed from the index (not state.json): a scroll over the repo's history
+    points grouped by (branch, path); per group the newest ``RAG_HISTORY_KEEP``
+    versions are kept (ties on the commit second broken by sha, so the result
+    is deterministic) and the rest are removed. Points whose ``commit_ts`` is
+    older than ``RAG_HISTORY_MAX_AGE_DAYS`` go as well when the cap is set.
+    Returns ``{"removed", "kept"}`` or None when there was nothing to do.
+    """
+    points = _scroll_history(slug, with_payload=True)
+    if not points:
+        return None
+    keep_n = settings.HISTORY_KEEP
+    max_age = settings.HISTORY_MAX_AGE_DAYS
+    cutoff = int(time.time()) - max_age * 86400 if max_age > 0 else 0
+    groups: dict[tuple, list[dict]] = {}
+    for p in points:
+        pl = p.get("payload") or {}
+        groups.setdefault((pl.get("branch", ""), pl.get("path", "")), []).append(p)
+    doomed: list[str] = []
+    kept = 0
+    for group in groups.values():
+        group.sort(key=lambda p: (
+            -int((p.get("payload") or {}).get("commit_ts") or 0),
+            str((p.get("payload") or {}).get("commit") or ""),
+        ))
+        for rank, p in enumerate(group):
+            ts = int((p.get("payload") or {}).get("commit_ts") or 0)
+            if rank >= keep_n or (cutoff and ts and ts < cutoff):
+                doomed.append(p["id"])
+            else:
+                kept += 1
+    if doomed:
+        idx_store.delete_ids(doomed)
+    return {"removed": len(doomed), "kept": kept}
+
+
+def sync_repo_history(model: "TextEmbedding", state: dict, slug: str) -> dict | None:
+    """One history job for a repo: branch tips, backfill, cleanup, retention.
+
+    Returns per-cycle stats ``{"branches", "commits", "points", "removed"}``
+    (None when the feature is off or nothing happened). A paused cycle stops at
+    a saved batch boundary: a branch whose backfill was interrupted does NOT
+    record its new tip, so the next cycle redoes it (the upsert is idempotent).
+    """
+    if not settings.HISTORY_ENABLED:
+        return None
+    from rag import control
+    repo_dir = ensure_history_clone(slug, settings.HISTORY_DEPTH)
+    st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
+    hist = st.setdefault("history", {"branches": {}, "backfilled": {}})
+    branches = hist.setdefault("branches", {})
+    backfilled = hist.setdefault("backfilled", {})
+
+    available = remote_branches(repo_dir)
+    stats = {"branches": 0, "commits": 0, "points": 0, "removed": 0}
+
+    # branches deleted on origin: their history points are stale
+    for b in [b for b in branches if b not in available]:
+        removed = delete_branch_points(slug, b)
+        branches.pop(b, None)
+        stats["removed"] += removed
+        _journal("history_retention", {"repo": slug, "branch": b,
+                                       "removed": removed, "reason": "branch deleted"})
+
+    for branch in selected_branches(repo_dir, available):
+        if control.is_paused():
+            save_state(state)
+            return stats if stats["branches"] or stats["removed"] else None
+        tip = git(repo_dir, "rev-parse", f"origin/{branch}")
+        old_tip = (branches.get(branch) or {}).get("tip") or ""
+        if old_tip == tip:
+            continue
+        if old_tip and is_ancestor(repo_dir, old_tip, tip):
+            commits = branch_commits(repo_dir, tip, old=old_tip)
+        else:
+            # first backfill over the branch, or a force-push: the points of the
+            # old window (if any) describe commits that no longer exist
+            if old_tip:
+                stats["removed"] += delete_branch_points(slug, branch)
+            commits = branch_commits(repo_dir, tip, depth=settings.HISTORY_DEPTH)
+        started = time.monotonic()
+        made = 0
+        paused = False
+        for sha, ts in commits:
+            if control.is_paused():
+                paused = True
+                break
+            try:
+                made += backfill_commit(model, slug, repo_dir, branch, sha, ts)
+            except Exception as e:
+                # a failing commit does not stop the branch: it is journalled
+                # and the branch tip is still recorded (the next advance window
+                # starts after it; a re-trigger re-does nothing by design)
+                _journal("history_error", {"repo": slug, "branch": branch,
+                                           "commit": sha, "error": str(e)[:300]})
+                print(f"[{slug}] history {branch}@{sha[:8]}: {e}", flush=True)
+            backfilled[sha] = ts
+        if paused:
+            # the tip is NOT recorded: the next cycle redoes this branch from
+            # the old tip (idempotent upserts, no duplicates)
+            save_state(state)
+            return stats if stats["branches"] or stats["removed"] else None
+        branches[branch] = {"tip": tip}
+        stats["branches"] += 1
+        stats["commits"] += len(commits)
+        stats["points"] += made
+        _journal("history_backfill", {"repo": slug, "branch": branch,
+                                      "commits": len(commits), "points": made,
+                                      "duration_ms": round(
+                                          (time.monotonic() - started) * 1000, 1)})
+        save_state(state)
+
+    retention = apply_retention(slug)
+    if retention and retention.get("removed"):
+        stats["removed"] += retention["removed"]
+        _journal("history_retention", {"repo": slug,
+                                       "removed": retention["removed"],
+                                       "kept": retention.get("kept", 0),
+                                       "reason": "keep policy"})
+    save_state(state)
+    return stats if stats["branches"] or stats["removed"] else None

@@ -10,7 +10,7 @@ import pytest
 from rag import control
 from rag import events as ev
 from rag.api.services import freshness
-from rag.indexer import claims, settings, state, sync
+from rag.indexer import claims, history, settings, state, sync
 
 
 def _ts(dt: datetime) -> str:
@@ -308,3 +308,55 @@ def test_distributed_source_unclaimed_is_claimed_and_synced(tmp_path, monkeypatc
     assert indexed == ["d1"]
     data = json.loads(claims._claim_path("demo:host").read_text(encoding="utf-8"))
     assert data["worker"] == "w2"
+
+
+# --- TB-63: the history job runs under its own namespaced claim -------------------
+
+def test_history_claim_runs_the_job_once_per_replica(tmp_path, monkeypatch, capsys):
+    """The history:<slug> claim makes the backfill job single-replica: the
+    second worker skips it, exactly one replica runs the job per cycle."""
+    monkeypatch.setattr(control, "CONTROL_DIR", tmp_path / "control")
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path / "events")
+    monkeypatch.setattr(claims, "REPOS_DIR", tmp_path / "repos")
+    monkeypatch.setattr(settings, "DISTRIBUTED_ENABLED", True)
+    monkeypatch.setattr(settings, "WORKER_ID", "w1")
+    key = f"{history.HISTORY_CLAIM_PREFIX}owner/repo"
+    ran: list[str] = []
+
+    def cycle(worker: str):
+        """One replica's cycle gate for the history job of owner/repo."""
+        monkeypatch.setattr(settings, "WORKER_ID", worker)
+        if sync._distrib_claim(key):
+            ran.append(worker)
+
+    cycle("w1")  # first replica: claims and runs
+    cycle("w2")  # second replica: the fresh claim of w1 skips it
+    assert ran == ["w1"]
+    assert "[distrib] skip history:owner/repo: claimed by w1" in capsys.readouterr().out
+    data = json.loads(claims._claim_path(key).read_text(encoding="utf-8"))
+    assert data["worker"] == "w1"
+
+
+def test_history_claim_is_namespaced_apart_from_the_repo_claim(tmp_path, monkeypatch):
+    """A worker can hold the repo claim and the history claim at the same
+    time: the two claim files are distinct keys on the shared volume."""
+    monkeypatch.setattr(claims, "REPOS_DIR", tmp_path / "repos")
+    monkeypatch.setattr(settings, "DISTRIBUTED_ENABLED", True)
+    monkeypatch.setattr(settings, "WORKER_ID", "w1")
+    hist_key = f"{history.HISTORY_CLAIM_PREFIX}owner/repo"
+    assert sync._distrib_claim("owner/repo") is True
+    assert sync._distrib_claim(hist_key) is True
+    repo_claim = claims._claim_path("owner/repo")
+    hist_claim = claims._claim_path(hist_key)
+    assert repo_claim.exists() and hist_claim.exists()
+    assert repo_claim != hist_claim
+    # the history claim key carries the prefix verbatim (percent-encoded on disk)
+    assert "history" in hist_claim.name
+
+
+def test_single_worker_history_job_never_claims(tmp_path, monkeypatch):
+    """Default mode: the history gate passes without creating any claim file."""
+    monkeypatch.setattr(claims, "REPOS_DIR", tmp_path / "repos")
+    monkeypatch.setattr(settings, "DISTRIBUTED_ENABLED", False)
+    assert sync._distrib_claim(f"{history.HISTORY_CLAIM_PREFIX}owner/repo") is True
+    assert not (tmp_path / "repos" / "claims").exists()

@@ -88,6 +88,8 @@ The search combines meaning-based matching with keyword matching, including file
 | Context budget | A configurable budget for retrieved excerpts (2,048 tokens by default) is measured with a tokenizer rather than estimated from text length. |
 | Query caching | An optional cache serves repeated requests within a configured lifetime without recomputing embeddings or querying Qdrant again. |
 
+**Optional history indexing.** RAG can also index the history of your git repositories — old commits and branches — alongside the current state. The feature is off by default, and index growth is controlled by a retention policy that is configured together with enabling it. Details: [docs/INDEXING.md](docs/INDEXING.md).
+
 ### Integrations and infrastructure
 
 | Feature | Why it matters |

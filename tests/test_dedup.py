@@ -59,7 +59,7 @@ def repo_env(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "sweep_orphans", lambda *a, **k: None)
     monkeypatch.setattr(sync, "save_state", lambda state: None)
 
-    def fake_index_file(model, slug, commit, rel, repo_dir):
+    def fake_index_file(model, slug, commit, rel, repo_dir, branch="", commit_ts=0):
         calls["indexed"].append((slug, rel))
         return [f"{slug}:{rel}:id"]
 

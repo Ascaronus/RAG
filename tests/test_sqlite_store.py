@@ -292,6 +292,71 @@ def test_filter_repo_allowlist_shape(store):
     assert got == {"g1"}
 
 
+# --- TB-63: the history filter shapes are evaluated by the sqlite backend ----------
+
+def _history_store(store):
+    store.create_collection("code", 2)
+    store.upsert_points("code", [
+        # a current point: no is_history key at all
+        _point("cur", [1.0, 0.0], text="current", repo="o/r", source="git",
+               kind="code", kb="default", path="src/app.py", token_count=10),
+        # two history points on different branches and timestamps
+        _point("h1", [0.0, 1.0], text="old one", repo="o/r", source="git",
+               kind="code", kb="default", path="src/app.py", token_count=10,
+               is_history=True, branch="main", commit_ts=1000),
+        _point("h2", [0.0, 1.0], text="old two", repo="o/r", source="git",
+               kind="code", kb="default", path="src/app.py", token_count=10,
+               is_history=True, branch="dev", commit_ts=3000),
+    ])
+
+
+def test_filter_history_scope_shapes(store):
+    _history_store(store)
+    # absent and "current": the must_not clause hides the history points
+    for flt_in in ({}, {"history": "current"}):
+        flt = build_filter(flt_in, [])
+        assert {"must_not": {"key": "is_history", "match": {"value": True}}} in flt["must"]
+        got = {p["id"] for p in store.scroll("code", flt=flt, limit=10)["result"]["points"]}
+        assert got == {"cur"}, flt_in
+        got = {h["id"] for h in store.dense_search("code", [1.0, 0.0], flt, 10)["result"]}
+        assert got == {"cur"}, flt_in
+        assert store.count("code", flt)["result"]["count"] == 1
+    # "history": the must clause selects only the history points
+    flt = build_filter({"history": "history"}, [])
+    got = {p["id"] for p in store.scroll("code", flt=flt, limit=10)["result"]["points"]}
+    assert got == {"h1", "h2"}
+    # "all": no history clause. Alone it collapses to None (no clause left),
+    # so pair it with a repo filter to keep a non-None constraint and prove
+    # the is_history clause is really absent while every point survives
+    assert build_filter({"history": "all"}, []) is None
+    flt = build_filter({"history": "all", "repo": "o/r"}, [])
+    assert not any(c.get("key") == "is_history" for c in flt["must"])
+    got = {p["id"] for p in store.scroll("code", flt=flt, limit=10)["result"]["points"]}
+    assert got == {"cur", "h1", "h2"}
+
+
+def test_filter_commit_ts_range_and_commit_branch(store):
+    _history_store(store)
+    # the date window is a range over the integer commit_ts payload index
+    flt = build_filter({"history": "history", "date_from": 1500, "date_to": 3000}, [])
+    assert {"key": "commit_ts", "range": {"gte": 1500, "lte": 3000}} in flt["must"]
+    got = {p["id"] for p in store.scroll("code", flt=flt, limit=10)["result"]["points"]}
+    assert got == {"h2"}  # h1 (ts 1000) is below the window
+    # a point without commit_ts never passes a range constraint
+    store.upsert_points("code", [_point("h3", [0.0, 1.0], text="no ts",
+                                        repo="o/r", source="git", is_history=True,
+                                        branch="main")])
+    flt = build_filter({"history": "history", "date_from": 0}, [])
+    got = {p["id"] for p in store.scroll("code", flt=flt, limit=10)["result"]["points"]}
+    assert "h3" not in got
+    # commit and branch are any-shape keyword matches
+    flt = build_filter({"history": "history", "branch": "main"}, [])
+    got = {p["id"] for p in store.scroll("code", flt=flt, limit=10)["result"]["points"]}
+    assert got == {"h1", "h3"}
+    flt = build_filter({"history": "history", "commit": ["abc"]}, [])
+    assert {"key": "commit", "match": {"any": ["abc"]}} in flt["must"]
+
+
 # --- sparse search (the lexical channel) ------------------------------------------------------
 
 def test_sparse_search_shape_and_ranking(store):

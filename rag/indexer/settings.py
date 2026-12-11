@@ -63,6 +63,26 @@ WORKER_ID = os.environ.get("RAG_WORKER_ID", "").strip() or socket.gethostname()
 # default cycles (SYNC_INTERVAL_SEC = 300) before the work is re-picked.
 CLAIM_TTL_SEC = int(os.environ.get("RAG_CLAIM_TTL_SEC", "900"))
 
+# History indexing (TB-63): opt-in backfill of old commits and branches into
+# the same collection. Off by default: the default search keeps returning the
+# current state only and the index stays byte-for-byte like 0.6.0. Enabling is
+# an operator decision paired with the retention policy below (owner decision
+# 2026-12-10, CHANGE-PLAN.md).
+HISTORY_ENABLED = os.environ.get("RAG_HISTORY_ENABLED", "").strip().lower() not in ("", "0", "false", "no")
+# How deep the history goes per branch: the fetch depth and the backfill window
+# for the first pass over a branch. Default 50.
+HISTORY_DEPTH = int(os.environ.get("RAG_HISTORY_DEPTH", "50"))
+# Branch selection: empty = the default branch only; "*" = every remote branch;
+# or an explicit comma-separated list of branch names.
+HISTORY_BRANCHES = os.environ.get("RAG_HISTORY_BRANCHES", "").strip()
+# Retention (a retention policy is mandatory when history is on): keep at most
+# this many versions per (branch, path); older versions are pruned by the
+# retention pass in rag.indexer.history. Default 20.
+HISTORY_KEEP = int(os.environ.get("RAG_HISTORY_KEEP", "20"))
+# Optional age cap in days: history points whose commit is older than this are
+# pruned too. 0 (default) = no age pruning.
+HISTORY_MAX_AGE_DAYS = int(os.environ.get("RAG_HISTORY_MAX_AGE_DAYS", "0"))
+
 # The hybrid's lexical channel (stage 6): indexer-side enable rule (see above).
 LEX_ENABLED = os.environ.get("RAG_LEX_ENABLED", "1").strip().lower() not in ("0", "false", "no", "")
 

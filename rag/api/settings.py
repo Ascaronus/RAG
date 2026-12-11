@@ -96,6 +96,14 @@ GRAPH_BONUS = float(os.environ.get("RAG_GRAPH_BONUS", "0.05"))
 # Empty string = mode disabled.
 JUNK_PATHS = [s.strip().lower() for s in os.environ.get("RAG_JUNK_PATHS", "").split(",") if s.strip()]
 
+# ---------------- history indexing (TB-63) ----------------
+# Opt-in indexing of git history (commits and branches) by the indexer:
+# history points carry payload.is_history=true, branch and commit_ts. Off by
+# default: with the flag unset the collection keeps the 0.6.0 shape and the
+# search behaves exactly as before. The API only reports the flag in /status;
+# the indexer owns the actual indexing.
+HISTORY_ENABLED = os.environ.get("RAG_HISTORY_ENABLED", "").strip().lower() not in ("", "0", "false", "no")
+
 # ---------------- stage-2 reranker (TB-50) ----------------
 # Optional cross-encoder pass over the top-N stage-1 candidates. OFF by default:
 # the offline sweep on the 48-case golden set showed the best blend config

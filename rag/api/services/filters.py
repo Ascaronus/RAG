@@ -5,11 +5,30 @@ directly testable. The traps this encodes are documented in docs/AGENTS.md:
 filters only ever arrive inside the nested ``filters`` object, and an explicit
 ``repo`` filter is hard (it drops the external sources), while the allow-list
 without ``repo`` must not drop them.
+
+Supported filter fields: ``repo``, ``path_prefix``, ``source``, ``kind``,
+``kb``, ``max_tokens`` and the history filters (TB-63): ``history`` (scope:
+``current``/``history``/``all``), ``commit``, ``branch`` and the
+``date_from``/``date_to`` unix-second range over ``payload.commit_ts``.
 """
 
 
+def _as_unix(value, name: str) -> int:
+    """Strict integer conversion for the date range bounds."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer unix timestamp")
+
+
 def build_filter(flt: dict | None, repos: list[str]) -> dict | None:
-    """Index constraint: only allowed repositories + user filters."""
+    """Index constraint: allowed repositories + user filters.
+
+    The history clause (default: exclude history points) is applied
+    independently of the repository allow-list, except for the ``all`` mode.
+    Raises ``ValueError`` on an invalid ``history`` value or a non-integer
+    ``date_from``/``date_to`` (the API layer turns these into 400).
+    """
     must: list[dict] = []
     flt = flt or {}
     if repos and not flt.get("repo"):
@@ -33,6 +52,30 @@ def build_filter(flt: dict | None, repos: list[str]) -> dict | None:
     if flt.get("kb"):
         # knowledge bases (plan item 23): same any-shape as source/kind
         must.append({"key": "kb", "match": {"any": [flt["kb"]] if isinstance(flt["kb"], str) else flt["kb"]}})
+    # history scope (TB-63), applied regardless of the repository allow-list:
+    # absent or "current" -> current state only (history points excluded),
+    # "history" -> history points only, "all" -> no clause.
+    history = flt.get("history")
+    if history is None or history == "current":
+        must.append({"must_not": {"key": "is_history", "match": {"value": True}}})
+    elif history == "history":
+        must.append({"key": "is_history", "match": {"value": True}})
+    elif history != "all":
+        raise ValueError("history must be one of: current, history, all")
+    if flt.get("commit"):
+        # exact commit match, same any-shape as source/kind/kb
+        must.append({"key": "commit", "match": {"any": [flt["commit"]] if isinstance(flt["commit"], str) else flt["commit"]}})
+    if flt.get("branch"):
+        # branch name, same any-shape as source/kind/kb
+        must.append({"key": "branch", "match": {"any": [flt["branch"]] if isinstance(flt["branch"], str) else flt["branch"]}})
+    rng: dict = {}
+    if flt.get("date_from") is not None:
+        rng["gte"] = _as_unix(flt["date_from"], "date_from")
+    if flt.get("date_to") is not None:
+        rng["lte"] = _as_unix(flt["date_to"], "date_to")
+    if rng:
+        # commit_ts payload index (integer): the commit date window
+        must.append({"key": "commit_ts", "range": rng})
     if flt.get("max_tokens") is not None:
         # the `token_count` payload index (integer) — chunks within the model window
         must.append({"key": "token_count", "range": {"lte": int(flt["max_tokens"])}})

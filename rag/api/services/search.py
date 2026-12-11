@@ -269,6 +269,16 @@ def run_search(req, channel: str = "api") -> dict:
 def _run_search(req, request_id: str, channel: str) -> dict:
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="query is empty")
+    # filter validation before any embedding (TB-63 history filters)
+    flt_req = req.filters or {}
+    if flt_req.get("history") is not None and flt_req["history"] not in ("current", "history", "all"):
+        raise HTTPException(status_code=400, detail="filters.history must be one of: current, history, all")
+    for name in ("date_from", "date_to"):
+        if flt_req.get(name) is not None:
+            try:
+                int(flt_req[name])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"filters.{name} must be an integer unix timestamp")
     # 0) deterministic query expansion (TB-58 item 42, off by default): a
     # dictionary term matching the query pulls the entry's other variants into
     # the text searched by both channels. The response keeps the original
@@ -424,6 +434,8 @@ def _run_search(req, request_id: str, channel: str) -> dict:
                 "title": h["title"],
                 "text": h["text"],
                 "commit": h["commit"],
+                "branch": h.get("branch", ""),
+                "is_history": h.get("is_history", False),
                 "url": h["url"],
                 "tokens": h["token_count"],
                 **({"truncated": True} if h.get("truncated") else {}),
