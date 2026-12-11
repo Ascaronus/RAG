@@ -9,9 +9,9 @@ Usage:
         print(hit["rank"], hit["repo"], hit["path"], hit["score"])
 
 The client is a thin typed wrapper over the REST contract: POST /search,
-POST /status, GET /health, GET /metrics. All requests carry the x-api-key
-header and the X-RAG-Channel marker so the panel can tell where a query
-came from.
+POST /status, GET /health, GET /metrics, GET /metrics/prometheus. All
+requests carry the x-api-key header and the X-RAG-Channel marker so the
+panel can tell where a query came from.
 """
 from __future__ import annotations
 
@@ -49,7 +49,9 @@ class RagClient:
 
     # -- transport ---------------------------------------------------------
 
-    def _request(self, method: str, path: str, body: dict | None = None) -> Any:
+    def _request(
+        self, method: str, path: str, body: dict | None = None, *, raw: bool = False
+    ) -> Any:
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
@@ -59,7 +61,8 @@ class RagClient:
             req.add_header("Content-Type", "application/json")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                text = resp.read().decode("utf-8")
+                return text if raw else json.loads(text)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
             raise RagError(e.code, detail) from None
@@ -102,3 +105,7 @@ class RagClient:
     def metrics(self) -> dict:
         """GET /metrics. Request metrics and indexer liveness."""
         return self._request("GET", "/metrics")
+
+    def metrics_prometheus(self) -> str:
+        """GET /metrics/prometheus. Same numbers as /metrics, Prometheus text exposition format (raw text)."""
+        return self._request("GET", "/metrics/prometheus", raw=True)

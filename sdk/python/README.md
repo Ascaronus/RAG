@@ -24,10 +24,18 @@ for hit in resp["results"]:
 
 print("tokens:", resp["tokens"], "/", resp["budget"])
 
+# convenience-метод: только список хитов, без обвязки ответа
+hits = client.search_texts("как индексатор переживает сбой цикла?", top_k=5)
+print(len(hits))
+
 # остальные эндпоинты
 print(client.health())
 print(client.status())
 print(client.metrics())
+
+# сырой Prometheus-текст: те же числа, что и в /metrics,
+# в формате text exposition (для scraping'а Prometheus)
+print(client.metrics_prometheus())
 ```
 
 Фильтры (по образцу `docs/AGENTS.md`):
@@ -41,3 +49,8 @@ client.search("deploy", filters={"kb": "team-a"})
 ```
 
 Ошибки: `RagError(status, detail)` — HTTP-код и текст ответа API.
+
+`search_texts()` — тот же `POST /search`, но возвращает только список хитов
+(`list[dict]`), без обвязочных полей `tokens`, `budget` и остальных.
+`metrics_prometheus()` возвращает сырой текст в формате Prometheus (те же
+числа, что и `metrics()`), поэтому `json.loads()` к нему применять не нужно.

@@ -22,7 +22,9 @@ qdrant:
       memory: 2048Mi
 
 indexer:
-  # single replica: two indexers writing one collection race each other
+  # >1 replica is safe ONLY with config.distributed=true (claims with TTL,
+  # TB-58); without distributed indexing keep 1 — two indexers writing one
+  # collection race each other.
   replicas: 1
   resources:
     limits:
@@ -94,6 +96,8 @@ secrets:
   gitlabToken: ""
   jiraToken: ""
   confluenceToken: ""
+  # OCR API key for the indexer's external OCR service (RAG_OCR_API_KEY)
+  ocrApiKey: ""
 
 # Non-sensitive configuration (ConfigMap).
 config:
@@ -118,6 +122,28 @@ config:
   confluenceUrl: ""
   confluenceSpaces: ""
   logPaths: ""
+  # RAG_VECTOR_BACKEND: "qdrant" (default) or "sqlite"; api and indexer must
+  # use the same backend (and the same file when sqlite)
+  vectorBackend: ""
+  # RAG_VECTOR_SQLITE_PATH; api and indexer must point at the same file
+  vectorSqlitePath: ""
+  # RAG_DISTRIBUTED; enable BEFORE raising indexer.replicas above 1.
+  # RAG_WORKER_ID is deliberately NOT exposed here: it defaults to the pod
+  # hostname (unique per replica); a shared ConfigMap would give every
+  # replica the same worker id and break identity in distributed indexing.
+  distributed: false
+  # RAG_CLAIM_TTL_SEC (default 900 in code)
+  claimTtlSec: ""
+  # RAG_GRAPH_ENABLED (API default: on)
+  graphEnabled: ""
+  # RAG_GRAPH_BONUS (API default: 0.05)
+  graphBonus: ""
+  # RAG_KB_MAP; empty = disabled
+  kbMap: ""
+  # RAG_OCR_URL; empty = OCR disabled
+  ocrUrl: ""
+  # RAG_OCR_TIMEOUT (default 30 in code)
+  ocrTimeoutSec: ""
   # extra env passed to every service (key: value); e.g. the indexer sync
   # schedule (RAG_SYNC_INTERVAL_SEC, RAG_SYNC_WINDOW, RAG_SYNC_ON_START)
   extra: {}

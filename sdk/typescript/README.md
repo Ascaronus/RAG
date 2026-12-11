@@ -28,6 +28,12 @@ for (const hit of resp.results) {
 }
 console.log("tokens:", resp.tokens, "/", resp.budget);
 
+// convenience-метод: только список хитов, без обвязки ответа
+const hits = await client.searchHits("как индексатор переживает сбой цикла?", {
+  topK: 5,
+});
+console.log(hits.length);
+
 // фильтры (по образцу docs/AGENTS.md)
 await client.search("pagination", { filters: { source: "youtrack" } });
 // базы знаний: сопоставление (RAG_KB_MAP) настраивается на сервере,
@@ -38,9 +44,18 @@ await client.search("deploy", { filters: { kb: "team-a" } });
 await client.health();
 await client.status();
 await client.metrics();
+
+// сырой Prometheus-текст: те же числа, что и в /metrics,
+// в формате text exposition (для scraping'а Prometheus)
+await client.metricsPrometheus();
 ```
 
 Ошибки: `RagError(status, detail)` — HTTP-код и текст ответа API.
+
+`searchHits()` — тот же `POST /search`, но возвращает только массив хитов
+(`SearchHit[]`), без обвязочных полей `tokens`, `budget` и остальных.
+`metricsPrometheus()` возвращает сырой текст в формате Prometheus (те же
+числа, что и `metrics()`), поэтому `JSON.parse()` к нему применять не нужно.
 
 ## Сборка
 
