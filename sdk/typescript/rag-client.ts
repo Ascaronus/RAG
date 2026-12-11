@@ -11,9 +11,9 @@
  *   }
  *
  * The client is a thin wrapper over the REST contract: POST /search,
- * POST /status, GET /health, GET /metrics. Every request carries the
- * x-api-key header and the X-RAG-Channel marker (runs in Node 18+,
- * Deno, Bun and modern browsers with fetch).
+ * POST /status, GET /health, GET /metrics, GET /metrics/prometheus. Every
+ * request carries the x-api-key header and the X-RAG-Channel marker (runs in
+ * Node 18+, Deno, Bun and modern browsers with fetch).
  */
 
 export interface SearchHit {
@@ -51,6 +51,10 @@ export interface SearchResponse {
   junk_dropped: number;
   hydrated: number;
   rerank?: Record<string, unknown> | null;
+  /** Always present: links the answer to the server log. */
+  request_id?: string;
+  /** Present only when query expansion kicked in. */
+  expanded?: string[];
 }
 
 export interface SearchOptions {
@@ -107,6 +111,30 @@ export class RagClient {
     }
   }
 
+  /** Same transport as request(), but returns the raw body without JSON.parse. */
+  private async requestText(method: string, path: string): Promise<string> {
+    const url = `${this.baseUrl.replace(/\/$/, "")}${path}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        method,
+        signal: controller.signal,
+        headers: {
+          "x-api-key": this.apiKey,
+          "X-RAG-Channel": this.channel,
+        },
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        throw new RagError(resp.status, text.slice(0, 500));
+      }
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** POST /search — the full search payload. */
   search(query: string, opts: SearchOptions = {}): Promise<SearchResponse> {
     const body: Record<string, unknown> = { query };
@@ -136,5 +164,10 @@ export class RagClient {
   /** GET /metrics — request metrics and indexer liveness. */
   metrics(): Promise<Record<string, unknown>> {
     return this.request("GET", "/metrics");
+  }
+
+  /** GET /metrics/prometheus — same numbers as /metrics in Prometheus text exposition format. */
+  metricsPrometheus(): Promise<string> {
+    return this.requestText("GET", "/metrics/prometheus");
   }
 }
