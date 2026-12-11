@@ -95,19 +95,27 @@ def test_kb_for_none_repo_treated_as_empty():
 
 def test_build_filter_kb_str():
     flt = build_filter({"kb": "team-a"}, [])
-    assert flt == {"must": [{"key": "kb", "match": {"any": ["team-a"]}}]}
+    assert flt == {"must": [
+        {"key": "kb", "match": {"any": ["team-a"]}},
+        # the default history clause (TB-63): history points are excluded
+        {"must_not": {"key": "is_history", "match": {"value": True}}},
+    ]}
 
 
 def test_build_filter_kb_list():
     flt = build_filter({"kb": ["team-a", "team-b"]}, [])
-    assert flt == {"must": [{"key": "kb", "match": {"any": ["team-a", "team-b"]}}]}
+    assert flt == {"must": [
+        {"key": "kb", "match": {"any": ["team-a", "team-b"]}},
+        {"must_not": {"key": "is_history", "match": {"value": True}}},
+    ]}
 
 
 def test_build_filter_without_kb_is_unchanged():
     base = build_filter({"source": "git"}, [])
-    assert [m["key"] for m in base["must"]] == ["source"]
-    # an empty kb value must not add a constraint either
-    assert build_filter({"kb": ""}, []) is None
+    assert [m["key"] for m in base["must"] if "key" in m] == ["source"]
+    # an empty kb value must not add a constraint either: only the default
+    # history clause (TB-63) is present, same as for an empty filter
+    assert build_filter({"kb": ""}, []) == build_filter({}, [])
     assert build_filter({"source": "git", "kb": ""}, []) == base
 
 

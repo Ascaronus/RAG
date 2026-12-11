@@ -20,6 +20,8 @@ def build_hit(pid: str, payload: dict) -> dict:
         "source": p.get("source", ""),
         "kind": p.get("kind", ""),
         "commit": p.get("commit", ""),
+        "branch": p.get("branch", ""),
+        "is_history": bool(p.get("is_history", False)),
         "url": p.get("url", ""),
         "title": p.get("title", ""),
         "chunk": p.get("chunk", 0),
@@ -66,7 +68,8 @@ def hydrate_texts(items: dict[str, dict]) -> int:
     try:
         res = STORE.get_points(config.COLLECTION, need[:256],
                                ["text", "path", "repo", "source", "kind", "commit",
-                                "url", "title", "chunk", "token_count"])
+                                "url", "title", "chunk", "token_count",
+                                "branch", "is_history", "commit_ts"])
     except QdrantError:
         return 0  # texts are not critical: an empty fragment is better than a search error
     filled = 0
@@ -77,9 +80,13 @@ def hydrate_texts(items: dict[str, dict]) -> int:
         if it is None or not text:
             continue
         it["text"] = text
-        for f in ("path", "repo", "source", "kind", "commit", "url", "title"):
+        for f in ("path", "repo", "source", "kind", "commit", "url", "title", "branch"):
             if not it.get(f):
                 it[f] = payload.get(f) or ""
+        if not it.get("is_history"):
+            it["is_history"] = bool(payload.get("is_history", False))
+        if it.get("commit_ts") is None:
+            it["commit_ts"] = payload.get("commit_ts")
         it["chunk"] = payload.get("chunk", it["chunk"])
         it["token_count"] = payload.get("token_count", it["token_count"])
         it["hydrated"] = True

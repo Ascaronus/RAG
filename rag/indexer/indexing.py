@@ -49,11 +49,16 @@ def git_blob_url(slug: str, commit: str, rel: str) -> str:
     return f"https://github.com/{slug}/blob/{commit}/{rel}"
 
 
-def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_dir: Path) -> list[str]:
+def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_dir: Path,
+               branch: str = "", commit_ts: int = 0) -> list[str]:
     """Embed ALL chunks -> upsert -> only then remove the old IDs.
 
     Returns the new IDs; an exception means "nothing was touched in state",
     the file's old points stay in the index.
+
+    ``branch``/``commit_ts`` label the current points with the history fields
+    (TB-63); they are written only when history indexing is enabled, so a
+    default deployment keeps the payload byte-for-byte identical to 0.6.0.
     """
     fhash, chunks = read_file_chunks(repo_dir, rel)
     if fhash is None:
@@ -76,29 +81,31 @@ def index_file(model: "TextEmbedding", slug: str, commit: str, rel: str, repo_di
     _journal_embed("git", rel, len(chunks), embed_started, None)
     # all embeddings were obtained — we can write
     for start in range(0, len(prepared), 8):
-        points = [
-            {
-                "id": pid,
-                "vector": vec,
-                "payload": {
-                    "kind": "code",
-                    "source": "git",
-                    "repo": slug,
-                    # knowledge base (plan item 23): resolved from RAG_KB_MAP
-                    "kb": kb_for(settings.KB_MAP, settings.KB_DEFAULT, "git", slug),
-                    "path": rel,
-                    "url": git_blob_url(slug, commit, rel),
-                    "commit": commit,
-                    "hash": hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest(),
-                    "chunk": i,
-                    "title": rel,
-                    "text": txt[:8000],
-                    # token count in the stored text — the API computes the budget by it
-                    "token_count": len(enc.encode_ordinary(txt[:8000])),
-                },
+        points = []
+        for i, (pid, txt, vec, _tc) in enumerate(prepared[start:start + 8], start=start):
+            payload = {
+                "kind": "code",
+                "source": "git",
+                "repo": slug,
+                # knowledge base (plan item 23): resolved from RAG_KB_MAP
+                "kb": kb_for(settings.KB_MAP, settings.KB_DEFAULT, "git", slug),
+                "path": rel,
+                "url": git_blob_url(slug, commit, rel),
+                "commit": commit,
+                "hash": hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest(),
+                "chunk": i,
+                "title": rel,
+                "text": txt[:8000],
+                # token count in the stored text — the API computes the budget by it
+                "token_count": len(enc.encode_ordinary(txt[:8000])),
             }
-            for i, (pid, txt, vec, _tc) in enumerate(prepared[start:start + 8], start=start)
-        ]
+            if settings.HISTORY_ENABLED:
+                # history labels (TB-63): opt-in, so the default payload is unchanged
+                if branch:
+                    payload["branch"] = branch
+                if commit_ts:
+                    payload["commit_ts"] = commit_ts
+            points.append({"id": pid, "vector": vec, "payload": payload})
         upsert_points(points)
     return [pid for pid, _, _, _ in prepared]
 
@@ -173,10 +180,18 @@ def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
     must = [{"key": "repo", "match": {"value": slug}}]
     if source:
         must.append({"key": "source", "match": {"value": source}})
+    # history points (TB-63) are never orphans of the current state: they are
+    # managed by the retention pass in rag.indexer.history, not by this sweep.
+    # Points without the is_history field (everything indexed before TB-63)
+    # pass the must_not clause and are swept as before.
+    flt = {
+        "must": must,
+        "must_not": [{"key": "is_history", "match": {"value": True}}],
+    }
     stale, offset = [], None
     while True:
         body = {
-            "filter": {"must": must},
+            "filter": flt,
             "limit": 256,
             "with_payload": False,
         }

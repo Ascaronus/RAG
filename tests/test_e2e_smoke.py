@@ -203,7 +203,11 @@ def test_search_source_filter_reaches_store(client, store):
                     headers=HEADERS)
     assert r.status_code == 200
     _coll, _vec, flt, _limit = _call(store, "dense_search")
-    assert flt == {"must": [{"key": "source", "match": {"any": ["git"]}}]}
+    # TB-63: the default history scope clause (exclude history points) rides along
+    assert flt == {"must": [
+        {"key": "source", "match": {"any": ["git"]}},
+        {"must_not": {"key": "is_history", "match": {"value": True}}},
+    ]}
 
 
 def test_search_kind_and_repo_filters_reach_store(client, store):
@@ -216,6 +220,7 @@ def test_search_kind_and_repo_filters_reach_store(client, store):
     assert flt == {"must": [
         {"key": "repo", "match": {"any": ["org/repo"]}},
         {"key": "kind", "match": {"any": ["issue"]}},
+        {"must_not": {"key": "is_history", "match": {"value": True}}},
     ]}
 
 
@@ -230,6 +235,7 @@ def test_search_kb_path_prefix_max_tokens_filters_reach_store(client, store):
     assert flt == {"must": [
         {"key": "path", "match": {"text": "src/"}},
         {"key": "kb", "match": {"any": ["team-a"]}},
+        {"must_not": {"key": "is_history", "match": {"value": True}}},
         {"key": "token_count", "range": {"lte": 500}},
     ]}
 
@@ -239,11 +245,12 @@ def test_search_repo_allowlist_applies_without_repo_filter(client, store, monkey
     r = client.post("/search", json={"query": "config"}, headers=HEADERS)
     assert r.status_code == 200
     _coll, _vec, flt, _limit = _call(store, "dense_search")
-    # the allow-list applies to git points only: external sources survive
+    # the allow-list applies to git points only: external sources survive;
+    # the TB-63 default history scope clause follows it
     assert flt == {"must": [{"should": [
         {"key": "repo", "match": {"any": ["org/allowed"]}},
         {"must_not": {"key": "source", "match": {"value": "git"}}},
-    ]}]}
+    ]}, {"must_not": {"key": "is_history", "match": {"value": True}}}]}
 
 
 def test_search_store_error_maps_to_502(client, store):
@@ -338,3 +345,119 @@ def test_status_sources_merges_per_worker_state(client, store, tmp_path):
     assert sources["owner/repo"]["documents"] == 7
     assert sources["youtrack:host"]["last_attempt_result"] == "partial"
     assert sources["youtrack:host"]["last_success_at"] is None
+
+
+# ---------------- TB-63: history filters at the HTTP edge --------------------------
+
+HIST_OFF = {"must_not": {"key": "is_history", "match": {"value": True}}}
+HIST_ON = {"key": "is_history", "match": {"value": True}}
+
+
+def test_search_default_filter_excludes_history_points(client, store):
+    """No filters at all: the store still receives the must_not is_history clause."""
+    r = client.post("/search", json={"query": "config"}, headers=HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    assert flt == {"must": [HIST_OFF]}
+
+
+def test_search_history_scope_filters_reach_store(client, store):
+    # "current" is the same as absent; "history" flips the clause to must;
+    # "all" drops the history clause entirely
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"history": "current"}},
+                    headers=HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    assert flt == {"must": [HIST_OFF]}
+
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"history": "history"}},
+                    headers=HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    assert flt == {"must": [HIST_ON]}
+
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"history": "all"}},
+                    headers=HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    assert flt is None or not any(
+        c.get("key") == "is_history" or "must_not" in c for c in (flt.get("must") or []))
+
+
+def test_search_commit_branch_date_filters_reach_store(client, store):
+    r = client.post("/search", json={"query": "q", "filters": {
+        "history": "history", "commit": "abc123", "branch": "main",
+        "date_from": 100, "date_to": 200}}, headers=HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    assert flt["must"] == [
+        HIST_ON,
+        {"key": "commit", "match": {"any": ["abc123"]}},
+        {"key": "branch", "match": {"any": ["main"]}},
+        {"key": "commit_ts", "range": {"gte": 100, "lte": 200}},
+    ]
+
+
+def test_search_invalid_history_value_is_400(client, store):
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"history": "bogus"}},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    assert "history" in r.json()["detail"]
+    assert store.calls == []  # validation happens before any store I/O
+
+
+def test_search_invalid_date_bounds_are_400(client, store):
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"date_from": "x"}},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    assert "date_from" in r.json()["detail"]
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"date_to": "x"}},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    assert "date_to" in r.json()["detail"]
+    assert store.calls == []
+
+
+def test_search_hit_carries_branch_and_is_history(client, store):
+    """Additive hit fields: a history point surfaces branch and is_history."""
+    hit = _hit("h1")
+    hit["payload"]["is_history"] = True
+    hit["payload"]["branch"] = "main"
+    hit["payload"]["commit_ts"] = 1600000000
+    store.hits = [hit]
+    r = client.post("/search", json={"query": "config", "filters": {"history": "history"}},
+                    headers=HEADERS)
+    assert r.status_code == 200
+    item = r.json()["results"][0]
+    assert item["is_history"] is True
+    assert item["branch"] == "main"
+
+
+def test_status_history_section(client, store, monkeypatch):
+    """/status carries the additive history section: enabled flag + point count."""
+    monkeypatch.setattr(settings, "HISTORY_ENABLED", True)
+    store.count_response = {"result": {"count": 7}}
+    r = client.post("/status", headers=HEADERS)
+    assert r.status_code == 200
+    body = r.json()
+    assert "history" in body
+    assert body["history"]["enabled"] is True
+    assert body["history"]["points"] == 7
+
+
+def test_status_history_points_null_on_count_failure(client, store, monkeypatch):
+    """A counting failure degrades the section to null, the status stays 200."""
+    monkeypatch.setattr(settings, "HISTORY_ENABLED", False)
+    store.errors["count"] = QdrantError(
+        "POST", f"/collections/{config.COLLECTION}/points/count", 503, "down")
+    r = client.post("/status", headers=HEADERS)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["history"]["enabled"] is False
+    assert body["history"]["points"] is None

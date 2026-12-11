@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING
 from rag import events
 from rag.chunking import CHUNKER_VERSION, indexable
 from rag.graph import build_graph, extract_links
-from rag.indexer import claims, settings
+from rag.indexer import claims, history, settings
 from rag.indexer.dedup import content_fingerprint, find_original
 from rag.indexer.graph_store import update_repo_graph
-from rag.indexer.gitops import git, sync_repo
+from rag.indexer.gitops import commit_timestamp, git, sync_repo
 from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep_orphans
 from rag.indexer.settings import DEDUP_ENABLED, MAX_FILE_KB, RAG_REPOS, REPOS_DIR
 from rag.indexer.sources import create_source, source_names
@@ -138,7 +138,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     repo_dir = REPOS_DIR / slug.replace("/", "__")
     mark_attempt(state, slug)
     try:
-        _, commit = sync_repo(slug)
+        branch, commit = sync_repo(slug)
     except Exception as e:
         mark_result(state, slug, "error", str(e))
         save_state(state)
@@ -147,6 +147,12 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         return
     st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
     prev_files = st.get("files", {})
+    # history labels (TB-63): index_file writes them onto current points only
+    # when the feature is on; a failing date query must not break the cycle
+    try:
+        commit_ts = commit_timestamp(repo_dir, commit)
+    except Exception:
+        commit_ts = 0
     # link graph (plan item 41): a moved commit means the whole tree may carry
     # different links, so every tracked file is re-extracted (see below)
     prev_commit = st.get("commit", "")
@@ -254,7 +260,8 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
                 print(f"[{slug}] {p}: duplicate of {dup_of} — not indexed", flush=True)
                 continue
         try:
-            new_ids = index_file(model, slug, commit, p, repo_dir)
+            new_ids = index_file(model, slug, commit, p, repo_dir,
+                                 branch=branch, commit_ts=commit_ts)
         except Exception as e:
             cycle_failures += 1
             failed = st.setdefault("failed", {})
@@ -554,6 +561,18 @@ def sync_all(model: "TextEmbedding", state: dict):
                 save_state(state)
                 _journal_error("cycle", e, source=slug)
                 print(f"[{slug}] cycle error: {e}", flush=True)
+            # history job (TB-63): after the current-state sync of the same
+            # repo, under its own claim so exactly one replica backfills it
+            if settings.HISTORY_ENABLED:
+                hkey = history.HISTORY_CLAIM_PREFIX + slug
+                if _distrib_claim(hkey):
+                    if settings.DISTRIBUTED_ENABLED:
+                        claimed.append(hkey)
+                    try:
+                        history.sync_repo_history(model, state, slug)
+                    except Exception as e:
+                        _journal_error("history_sync", e, source=slug)
+                        print(f"[{slug}] history: {e}", flush=True)
         if settings.DISTRIBUTED_ENABLED and claimed:
             # keep the claims of the sources processed this cycle alive
             claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
@@ -562,6 +581,14 @@ def sync_all(model: "TextEmbedding", state: dict):
     for slug in [s for s in list(state) if ":" not in s and s not in RAG_REPOS]:
         try:
             sweep_orphans(slug, set())
+            # history points (TB-63) survive the sweep by design: they go here,
+            # and only when the state says this repo ever had history
+            st = state.get(slug) or {}
+            if (st.get("history") or {}).get("branches"):
+                history.delete_repo_history(slug)
+                if settings.DISTRIBUTED_ENABLED:
+                    claims.release(history.HISTORY_CLAIM_PREFIX + slug,
+                                   settings.WORKER_ID)
             state.pop(slug, None)
             save_state(state)
             if settings.DISTRIBUTED_ENABLED:
@@ -616,6 +643,13 @@ def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
                     state.pop(source, None)
                     save_state(state)
                 sync_repo_index(model, state, source)
+                # history job (TB-63) follows the current-state sync; the
+                # control path bypasses claims, as every other step here does
+                if settings.HISTORY_ENABLED:
+                    try:
+                        history.sync_repo_history(model, state, source)
+                    except Exception as e:
+                        _journal_error("history_sync", e, source=source)
             # the command may have run into a pause: the work stopped at a safe
             # point, which is not a failure, so the panel must trigger again
             if control.is_paused():
@@ -630,6 +664,11 @@ def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
             save_state(state)
         for slug in RAG_REPOS:
             sync_repo_index(model, state, slug)
+            if settings.HISTORY_ENABLED:
+                try:
+                    history.sync_repo_history(model, state, slug)
+                except Exception as e:
+                    _journal_error("history_sync", e, source=slug)
         sync_external(model, state)
         if control.is_paused():
             control.write_ack(trigger, "partial",

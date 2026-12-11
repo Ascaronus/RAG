@@ -268,7 +268,7 @@ def sync_env(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "sweep_orphans", lambda *a, **k: None)
     monkeypatch.setattr(sync, "save_state", lambda state: None)
     monkeypatch.setattr(sync, "index_file",
-                        lambda model, slug, commit, rel, repo_dir: [f"{slug}:{rel}:id"])
+                        lambda model, slug, commit, rel, repo_dir, **k: [f"{slug}:{rel}:id"])
 
     def make_repo(files, commit=None):
         if commit is not None:

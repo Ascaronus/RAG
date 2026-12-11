@@ -83,4 +83,14 @@ def build_status() -> dict:
     # state.json (read-only mount). Additive: existing keys keep their meaning;
     # null when the state is not readable — a missing measurement is not zero.
     out["sources"] = freshness.sources_summary()
+    # TB-63 history indexing (opt-in, off by default): the enabled flag and
+    # the number of history points in the collection. Additive: a counting
+    # failure leaves points null and never fails the whole status.
+    out["history"] = {"enabled": settings.HISTORY_ENABLED, "points": None}
+    try:
+        result = deps.STORE.count(config.COLLECTION,
+                                  {"must": [{"key": "is_history", "match": {"value": True}}]})
+        out["history"]["points"] = result.get("result", {}).get("count")
+    except Exception:
+        pass  # points are not critical: the section keeps null on any error
     return out

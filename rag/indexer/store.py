@@ -114,6 +114,9 @@ def index_payload_fields(name: str | None = None):
         ("space", "keyword"), ("hash", "keyword"),
         # knowledge bases (plan item 23): filter/search by kb name
         ("kb", "keyword"),
+        # history indexing (TB-63): labels on history points and on current
+        # points when the feature is on; the indexes are additive and idempotent
+        ("branch", "keyword"), ("commit_ts", "integer"), ("is_history", "bool"),
         ("token_count", "integer"),
         ("text", "text"),
     ):
@@ -130,11 +133,13 @@ def index_payload_fields(name: str | None = None):
 # break the "additive operations only" contract. Everything here is additive: `code` is
 # not changed, on any sparse-channel trouble it is disabled and indexing proceeds as before.
 LEX_MIRROR_KEYS = ("kind", "source", "repo", "space", "path", "url", "commit", "title", "chunk",
-                   "token_count", "kb")
+                   "token_count", "kb", "branch", "commit_ts", "is_history")
 LEX_FILTER_FIELDS = (
     ("kind", "keyword"), ("source", "keyword"), ("repo", "keyword"),
     ("commit", "keyword"), ("space", "keyword"), ("path", "keyword"),
     ("kb", "keyword"),
+    # history indexing (TB-63): the lexical channel mirrors the history labels
+    ("branch", "keyword"), ("commit_ts", "integer"), ("is_history", "bool"),
     ("token_count", "integer"),
 )
 
