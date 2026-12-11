@@ -63,7 +63,7 @@
 | `GITHUB_TOKEN` | пусто | Токен GitHub для приватных репозиториев. Без него git-источник скачивает только публичные репозитории. Секрет. |
 | `QDRANT_API_KEY` | пусто | Ключ Qdrant; compose передаёт его в `QDRANT__service__api_key`. Qdrant наружу не публикуется — доступ только из внутренней docker-сети. Секрет. |
 | `QDRANT_URL` | `http://qdrant:6333` | Адрес Qdrant внутри docker-сети. Менять не нужно, если сервис `qdrant` не переименовывали. |
-| `RAG_API_KEYS` | пусто (в примере — placeholder, см. выше) | Ключи доступа к поисковому API через запятую (`x-api-key`). MCP читает тот же файл и отправляет первый ключ. Секрет. |
+| `RAG_API_KEYS` | пусто (в примере — placeholder, см. выше) | Ключи доступа к поисковому API через запятую (`x-api-key`). MCP читает тот же файл; первый ключ — сервисный фолбэк-ключ для клиентов без ключа (TB-59 фаза 2). Секрет. |
 | `RAG_API_KEY` | пусто (только код, в `.env.example` отсутствует) | Одиночный ключ; валидный ключ добавляется к списку `RAG_API_KEYS`. Секрет. |
 | `RAG_BIND_IP` | пусто → `127.0.0.1` | Адрес, на котором compose публикует MCP (8081) и backend панели (8082): `"${RAG_BIND_IP:-127.0.0.1}:порт"`. Пусто — только loopback; для доступа вне хоста укажите адрес Tailscale/LAN. Изменение требует пересоздания контейнеров `mcp` и `web` (привязка портов). |
 | `RAG_PUBLIC_URL` | пусто | Публичный базовый URL стека. Если задан, сниппеты подключений и ссылки в панели (`GET /connection`) строятся из него вместо `RAG_BIND_IP`. |
@@ -324,6 +324,8 @@ dense-поиск — brute-force cosine (годится для тысяч чан
 | `MCP_PORT` | `8081` | Порт MCP-сервера (внутри контейнера). |
 | `RAG_API_URL` | `http://api:8080` | Адрес API внутри docker-сети. Для панели задаётся жёстко в `docker-compose.yml` (`environment` перекрывает `.env`). |
 | `RAG_API_TIMEOUT` | `60` (дефолт кода; `.env.example` задаёт `20`) | Таймаут запросов MCP к API, секунды. |
+| `RAG_MCP_REQUIRE_KEY` | пусто (выкл.) | Идентичность MCP-клиентов (TB-59 фаза 2): MCP-сервер передаёт в API собственный ключ клиента (`Authorization: Bearer <key>` или `X-API-Key` в streamable HTTP; `RAG_MCP_API_KEY` в stdio). Пусто — запрос без ключа клиента обслуживается сервисным ключом (первым env-ключом) и журналируется с каналом `mcp-anon`. `on` — такие запросы отклоняются с HTTP 401, а stdio без `RAG_MCP_API_KEY` не стартует (fail-fast). |
+| `RAG_MCP_API_KEY` | пусто | Ключ клиента для stdio-транспорта: читается из окружения клиента (stdio-процесс принадлежит клиенту, ключ не покидает его машину). Если задана и в окружении streamable-http-сервиса — ключ клиента для сессий, чей клиент ключ не прислал. Секрет. |
 
 Подключение клиентов — в [MCP.md](MCP.md) и [AGENTS.md](AGENTS.md).
 
@@ -478,7 +480,7 @@ RAG_TELEGRAM_CHAT_ID=<id-чата>
 **Какие переменные — секреты:** `GITHUB_TOKEN`, `QDRANT_API_KEY`, `RAG_API_KEYS`
 (и `RAG_API_KEY`), `YOUTRACK_TOKEN`, `KIWI_PASSWORD`, `GITLAB_TOKEN`, `JIRA_TOKEN`,
 `CONFLUENCE_TOKEN`, `RAG_WEB_PASSWORD`, `RAG_WEB_SESSION_SECRET`, `RAG_OCR_API_KEY`,
-`RAG_WEBHOOK_SECRET`, `RAG_TELEGRAM_BOT_TOKEN`.
+`RAG_WEBHOOK_SECRET`, `RAG_TELEGRAM_BOT_TOKEN`, `RAG_MCP_API_KEY`.
 
 **Где хранятся:** только в `.env` (права `600`, вне git). Ключи API не печатаются
 ни в ответах, ни в логах; текст ошибки Qdrant, который может содержать URL,

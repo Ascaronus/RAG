@@ -20,6 +20,9 @@ dev = [
     "fastapi>=0.115",
     "httpx>=0.27",
     "tiktoken>=0.8",
+    # MCP server tests: the streamable-http client/server chain. Pinned to the
+    # 1.x line — v2 restructures the modules (the Dockerfiles pin mcp==1.13.1).
+    "mcp>=1.13,<2",
 ]
 
 [tool.setuptools.dynamic]

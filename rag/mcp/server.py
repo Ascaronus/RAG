@@ -7,6 +7,13 @@ Transport:
           to the API over the network, exposing nothing externally.
 
 Tools: search_code, list_repos. No generation: only fragments.
+
+Client identity (TB-59 phase 2): the client presents its own RAG API key
+(Authorization: Bearer <key> or X-API-Key on streamable-http requests,
+RAG_MCP_API_KEY for stdio); the server forwards it and the API enforces the
+key's scopes (see rag.acl). Without a key the service key is used and the
+call is journaled as channel mcp-anon; RAG_MCP_REQUIRE_KEY=on rejects
+keyless requests instead. See rag.mcp.auth.
 """
 import json
 import os
@@ -15,12 +22,21 @@ import urllib.request
 
 from mcp.server.fastmcp import FastMCP
 
+from rag.mcp import auth
+
 # inside the compose network the DNS name is the api service; externally set via RAG_API_URL
 API_URL = os.environ.get("RAG_API_URL", "http://api:8080").rstrip("/")
-# in .env the key lives in RAG_API_KEYS (comma-separated list) — we take the first
+# Service key: the first env key (in .env it lives in RAG_API_KEYS, a comma-
+# separated list). Used only when the client presents no key of its own
+# (RAG_MCP_REQUIRE_KEY=off); such calls are journaled as channel mcp-anon.
 API_KEY = os.environ.get("RAG_API_KEY") or (
     os.environ.get("RAG_API_KEYS", "").split(",")[0].strip()
 )
+# Client key for the stdio transport, read from the client's own environment.
+# If also set in a streamable-http service environment, it serves as the
+# client key for sessions whose client sends none (RAG_MCP_REQUIRE_KEY=on
+# still rejects keyless requests at the middleware).
+STDIO_KEY = os.environ.get("RAG_MCP_API_KEY", "").strip()
 TIMEOUT_SECONDS = float(os.environ.get("RAG_API_TIMEOUT", "60"))
 
 mcp = FastMCP("rag", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8081")))
@@ -28,13 +44,18 @@ mcp = FastMCP("rag", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8081")
 
 def _api(path: str, payload: dict) -> dict:
     """POST to the RAG API. Errors are raised outward: a silent empty response is worse than an error."""
+    # The client's key (per-session via the middleware, or the stdio env key)
+    # is forwarded as-is; the API resolves it to a principal and enforces its
+    # scopes. Without one, the service key is used and the call is marked
+    # mcp-anon in the API journal. The key is never logged on either side.
+    api_key, channel = auth.resolve_call(API_KEY, STDIO_KEY)
     req = urllib.request.Request(
         API_URL + path,
         data=json.dumps(payload).encode(),
         # X-RAG-Channel marks the request source in the API's event journal (TB-55):
-        # mcp | web | api. The x-api-key stays here, server-side, and is never forwarded.
-        headers={"Content-Type": "application/json", "X-API-Key": API_KEY,
-                 "X-RAG-Channel": "mcp"},
+        # mcp | mcp-anon | web | api.
+        headers={"Content-Type": "application/json", "X-API-Key": api_key,
+                 "X-RAG-Channel": channel},
     )
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as r:
@@ -129,7 +150,34 @@ def list_repos() -> str:
     return "\n".join(lines) if len(lines) > 2 else "Index empty."
 
 
+def run() -> None:
+    """Entry point (``python -m rag.mcp``): transport choice + client-key policy.
+
+    streamable-http: the app is wrapped in ClientKeyMiddleware so the client
+    key is bound at connection time; keyless requests are rejected when
+    RAG_MCP_REQUIRE_KEY=on. stdio: the key comes from the client's own
+    RAG_MCP_API_KEY; with RAG_MCP_REQUIRE_KEY=on the server refuses to start
+    without it (fail-fast, like the API's settings).
+    """
+    transport = os.environ.get("MCP_TRANSPORT", "streamable-http")
+    if transport == "stdio":
+        if auth.require_key_enabled() and not STDIO_KEY:
+            raise SystemExit(
+                "RAG_MCP_REQUIRE_KEY is on but RAG_MCP_API_KEY is not set: "
+                "refusing to serve without a client key"
+            )
+        mcp.run(transport="stdio")
+        return
+    import uvicorn
+
+    app = auth.ClientKeyMiddleware(mcp.streamable_http_app())
+    uvicorn.run(
+        app,
+        host=mcp.settings.host,
+        port=mcp.settings.port,
+        log_level=mcp.settings.log_level.lower(),
+    )
+
+
 if __name__ == "__main__":
-    # stdio is needed for local agents (opencode/Claude on a laptop): the server
-    # runs as a normal client process and talks to the API over the network, publishing nothing.
-    mcp.run(transport=os.environ.get("MCP_TRANSPORT", "streamable-http"))
+    run()

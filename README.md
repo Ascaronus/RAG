@@ -92,6 +92,8 @@ The search combines meaning-based matching with keyword matching, including file
 
 **Access scopes for API keys.** RAG supports optional named API keys with allow-lists over knowledge bases, sources and repositories. The feature is off by default: the configured API keys keep working as before, with full access. A scoped key that explicitly requests data outside its scope receives HTTP 403. Details: [docs/AGENTS.md](docs/AGENTS.md).
 
+**MCP client identity.** The MCP server forwards each client's own RAG API key to the search API instead of always using the first configured key: over streamable HTTP the client presents its key with `Authorization: Bearer <key>` or `X-API-Key`, over stdio the key comes from the client's environment (`RAG_MCP_API_KEY`). Keyless requests fall back to the service key and are journaled as `mcp-anon`; `RAG_MCP_REQUIRE_KEY=on` rejects them with HTTP 401. Scoped keys work over MCP exactly as over REST. Details: [docs/AGENTS.md](docs/AGENTS.md).
+
 ### Integrations and infrastructure
 
 | Feature | Why it matters |

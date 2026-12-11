@@ -1,9 +1,10 @@
 """POST /search — the retrieval endpoint (dense + optional lexical + rerank).
 
-The request channel (``X-RAG-Channel``: mcp | web | api) is journaled with
+The request channel (``X-RAG-Channel``: mcp | mcp-anon | web | api) is journaled with
 every search event so the panel can tell where a query came from. The header
 is an untrusted label: it is sanitized to a short token before it reaches
-the journal.
+the journal. ``mcp-anon`` marks MCP calls that arrived without a client key
+and were served by the service key (TB-59 phase 2).
 """
 from fastapi import APIRouter, Request
 
