@@ -57,9 +57,9 @@ retention.
 | `search` | каждый вызов `/search` (включая нулевые результаты и ошибки) | `request_id`, `channel`, `principal`, `query_preview`, `filters`, `duration_ms`, `results`, `hybrid`, `first_source`, `first_url`, `tokens`, `cached`, `ok`, `error` |
 | `embed_search` | вызов эмбеддинга запроса | `request_id`, `channel`, `query_preview`, `model`, `duration_ms`, `ok`, `error` |
 | `error` | ошибки уровня API (например, недоступен Qdrant в `/status`) | `component`, `operation`, `source`, `message` (до 300 символов), `request_id`, `principal` |
-| `acl_reload_error` | ошибка горячей перезагрузки ACL-файла `RAG_ACL_FILE` (TB-62 фаза 3): api остаётся на прежнем store | `component` (`api`), `operation` (`acl_reload`), `message` (путь файла и текст валидации, секреты вырезаны), `request_id` (`null`) |
+| `acl_reload_error` | ошибка горячей перезагрузки ACL-файла `RAG_ACL_FILE`: api остаётся на прежнем store | `component` (`api`), `operation` (`acl_reload`), `message` (путь файла и текст валидации, секреты вырезаны), `request_id` (`null`) |
 
-Поле `principal` (TB-62 фаза 3) — **имя** principal'а API-ключа (не секрет); есть у
+Поле `principal` — **имя** principal'а API-ключа (не секрет); есть у
 событий `search` и `error`, так что `request_id` привязан к ключу, сделавшему вызов
 (реализация — `rag/api/services/search.py`; `None`, если событие вне зоны
 аутентифицированного запроса).
@@ -81,7 +81,7 @@ retention.
 
 Поле `channel` событий потока `api` — откуда пришёл вызов; значения: `api` (REST
 API), `web` (веб-панель), `mcp` (MCP-сервер, вызов с ключом клиента), `mcp-anon`
-(MCP-вызов без ключа клиента, обслуженный сервисным ключом; TB-59 фаза 2).
+(MCP-вызов без ключа клиента, обслуженный сервисным ключом).
 Канал передаёт вызывающая сторона заголовком `X-RAG-Channel` (недоверенная
 метка: перед записью в журнал усекается до короткого токена; по умолчанию —
 `api`).
@@ -167,7 +167,7 @@ docker exec rag-indexer tail -n 20 /events/indexing-$(date -u +%Y%m%d).jsonl
 ## Prometheus и Grafana
 
 В [`deploy/grafana/`](../deploy/grafana/) лежат готовые артефакты
-(интеграция — пункт 31 roadmap TB-58; подробности и сниппеты — в
+интеграции (подробности и сниппеты — в
 [`deploy/grafana/README.md`](../deploy/grafana/README.md)):
 
 - `dashboards/rag-overview.json` — дашборд Grafana «RAG overview»: Searches
