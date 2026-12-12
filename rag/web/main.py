@@ -18,6 +18,9 @@ Endpoint map:
 - ``GET /control/state`` — pause/trigger/ack/rerank + docker service status;
 - ``POST /control/pause`` / ``/control/sync`` / ``/control/rerank`` /
   ``/control/docker`` — manage role only, allow-listed, audited;
+- ``GET /control/acl/keys`` / ``POST /control/acl/keys`` /
+  ``PUT /control/acl/keys/{name}`` / ``DELETE /control/acl/keys/{name}`` -
+  manage role only, scoped API keys on the ACL file (audited);
 - ``GET /control/audit`` — the audit log (manage only).
 
 Roles and the sensitive right are enforced on the server (see auth.py); the
@@ -30,7 +33,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from rag import __version__, control, events
-from rag.web import auth, clients, dockerctl, events_view, proxy, resources, settings
+from rag.web import acl_keys, auth, clients, dockerctl, events_view, proxy, resources, settings
 
 
 @asynccontextmanager
@@ -80,6 +83,21 @@ class ResourcesBody(BaseModel):
     service: str                # qdrant | indexer | api | mcp | web
     cpus: float | None = None   # at least one of cpus/memory_mb is required
     memory_mb: float | None = None
+
+
+class KeyCreateBody(BaseModel):
+    # the secret is never taken from the client: the panel generates it
+    name: str
+    kb: list[str] = []          # at least one scope value is required
+    source: list[str] = []
+    repo: list[str] = []
+
+
+class KeyUpdateBody(BaseModel):
+    # scopes only: the name and the secret of the key stay unchanged
+    kb: list[str] = []          # at least one scope value must remain
+    source: list[str] = []
+    repo: list[str] = []
 
 
 def _throttle(ip: str):
@@ -281,6 +299,66 @@ def control_docker(body: DockerBody, user: dict = Depends(auth.require_manage)):
 @app.get("/control/audit")
 def control_audit(limit: int = 200, user: dict = Depends(auth.require_manage)):
     return control.read_audit(limit=limit)
+
+
+# --- ACL key management (TB-62 phase 3, manage role only) --------------------------------
+#
+# The panel edits the acl.json on the control volume (RAG_ACL_FILE); the api
+# hot-reloads it by mtime, so edits take effect without a restart. The audit
+# carries only non-secret fields (name + scope lists): the generated secret
+# never reaches the audit log.
+
+def _acl_key_params(name: str, body) -> dict:
+    """Audit params for a key mutation: name + scope lists only, no secrets."""
+    params: dict = {"name": name}
+    for dim in ("kb", "source", "repo"):
+        params[dim] = list(getattr(body, dim, []) or [])
+    return params
+
+
+@app.get("/control/acl/keys")
+def control_keys_list(user: dict = Depends(auth.require_manage)):
+    """List the ACL-file keys; values masked unless the user is sensitive."""
+    return acl_keys.list_keys(user)
+
+
+@app.post("/control/acl/keys")
+def control_keys_create(body: KeyCreateBody, user: dict = Depends(auth.require_manage)):
+    """Create a scoped key; the response carries the full secret exactly once."""
+    try:
+        data = acl_keys.create_key(body, user)
+    except HTTPException:
+        _audit(user, "acl_key_create", _acl_key_params(body.name, body),
+               result="error")
+        raise
+    _audit(user, "acl_key_create", _acl_key_params(body.name, body))
+    return data
+
+
+@app.put("/control/acl/keys/{name}")
+def control_keys_update(name: str, body: KeyUpdateBody,
+                        user: dict = Depends(auth.require_manage)):
+    """Replace the scopes of an existing key; the name and the secret stay."""
+    try:
+        data = acl_keys.update_key(name, body, user)
+    except HTTPException:
+        _audit(user, "acl_key_update", _acl_key_params(name, body),
+               result="error")
+        raise
+    _audit(user, "acl_key_update", _acl_key_params(name, body))
+    return data
+
+
+@app.delete("/control/acl/keys/{name}")
+def control_keys_delete(name: str, user: dict = Depends(auth.require_manage)):
+    """Revoke a key: remove its entry from the ACL file."""
+    try:
+        data = acl_keys.delete_key(name, user)
+    except HTTPException:
+        _audit(user, "acl_key_delete", {"name": name}, result="error")
+        raise
+    _audit(user, "acl_key_delete", {"name": name})
+    return data
 
 
 # --- connection info and resource limits ----------------------------------------------------

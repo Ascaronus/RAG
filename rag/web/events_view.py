@@ -19,9 +19,11 @@ from rag.web.auth import current_user
 
 REDACTED = "[redacted]"
 
-_SEARCH_KEYS = ("ts", "request_id", "channel", "query_preview", "filters",
-                "duration_ms", "results", "hybrid", "first_source", "first_url",
-                "ok", "error")
+# principal is the API key NAME (secret-free by design), not a secret: it
+# stays visible without the sensitive right, like the ids and timestamps
+_SEARCH_KEYS = ("ts", "request_id", "channel", "principal", "query_preview",
+                "filters", "duration_ms", "results", "hybrid", "first_source",
+                "first_url", "ok", "error")
 # title/url are display identifiers (a heading and a link), not content:
 # they stay visible without the sensitive right, like the ids and timestamps
 _UPSERT_KEYS = ("ts", "run_id", "op", "source", "path", "chunks", "title", "url")

@@ -42,10 +42,12 @@ pattern):
 Enforcement lives in ``rag.api.services.filters.build_filter`` (forced
 clauses + ``ScopeError`` on an explicit out-of-scope value, HTTP 403) and in
 the /status facet scoping; this module is pure logic and I/O-free apart from
-the single file read in :func:`build_store`.
+the file read in :func:`build_store` and the write in :func:`save_acl_file`.
 """
 import hashlib
 import json
+import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -293,3 +295,90 @@ def check_scope(principal: Principal, flt: dict | None) -> None:
             if v not in allowed:
                 raise ScopeError(
                     f"access denied: filters.{dim} value {v!r} is outside the key scope")
+
+
+def mask_secret(secret: str) -> str:
+    """Display mask for a secret: ``first4...last4``, or ``****`` when short.
+
+    A secret longer than eight characters is masked as its first four and last
+    four characters joined by ASCII dots; anything eight characters or shorter
+    (the empty string included) is masked as ``****`` so a short secret is
+    never revealed in full. The mask is for panel display only and must not be
+    used to recover or transport the secret.
+    """
+    if len(secret) > 8:
+        return secret[:4] + "..." + secret[-4:]
+    return "****"
+
+
+def validate_new_key_entry(entry: dict) -> None:
+    """Check one entry before a new key is created through the panel.
+
+    A new key must carry at least one scope: unscoped (full-access) keys are
+    reserved for the legacy env keys and must never be created here. The
+    structural checks mirror :func:`parse_acl_file` (object shape, no unknown
+    fields, non-empty ``name`` and ``key``) and reuse the module constants;
+    name/key uniqueness is the caller's job, since only the caller knows the
+    current store. Raises ``AclError`` on the first violation.
+    """
+    if not isinstance(entry, dict):
+        raise AclError("new ACL entry must be an object")
+    unknown = set(entry) - _ENTRY_FIELDS
+    if unknown:
+        raise AclError(
+            f"new ACL entry has unknown fields: {sorted(unknown)} "
+            f"(allowed: {sorted(_ENTRY_FIELDS)})")
+    name = entry.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise AclError("new ACL entry has no non-empty 'name'")
+    secret = entry.get("key")
+    if not isinstance(secret, str) or not secret.strip():
+        raise AclError(f"new ACL entry {name.strip()!r} has no non-empty 'key'")
+    for dim in SCOPES:
+        values = entry.get(dim)
+        if isinstance(values, list) and any(
+                isinstance(v, str) and v.strip() for v in values):
+            return  # one real scope value: the new key is scoped, not unscoped
+    raise AclError(
+        f"new ACL entry {name.strip()!r} must set at least one of "
+        f"{', '.join(SCOPES)}: a new key cannot be unscoped")
+
+
+def save_acl_file(entries: list[dict], path: str, backup: bool = True) -> None:
+    """Write the ACL file atomically: validate first, then back up and replace.
+
+    ``entries`` are version-1 key entries (``name``/``key`` plus optional
+    ``kb``/``source``/``repo`` lists). A scope dimension set to ``None`` is
+    omitted from the written entry: an omitted dimension means unrestricted,
+    the same as an empty list, and only the dimensions that carry values are
+    kept. Every other value is written as given and validated below.
+
+    The serialized document is run through :func:`parse_acl_file` before any
+    file operation, so an invalid entry raises ``AclError`` and leaves the
+    target file, its backup and the temp file untouched. The write goes to
+    ``path + ".tmp"`` in the same directory and is moved into place with
+    ``os.replace``. When ``backup`` is true and the target already exists,
+    its current content is copied to ``path + ".bak"`` first: one backup of
+    the previous state, replaced on the next save. The parent directory is
+    created when missing. Secret values are never logged and never returned.
+    """
+    keys: list = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            keys.append(entry)  # kept as-is: parse_acl_file rejects it precisely
+            continue
+        item = dict(entry)
+        for dim in SCOPES:
+            if item.get(dim) is None:
+                item.pop(dim, None)  # a None scope means unrestricted: omit it
+        keys.append(item)
+    text = json.dumps({"version": 1, "keys": keys}, ensure_ascii=False, indent=2)
+    parse_acl_file(text, path)  # fail fast: nothing below runs on invalid input
+    dirname = os.path.dirname(path)
+    if dirname:
+        os.makedirs(dirname, exist_ok=True)
+    tmp = path + ".tmp"
+    Path(tmp).write_text(text, encoding="utf-8")
+    if backup and os.path.isfile(path):
+        shutil.copy2(path, path + ".bak")
+    os.replace(tmp, path)
