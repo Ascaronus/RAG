@@ -45,3 +45,42 @@ KB_MAP = parse_kb_map(KB_MAP_RAW)
 # (rag.tenant.check_tenant_gate) then requires every API key to carry a kb
 # scope, so an unscoped legacy key cannot start the service in this mode.
 TENANT_ISOLATION = os.environ.get("RAG_TENANT_ISOLATION", "").strip().lower() in ("1", "true", "yes")
+
+
+def _non_negative_int(name: str, default: str) -> int:
+    """Parse an int setting; an invalid or negative value fails at startup.
+
+    The fail-fast contract of this module: a bad value raises at import
+    instead of the service running with a silently wrong limit (the same
+    spirit as the other settings here, which crash on a malformed value at
+    import time). ``0`` means the feature is off.
+    """
+    raw = os.environ.get(name, default).strip()
+    if not raw:
+        return int(default)
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(
+            f"{name}={raw!r} is not an integer; expected 0 (off) or more") from None
+    if value < 0:
+        raise RuntimeError(
+            f"{name}={value} is negative; expected 0 (off) or more")
+    return value
+
+
+# Quotas and limits (epic TB-64, item 4): multi-tenant protection against the
+# "noisy neighbour". Every value is an int parsed fail-fast above, 0 = off
+# (the default for all three): with the values unset the system keeps the
+# historical behaviour byte-for-byte -- rag.quotas creates no state, the API
+# middleware and the indexer write hook are no-ops.
+# RATE_LIMIT_RPM: max requests per minute per principal on the authenticated
+# REST endpoints (fixed one-minute bucket; over the limit: 429 + Retry-After).
+RATE_LIMIT_RPM = _non_negative_int("RAG_RATE_LIMIT_RPM", "0")
+# QUOTA_TOKENS_PER_DAY: max delivered response tokens (the ``tokens`` field of
+# the /search answer) per principal per UTC day; the counter resets on the day
+# change and an over-quota request is answered 429 before the search runs.
+QUOTA_TOKENS_PER_DAY = _non_negative_int("RAG_QUOTA_TOKENS_PER_DAY", "0")
+# TENANT_MAX_POINTS: max points in a tenant dense collection; honored only
+# with RAG_TENANT_ISOLATION on (with isolation off the variable is ignored).
+TENANT_MAX_POINTS = _non_negative_int("RAG_TENANT_MAX_POINTS", "0")

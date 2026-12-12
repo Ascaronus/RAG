@@ -20,10 +20,20 @@ Layout: this module only assembles the FastAPI app. Endpoints are in
 in ``rag.api.settings`` + ``rag.config``, process-wide singletons (Qdrant
 client, embedding model, reranker) in ``rag.api.deps``. Started with
 ``uvicorn rag.api.main:app``.
+
+Quotas (epic TB-64, item 4): the authenticated endpoints /search and /status
+go through the ASGI quota middleware below -- a per-principal request rate
+limit (``RAG_RATE_LIMIT_RPM``) and a daily token quota
+(``RAG_QUOTA_TOKENS_PER_DAY``), both off by default. /health carries no key
+and is never limited; /metrics is deliberately left unlimited (monitoring
+scrapers; the contract grants the discretion).
 """
+import json
+import time
+
 from fastapi import FastAPI
 
-from rag import __version__, events
+from rag import __version__, config, events, quotas
 from rag.api import deps
 from rag.api.routes import health, metrics, search, status
 
@@ -32,6 +42,129 @@ app.include_router(health.router)
 app.include_router(status.router)
 app.include_router(search.router)
 app.include_router(metrics.router)
+
+
+# ---------------- quota enforcement (epic TB-64, item 4) ----------------
+#
+# The middleware guards the authenticated endpoints with the key ALREADY
+# resolved: an unknown key passes through untouched (the route answers its
+# 401), so the 401 shape is unchanged. With both settings off (the default)
+# the middleware is a passthrough -- no auth lookup, no state, no storage
+# query: the byte-for-byte historical behaviour. The settings are read live
+# from rag.config, so a flip is honored without a restart.
+#
+# Scope: /search and /status (the contract's keyed endpoints). /health has no
+# key (never limited); /metrics is left unlimited on purpose -- monitoring
+# scrapers must not be rate-limited (the contract grants the discretion).
+
+_QUOTA_PATHS = frozenset({"/search", "/status"})
+
+
+def _seconds_to_utc_midnight() -> int:
+    """Seconds until the UTC day change (the token quota resets then)."""
+    return max(1, int(86400 - (time.time() % 86400)))
+
+
+async def _send_429(send, retry_after: int, detail: str) -> None:
+    """The 429 answer in the API's error style (``{"detail": ...}``) plus the
+    ``Retry-After`` header (seconds until the limit window resets)."""
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": 429,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("latin-1")),
+            (b"retry-after", str(max(0, int(retry_after))).encode("latin-1")),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
+def _record_delivered_tokens(principal_name: str, status_code: int,
+                             body: bytes) -> None:
+    """Record the response's ``tokens`` field into the day consumption.
+
+    Best effort: a non-200 answer, an unreadable body or a missing field is
+    simply not recorded -- the guard must never break a response.
+    """
+    if status_code != 200 or not body:
+        return
+    try:
+        used = int(json.loads(body).get("tokens") or 0)
+    except Exception:
+        return
+    if used > 0:
+        quotas.record_tokens(principal_name, used)
+
+
+class _QuotaMiddleware:
+    """Per-principal rate limit + daily token quota on the keyed endpoints.
+
+    Order per request: rate limit first (the request itself is the guarded
+    resource), then the token quota pre-check (rejection BEFORE the search
+    runs, so an over-quota principal does not burn embeddings), then the
+    answer passes through; on a successful /search the delivered ``tokens``
+    field is recorded into the principal's day consumption.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") not in _QUOTA_PATHS:
+            await self.app(scope, receive, send)
+            return
+        rpm = int(getattr(config, "RATE_LIMIT_RPM", 0) or 0)
+        quota = int(getattr(config, "QUOTA_TOKENS_PER_DAY", 0) or 0)
+        if rpm <= 0 and quota <= 0:
+            await self.app(scope, receive, send)
+            return
+        # the same lookup the route's key check does; an unknown key passes
+        # through and the route answers its 401 unchanged
+        key = ""
+        for name, value in scope.get("headers") or []:
+            if name == b"x-api-key":
+                key = value.decode("utf-8", "replace")
+                break
+        principal = deps.get_acl_store().authenticate(key)
+        if principal is None:
+            await self.app(scope, receive, send)
+            return
+        if rpm > 0:
+            allowed, retry_after = quotas.check_rate_limit(principal.name)
+            if not allowed:
+                await _send_429(
+                    send, retry_after,
+                    f"rate limit exceeded: {rpm} requests per minute")
+                return
+        if quota > 0 and quotas.token_quota_exceeded(principal.name):
+            await _send_429(
+                send, _seconds_to_utc_midnight(),
+                f"token quota exceeded: {quota} tokens per day")
+            return
+        if scope.get("path") != "/search":
+            await self.app(scope, receive, send)
+            return
+        # /search: buffer the answer to record the delivered tokens -- the
+        # quota is measured in response tokens, which only the answer carries
+        captured = {"status": 0, "body": bytearray()}
+
+        async def send_wrapped(message):
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                captured["status"] = message.get("status", 0)
+            elif mtype == "http.response.body":
+                captured["body"].extend(message.get("body", b""))
+                if not message.get("more_body", False):
+                    _record_delivered_tokens(
+                        principal.name, captured["status"], bytes(captured["body"]))
+            await send(message)
+
+        await self.app(scope, receive, send_wrapped)
+
+
+app.add_middleware(_QuotaMiddleware)
 
 
 @app.on_event("startup")

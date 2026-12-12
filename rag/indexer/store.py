@@ -100,6 +100,49 @@ def planned_tenant_pairs() -> list[tuple[str, str, str]]:
             for kb in tenant.planned_kbs()]
 
 
+# --- per-tenant point cap (epic TB-64, item 4, RAG_TENANT_MAX_POINTS) ----------------
+# The cap guards one tenant's dense collection from growing without bound.
+# It is honored only with tenant isolation on: with the flag off (or the cap
+# unset) the guard is a no-op -- no count call, no state, the historical
+# write path byte-for-byte. Current and history points are covered by the
+# same hook: every write funnels through upsert_points.
+
+def _tenant_point_count(kb: str) -> int | None:
+    """The dense collection point count for the kb; None when unreadable.
+
+    A failed count must not block the write (the cap is a guard, not an
+    accounting system) and is never cached -- the next batch retries it.
+    """
+    try:
+        res = STORE.count(dense_collection_for(kb))
+        return int((res.get("result") or {}).get("count", 0))
+    except Exception:
+        return None
+
+
+def tenant_write_allowed(kb: str) -> bool:
+    """Whether the tenant of this kb may still receive points.
+
+    Feature off (isolation off or cap unset): True, without any count call.
+    Feature on: the tenant collection count (Qdrant count, cached per kb for
+    ``quotas.TENANT_COUNT_CACHE_TTL`` seconds); at the cap the batch is
+    skipped with a stdout line and the other kbs proceed.
+    """
+    from rag import config, quotas
+    if not tenant_enabled():
+        return True
+    cap = int(getattr(config, "TENANT_MAX_POINTS", 0) or 0)
+    if cap <= 0:
+        return True
+    count = quotas.tenant_count_cached(kb, lambda: _tenant_point_count(kb))
+    if count is None:
+        return True
+    if quotas.tenant_capacity_reached(kb, count):
+        print(f"[quota] tenant {kb} at cap {cap}, batch skipped", flush=True)
+        return False
+    return True
+
+
 def qdrant(path: str, method: str = "GET", body: dict | None = None) -> dict:
     """Raw REST helper for the Qdrant-specific paths.
 
@@ -337,6 +380,11 @@ def upsert_points(points: list[dict]):
     ``payload["kb"]`` and every group goes to its tenant pair (dense + lex);
     with the flag off the whole batch goes to the single configured pair,
     byte-for-byte the historical path.
+
+    Per-tenant point cap (TB-64 item 4): with the flag on and
+    ``RAG_TENANT_MAX_POINTS`` set, a kb group whose tenant collection already
+    holds cap points is skipped (one stdout line, the other kbs proceed) --
+    see :func:`tenant_write_allowed`. With the flag off the hook is a no-op.
     """
     if not tenant_enabled():
         STORE.upsert_points(COLLECTION, points)
@@ -350,6 +398,8 @@ def upsert_points(points: list[dict]):
         kb = (p.get("payload") or {}).get("kb") or ""
         groups.setdefault(kb, []).append(p)
     for kb, batch in groups.items():
+        if not tenant_write_allowed(kb):
+            continue
         STORE.upsert_points(dense_collection_for(kb), batch)
         try:
             lex_upsert(batch, lex_collection_for(kb))
