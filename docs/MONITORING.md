@@ -47,15 +47,22 @@ retention.
 
 ### Потоки и события
 
-Два потока (по имени сервиса-писателя):
+Два потока (по имени сервиса-писателя; состав зафиксирован в
+[`rag/events.py`](../rag/events.py) `STREAMS` — `api` и `indexing`):
 
 **`api`** (пишет `rag-api`):
 
 | тип | когда | поля (основные) |
 |---|---|---|
-| `search` | каждый вызов `/search` (включая нулевые результаты и ошибки) | `request_id`, `channel`, `query_preview`, `filters`, `duration_ms`, `results`, `hybrid`, `first_source`, `first_url`, `tokens`, `cached`, `ok`, `error` |
+| `search` | каждый вызов `/search` (включая нулевые результаты и ошибки) | `request_id`, `channel`, `principal`, `query_preview`, `filters`, `duration_ms`, `results`, `hybrid`, `first_source`, `first_url`, `tokens`, `cached`, `ok`, `error` |
 | `embed_search` | вызов эмбеддинга запроса | `request_id`, `channel`, `query_preview`, `model`, `duration_ms`, `ok`, `error` |
-| `error` | ошибки уровня API (например, недоступен Qdrant в `/status`) | `component`, `operation`, `source`, `message` (до 300 символов), `request_id` |
+| `error` | ошибки уровня API (например, недоступен Qdrant в `/status`) | `component`, `operation`, `source`, `message` (до 300 символов), `request_id`, `principal` |
+| `acl_reload_error` | ошибка горячей перезагрузки ACL-файла `RAG_ACL_FILE` (TB-62 фаза 3): api остаётся на прежнем store | `component` (`api`), `operation` (`acl_reload`), `message` (путь файла и текст валидации, секреты вырезаны), `request_id` (`null`) |
+
+Поле `principal` (TB-62 фаза 3) — **имя** principal'а API-ключа (не секрет); есть у
+событий `search` и `error`, так что `request_id` привязан к ключу, сделавшему вызов
+(реализация — `rag/api/services/search.py`; `None`, если событие вне зоны
+аутентифицированного запроса).
 
 **`indexing`** (пишет `rag-indexer`):
 
@@ -71,6 +78,13 @@ retention.
 `run_id` (`run-<12 hex>`) выдаётся на каждый цикл индексации, печатается в лог
 контейнера и попадает в события — по нему записи журнала связываются с серверным
 логом. `request_id` (`12 hex`) — на каждый поисковый запрос.
+
+Поле `channel` событий потока `api` — откуда пришёл вызов; значения: `api` (REST
+API), `web` (веб-панель), `mcp` (MCP-сервер, вызов с ключом клиента), `mcp-anon`
+(MCP-вызов без ключа клиента, обслуженный сервисным ключом; TB-59 фаза 2).
+Канал передаёт вызывающая сторона заголовком `X-RAG-Channel` (недоверенная
+метка: перед записью в журнал усекается до короткого токена; по умолчанию —
+`api`).
 
 ### Жёсткие правила журнала
 

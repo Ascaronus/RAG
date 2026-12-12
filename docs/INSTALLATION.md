@@ -144,8 +144,8 @@ cd C:\src\RAG
 ### .tar.gz (перенос на другой сервер)
 
 ```bash
-tar -xzf rag-0.6.0-linux.tar.gz
-cd rag-0.6.0
+tar -xzf rag-0.8.2b1-linux.tar.gz
+cd rag-0.8.2b1
 ./scripts/install.sh
 ```
 
@@ -157,7 +157,7 @@ cd rag-0.6.0
 ### .deb (Ubuntu/Debian)
 
 ```bash
-sudo dpkg -i rag_0.6.0_all.deb
+sudo dpkg -i rag_0.8.2b1_all.deb
 cd /opt/rag
 ./scripts/install.sh
 ```
@@ -219,7 +219,7 @@ helm install rag ./deploy/k8s \
 
 Обратите внимание: `appVersion` в [`Chart.yaml`](../deploy/k8s/Chart.yaml)
 может отставать от [`VERSION`](../VERSION) репозитория — для установки
-конкретной версии задавайте `imageTag` явно (например, `--set imageTag=0.6.0`).
+конкретной версии задавайте `imageTag` явно (например, `--set imageTag=0.8.2b1`).
 
 Проверка:
 
@@ -307,7 +307,7 @@ Workflow [`.github/workflows/publish.yml`](../.github/workflows/publish.yml)
 на каждый тег `v*` собирает образы четырёх сервисов и публикует их в GHCR:
 
 - `ghcr.io/ascaronus/rag-api`, `rag-indexer`, `rag-mcp`, `rag-web`;
-- теги: версия (`v0.6.0` -> `0.6.0`) и `latest`.
+- теги: версия (`v0.8.2b1` -> `0.8.2b1`) и `latest`.
 
 Эти образы использует Helm-чарт (`imageRegistry`/`imageTag`), а также
 stdio-подключение MCP-клиента (см. [MCP.md](MCP.md)). `docker-compose.yml` из исходников по умолчанию собирает

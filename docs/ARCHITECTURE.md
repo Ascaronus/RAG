@@ -9,7 +9,7 @@ RAG — self-hosted поисковый сервис (retrieval-only): он ин�
 решает тот, кто запросил (человек или внешний агент).
 
 Описание стека построено по коду: [`docker-compose.yml`](../docker-compose.yml),
-пакет `rag/`, [`pyproject.toml`](../pyproject.toml), [`VERSION`](../VERSION) (0.6.0).
+пакет `rag/`, [`pyproject.toml`](../pyproject.toml), [`VERSION`](../VERSION).
 История принятых решений и план развития — в [`CHANGE-PLAN.md`](../CHANGE-PLAN.md);
 ниже описано только то, что реализовано.
 
@@ -147,7 +147,10 @@ Confluence, лог-файлы, веб-страницы белого списка
 `state.<worker_id>.json` и файлы клеймов `claims/`). События цикла (`doc_upsert`,
 `embed_index`, `run_progress`, `error`, `doc_duplicate`) пишутся в поток `indexing`
 журнала; итоги цикла уходят в webhooks/Telegram (`rag/notify.py`, по умолчанию
-выключено). Подробности — в [INDEXING.md](INDEXING.md) и [SOURCES.md](SOURCES.md).
+выключено). Опционально (TB-63, `RAG_HISTORY_ENABLED`, по умолчанию выключена)
+индексируется история git-коммитов и веток — в ту же коллекцию; дефолтный поиск
+возвращает при этом только актуальное состояние источников. Подробности —
+в [INDEXING.md](INDEXING.md) и [SOURCES.md](SOURCES.md).
 
 ```mermaid
 flowchart LR
@@ -178,6 +181,8 @@ flowchart LR
 Дальше — слияние **RRF** с отдельными константами `k` для каналов
 (`RAG_RRF_K_DENSE`/`RAG_RRF_K_LEX`) и весом лексического (`RAG_LEX_WEIGHT`),
 бонус за совпадение терминов запроса с путём/заголовком (`RAG_PATH_BONUS`),
+стадия точного идентификатора (TB-68, `RAG_EXACT_ID_BONUS`, по умолчанию 2.0:
+запрос с голым идентификатором вида `TB-61` поднимает точное совпадение в топ),
 гидратация текстов lexical-находок, бонус графа связей (`RAG_GRAPH_ENABLED`,
 `graph.json`), опциональный реранкер stage-2 (`RAG_RERANK=none|blend|ce`; режим
 разрешается на каждый запрос: файл control plane переопределяет env-дефолт),
@@ -261,6 +266,12 @@ Qdrant-специфичные операции (payload-индексы, snapshot
   (`not_configured`). `GET /health` — единственный эндпоинт без ключа;
   `POST /search`, `POST /status`, `GET /metrics`, `GET /metrics/prometheus` — за
   ключом (`x-api-key`). Ключи не печатаются ни в ответах, ни в логах.
+- **Именованные ключи со скоупами** (TB-59, opt-in через `RAG_ACL_FILE`):
+  именованные ключи с допусками по трём направлениям — kb/source/repo;
+  env-ключи `RAG_API_KEYS`/`RAG_API_KEY` остаются legacy unscoped. Панель
+  управляет ключами (`/control/acl/keys`), API перечитывает ACL-файл на лету
+  по изменению mtime (TB-62 фаза 3). Подробности — в [AGENTS.md](AGENTS.md)
+  и [WEB-PANEL.md](WEB-PANEL.md).
 - **Сессии панели.** Подписанные cookie (`RAG_WEB_SESSION_SECRET`; без секрета
   панель не стартует, поворот секрета разлогинивает всех). Хэш пароля —
   `python -m rag.web.tools <password>`, пользователи — `RAG_WEB_USERS` (JSON).
@@ -269,6 +280,16 @@ Qdrant-специфичные операции (payload-индексы, snapshot
   применение лимитов); отдельное право `sensitive` открывает полные тексты
   запросов и детали ошибок в журнале — без него они заменяются на `[redacted]`.
   Права проверяются на сервере для каждого запроса (`rag/web/auth.py`).
+- **Пер-арендаторская изоляция и квоты** (TB-64, opt-in, `RAG_TENANT_ISOLATION`):
+  арендатор — база знаний (kb), каждому принадлежит своя пара коллекций
+  Qdrant, запросы расходятся только по коллекциям principal'а; решение —
+  [ADR-0001](adr/0001-per-tenant-index-isolation.md). Квоты (`rag/quotas.py`:
+  `RAG_RATE_LIMIT_RPM`, `RAG_QUOTA_TOKENS_PER_DAY`, `RAG_TENANT_MAX_POINTS`)
+  защищают от «шумного соседа». Подробности — в [CONFIGURATION.md](CONFIGURATION.md).
+- **Бэкапы** (`python -m rag.backup`, TB-64): снимок dense-коллекций
+  tenant-плана (при выключенной изоляции — общей), опционально ACL-файл,
+  `graph.json` и `state.json`; восстановление — с проверкой контрольных сумм
+  до любых мутаций. Подробности — в [BACKUP-RESTORE.md](BACKUP-RESTORE.md).
 - **Фильтрация секретов** (`rag/secrets.py`, три независимых механизма): файлы-
   хранилища секретов (`.env`, `id_rsa`, `*.pem` и т.п.) не индексируются вообще
   (`is_secret_path`); значения, похожие на ключи/пароли/DSN, заменяются на
