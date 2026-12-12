@@ -44,6 +44,16 @@ PATH_BONUS_CAP = float(os.environ.get("RAG_PATH_BONUS_CAP", "1.0"))
 PATH_BONUS_MIN_TERMS = max(1, int(os.environ.get("RAG_PATH_BONUS_MIN_TERMS", "2")))
 PATH_BONUS_TITLE = os.environ.get("RAG_PATH_BONUS_TITLE", "1").strip().lower() not in ("0", "off", "false")
 
+# Exact identifier boost (TB-68): when the query names an identifier-shaped
+# token ("TB-61", "RAG-123"), hits whose path/title carry that identifier get
+# a multiplier of (1 + weight) per distinct match -- RRF alone cannot lift the
+# exact match: it lives only in the lexical channel (rank 1 -> 2.0/61 = 0.033)
+# while a dense rank-1 hit starts at 1/(20+1) = 0.048 (measured: query "TB-61"
+# returned the epic siblings instead of TB-61). The default 2.0 triples an
+# exact hit -- decisive on the RRF scale yet untouched by queries that name no
+# identifier; 0 disables the stage. See lexical.exact_id_boost.
+EXACT_ID_BONUS = float(os.environ.get("RAG_EXACT_ID_BONUS", "2.0"))
+
 # Public-repository privacy: the repository allow-list applies to git points only.
 RAG_REPOS = [r.strip() for r in os.environ.get("RAG_REPOS", "").split(",") if r.strip()]
 
