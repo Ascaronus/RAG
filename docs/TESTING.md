@@ -25,7 +25,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 
 ### Что покрывают тесты
 
-В `tests/` — **38 файлов** `test_*.py` (+ `conftest.py` с фикстурами: dummy
+В `tests/` — **50 файлов** `test_*.py` (+ `conftest.py` с фикстурами: dummy
 `RAG_API_KEYS`, `RAG_WEB_SESSION_SECRET`, пользователи панели для тестов
 входа). Тесты покрывают чистую логику без живого Qdrant и модели
 эмбеддингов. Группы файлов:
@@ -35,23 +35,30 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | HTTP-контракт API, e2e | `test_api.py` (проверка ключа и валидация, без Qdrant и модели), `test_e2e_smoke.py` (полный HTTP-стек поверх фейкового хранилища), `test_e2e_live.py` (живой стенд, маркер `live`) |
 | чанкинг | `test_chunking.py` (окна, границы строк, point ids, фильтр индексируемости), `test_chunking_adaptive.py` (смещение границы под токен-бюджет) |
 | секреты | `test_secrets.py` (вырезание и маскирование значений) |
+| ACL: именованные ключи и скоупы | `test_acl.py` (разбор и валидация acl.json, хелперы скоупов), `test_acl_keys_web.py` (e2e CRUD ключей из панели: генерация и маскирование секрета), `test_acl_store_reload.py` (горячая перезагрузка acl.json без рестарта, битый файл не роняет api) |
 | lexical-канал | `test_lexical.py` (RRF-фьюжн, path/title bonus) |
+| точные идентификаторы (TB-68) | `test_exact_id.py` (запрос-идентификатор поднимает точный хит выше dense-соседей, `RAG_EXACT_ID_BONUS`) |
 | фильтры запроса | `test_filters.py` (фильтры → constraint Qdrant, чистая логика) |
 | бюджет токенов | `test_budget.py` (влезание, усечение первого чанка, skip) |
 | результаты выдачи | `test_results.py` (формат хитов, дедуп один чанк на документ) |
 | хранилище | `test_store.py` (контракт QdrantStore: каждый метод — один REST-вызов), `test_sqlite_store.py` (контракт и функционал SQLite-бэкенда) |
+| бэкапы | `test_backup.py` (манифест sha256/size, fail-fast валидация до мутаций, маскирование секрета ACL-файла) |
 | control plane | `test_control.py` (pause, triggers, rerank override, audit), `test_control_indexer.py` (пауза пропускает циклы, triggers выполняются один раз), `test_rerank_state.py` (доступность модели, память загрузки, последняя ошибка) |
 | журнал событий и метрики | `test_events.py` (append/read/prune, heartbeat, превью), `test_metrics.py` (count/error rate/перцентили, null без выборок) |
 | свежесть индекса | `test_freshness_api.py` (секция `sources` в `/status`), `test_freshness_state.py` (семантика attempt vs success в state) |
 | веб-панель | `test_web.py` (auth, роли, маскирование журнала, control, прокси), `test_web_overview.py` (`/overview`), `test_web_connection.py` (`/connection`: агрегация, маскирование ключей), `test_web_resources.py` (GET/POST `/resources` и re-apply при старте) |
 | источники данных | `test_sources_ext.py` (gitlab, jira, confluence, logs), `test_sources_youtrack.py` (гейты и пагинация YouTrack) |
 | распределённая индексация | `test_distributed.py` (протокол клеймов) |
+| изоляция по арендаторам (TB-64) | `test_tenant.py` (имена коллекций tenant_*, fan-out по principal'ам, гейт ключей на старте), `test_tenant_api.py` (слияние fan-out на границе API: дедуп по id, глобальные ранги), `test_tenant_indexer.py` (маршрутизация write path, удалений и sweep по kb) |
+| квоты и лимиты | `test_quotas.py` (RPM-бакет на principal, токенов в сутки, кап точек; 429 + Retry-After) |
+| история коммитов (TB-63) | `test_history.py` (инкрементальный добор коммитов и веток через фейковый git, retention, force-push) |
 | дедупликация | `test_dedup.py` (отпечаток, поиск оригинала, интеграция с sync) |
 | расписание | `test_schedule.py` (арифметика окна, разрешение интервала) |
 | embedding-модели | `test_embed_models.py` (парсинг `RAG_EMBED_MODELS`, дефолты) |
 | базы знаний, граф, расширение запросов | `test_kb.py` (`RAG_KB_MAP`, разрешение kb), `test_graph.py` (граф связей файлов), `test_query_expansion.py` (словарное расширение) |
 | кэш запросов | `test_search_cache.py` (`RAG_SEARCH_CACHE_TTL`, поля журнала токен-экономии) |
 | уведомления | `test_notify.py` (webhook-доставка, ретраи) |
+| MCP-сервер | `test_mcp_auth.py` (извлечение ключа клиента, ClientKeyMiddleware, канальность без импорта SDK), `test_mcp_server.py` (проводка ключа клиента и канала в заголовки API, stdio fail-fast) |
 | OCR | `test_ocr.py` (клиент внешнего OCR-эндпоинта) |
 | тюнинг и бенчмарки | `test_tuning.py` (`rag.tuning`: grid, evaluation, selection, report, CLI), `test_bench.py` (смоук-тесты логики `bench/`) |
 | версионирование | `test_version.py` (согласованность `VERSION` и `rag.__version__`) |
@@ -59,7 +66,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 Точное число тестовых функций здесь не фиксируется: оно меняется вместе с
 кодом и снимается прогоном `pytest`. Историческая справка: архивный
 справочник (`.archive-v3/docs/TECHNICAL.ru.md`) на момент архивации насчитывал
-530 тестов в тех же 38 файлах.
+530 тестов в своих 38 файлах.
 
 ### Маркер `live`: тесты против живого стенда
 
@@ -269,7 +276,7 @@ selection по golden set; см. [DEVELOPMENT.md](DEVELOPMENT.md) и
   (или дополняется) с этими артефактами;
 - [`../.github/workflows/publish.yml`](../.github/workflows/publish.yml):
   четыре образа сервисов собираются и пушатся в GHCR
-  (`ghcr.io/<owner>/rag-<service>`), теги — версия (`v0.6.0` → `0.6.0`) и
+  (`ghcr.io/<owner>/rag-<service>`), теги — версия (`v0.8.2b1` → `0.8.2b1`) и
   `latest`.
 
 ## Как добавить тесты и кейсы оценки

@@ -43,7 +43,8 @@ flowchart TD
     D --> R[слияние RRF]
     L --> R
     R --> P[бонус пути/заголовка<br/>RAG_PATH_BONUS]
-    P --> H[гидратация текстов<br/>lex-only находки]
+    P --> X[точный идентификатор (TB-68)<br/>RAG_EXACT_ID_BONUS]
+    X --> H[гидратация текстов<br/>lex-only находки]
     H --> G[бонус графа связей<br/>RAG_GRAPH_BONUS]
     G --> RR[реранкер stage-2<br/>RAG_RERANK]
     RR --> J[фильтр junk-путей<br/>RAG_JUNK_PATHS]

@@ -150,7 +150,9 @@ unset RAG_KEY
 `rag/api/schemas.py`: `query` (обязательное), `top_k` (по умолчанию 3,
 ограничение 1..20), `max_tokens` (по умолчанию бюджет `RAG_MAX_CONTEXT_TOKENS`,
 2048), `filters` (вложенный объект: `repo`, `source`, `kind`, `kb`,
-`path_prefix`, `max_tokens`), `hybrid` (по умолчанию берётся из
+`path_prefix`, `max_tokens`; history-фильтры TB-63 — `history`, `commit`,
+`branch`, `date_from`, `date_to`, подробности в [API.md](API.md) и
+[AGENTS.md](AGENTS.md)), `hybrid` (по умолчанию берётся из
 `RAG_LEX_DEFAULT`).
 
 ```bash

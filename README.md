@@ -68,7 +68,7 @@ Only configured sources are indexed. You can add your own connector without rewr
 
 ![RAG architecture](assets/brand/rag-architecture.png)
 
-The search combines meaning-based matching with keyword matching, including file names and paths. This helps find both conceptually related passages and exact technical terms.
+The search combines meaning-based matching with keyword matching, including file names and paths. This helps find both conceptually related passages and exact technical terms. Queries that name an exact identifier, such as a ticket ID like `TB-61`, boost the matching document into the top results (exact identifier boost, `RAG_EXACT_ID_BONUS`); queries without identifiers are unaffected.
 
 > RAG stands for Retrieval-Augmented Generation. This project implements only the retrieval part: it does not generate answers or run a chat LLM. It uses a compact embedding model to represent text for search. An external AI assistant can use the retrieved excerpts to generate an answer, but search relevance and AI-generated conclusions are not guaranteed to be correct.
 
@@ -92,7 +92,7 @@ The search combines meaning-based matching with keyword matching, including file
 
 **Optional history indexing.** RAG can also index the history of your git repositories — old commits and branches — alongside the current state. The feature is off by default, and index growth is controlled by a retention policy that is configured together with enabling it. Details: [docs/INDEXING.md](docs/INDEXING.md).
 
-**Access scopes for API keys.** RAG supports optional named API keys with allow-lists over knowledge bases, sources and repositories. The feature is off by default: the configured API keys keep working as before, with full access. A scoped key that explicitly requests data outside its scope receives HTTP 403. Details: [docs/AGENTS.md](docs/AGENTS.md).
+**Access scopes for API keys.** RAG supports optional named API keys with allow-lists over knowledge bases, sources and repositories. The feature is off by default: the configured API keys keep working as before, with full access. A scoped key that explicitly requests data outside its scope receives HTTP 403. Scoped keys are created and revoked from the management panel through the key-management API (`/control/acl/keys`) and take effect without restarting the API (hot reload). Details: [docs/AGENTS.md](docs/AGENTS.md).
 
 **MCP client identity.** The MCP server forwards each client's own RAG API key to the search API instead of always using the first configured key: over streamable HTTP the client presents its key with `Authorization: Bearer <key>` or `X-API-Key`, over stdio the key comes from the client's environment (`RAG_MCP_API_KEY`). Keyless requests fall back to the service key and are journaled as `mcp-anon`; `RAG_MCP_REQUIRE_KEY=on` rejects them with HTTP 401. Scoped keys work over MCP exactly as over REST. Details: [docs/AGENTS.md](docs/AGENTS.md).
 
@@ -102,6 +102,7 @@ The search combines meaning-based matching with keyword matching, including file
 |---|---|
 | Extensible sources | Enable or disable sources through configuration; disabling a source removes its data from the index. Custom connectors share the indexing machinery. |
 | Separate knowledge bases | Group content by project or team and narrow searches using filters. This is not a substitute for access control. |
+| Multi-tenancy and quotas | Per-tenant index isolation behind `RAG_TENANT_ISOLATION` ([ADR-0001](docs/adr/0001-per-tenant-index-isolation.md)), per-principal rate limits and token quotas, and per-tenant backup tooling (`python -m rag.backup`). Off by default. |
 | REST, MCP and SDKs | Connect AI agents and custom applications with Python and TypeScript clients and ready-to-use configuration snippets from the management API. |
 | Qdrant or SQLite | Use Qdrant as the default vector store or choose SQLite for smaller installations, subject to its limitations. |
 | Distributed indexing | Multiple indexing workers can share source processing when needed. |
@@ -211,7 +212,7 @@ The service includes tools for operational control:
 - Adjust supported resource limits without restarting containers; management actions are audited.
 - Receive indexing notifications via Telegram or signed webhooks.
 - Export metrics to Prometheus, use the included Grafana dashboard and integrate logs with Loki.
-- Back up and restore Qdrant data, indexer state and configuration using the provided scripts.
+- Back up and restore Qdrant data, indexer state and configuration using the provided scripts or the `python -m rag.backup` module (per-tenant snapshots); details: [docs/BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md).
 
 **Current UI status:** this repository includes the management backend and its APIs. A graphical web frontend is not included.
 
@@ -229,6 +230,8 @@ Guides for installing, configuring, operating and extending RAG.
 | [Quick start](docs/QUICKSTART.md) | Start the service and run your first search |
 | [Installation](docs/INSTALLATION.md) | Linux, Windows, Docker, packages and Kubernetes |
 | [Architecture](docs/ARCHITECTURE.md) | Components, service interactions and diagrams |
+| [ADR-0001: Per-tenant index isolation](docs/adr/0001-per-tenant-index-isolation.md) | Design record: separate Qdrant collections per tenant |
+| [ADR-0002: No new services for multi-tenancy](docs/adr/0002-no-new-services-for-multi-tenancy.md) | Design record: multi-tenancy stays within the existing services |
 | [Configuration](docs/CONFIGURATION.md) | Environment variables and configuration examples |
 | [REST API](docs/API.md) | Endpoints, request and response examples |
 | [MCP](docs/MCP.md) | Connect AI assistants and MCP clients |
