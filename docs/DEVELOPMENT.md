@@ -30,9 +30,9 @@ RAG/
 │   ├── notify.py            # исходящие уведомления: webhooks (HMAC) + Telegram
 │   ├── query_expansion.py   # детерминированное словарное расширение запросов
 │   ├── tuning.py            # офлайн-подбор параметров качества по golden set (CLI)
-│   ├── acl.py               # именованные API-ключи со скоупами (TB-59): разбор acl.json, принуждение скоупов
-│   ├── quotas.py            # квоты и лимиты (TB-64): RPM на principal, токенов в сутки, кап точек
-│   ├── tenant.py            # изоляция индекса по арендаторам (TB-64): имена коллекций, fan-out, гейт ключей
+│   ├── acl.py               # именованные API-ключи со скоупами: разбор acl.json, принуждение скоупов
+│   ├── quotas.py            # квоты и лимиты: RPM на principal, токенов в сутки, кап точек
+│   ├── tenant.py            # изоляция индекса по арендаторам: имена коллекций, fan-out, гейт ключей
 │   ├── backup.py            # снапшот/восстановление коллекций (python -m rag.backup snapshot|restore)
 │   ├── api/                 # REST API (FastAPI, :8080)
 │   │   ├── main.py          # сборка приложения (routes: health, status, search, metrics)
@@ -55,20 +55,20 @@ RAG/
 │   │   ├── models.py        # RAG_EMBED_MODELS: план коллекций model → collection
 │   │   ├── store.py         # Qdrant-слой индексатора (ensure_collection, lex-зеркало)
 │   │   ├── graph_store.py   # graph.json на томе репозиториев
-│   │   ├── history.py       # индексация истории (TB-63): коммиты и ветки в ту же коллекцию
+│   │   ├── history.py       # индексация истории: коммиты и ветки в ту же коллекцию
 │   │   ├── files.py         # чтение файлов и чанков
 │   │   ├── backfill.py      # одноразовый backfill kb-тегов (python -m rag.indexer.backfill)
 │   │   ├── sources/         # коннекторы: base, registry, gitlab, youtrack, youtrack_att,
 │   │   │                    #   jira, kiwi, confluence, logs, web_pages
 │   │   └── extractors/      # извлечение текста: pdf, office, ocr (внешний эндпоинт)
 │   ├── mcp/                 # MCP-сервер (тонкий прокси к API, python -m rag.mcp)
-│   │   ├── auth.py          # идентичность клиента (TB-59 фаза 2): ContextVar + ClientKeyMiddleware
+│   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
 │   │   ├── server.py        # FastMCP: tools search_code, list_repos
 │   │   └── __main__.py      # transport: streamable-http (default) или stdio
 │   └── web/                 # backend веб-панели (uvicorn rag.web.main:app, :8082 наружу)
 │       ├── main.py          # FastAPI: auth, events, overview, connection, resources, control
 │       ├── auth.py          # сессии (подписанные cookie), роли view/manage, право sensitive
-│       ├── acl_keys.py      # CRUD именованных ключей из панели (TB-62 фаза 3)
+│       ├── acl_keys.py      # CRUD именованных ключей из панели
 │       ├── settings.py      # RAG_WEB_USERS, имена контейнеров
 │       ├── clients.py       # сниппеты конфигов клиентов (GET /connection)
 │       ├── dockerctl.py     # docker CLI через сокет, allow-list, таймаут
@@ -155,7 +155,7 @@ RAG_LIVE_BASE_URL=http://127.0.0.1:8080 pytest -m live
 | секреты | `test_secrets.py` |
 | ACL: именованные ключи и скоупы | `test_acl.py` (разбор acl.json, хелперы скоупов), `test_acl_keys_web.py` (CRUD ключей из панели), `test_acl_store_reload.py` (горячая перезагрузка acl.json) |
 | lexical/RRF/path bonus | `test_lexical.py` |
-| точные идентификаторы (TB-68) | `test_exact_id.py` (буст точного идентификатора в ранжировании) |
+| точные идентификаторы | `test_exact_id.py` (буст точного идентификатора в ранжировании) |
 | фильтры запроса | `test_filters.py` |
 | бюджет токенов | `test_budget.py` |
 | результаты/гидратация | `test_results.py` |
@@ -167,9 +167,9 @@ RAG_LIVE_BASE_URL=http://127.0.0.1:8080 pytest -m live
 | веб-панель | `test_web.py`, `test_web_overview.py`, `test_web_connection.py`, `test_web_resources.py` |
 | источники | `test_sources_ext.py`, `test_sources_youtrack.py` |
 | распределённая индексация | `test_distributed.py` |
-| изоляция по арендаторам (TB-64) | `test_tenant.py` (имена коллекций, fan-out, гейт ключей), `test_tenant_api.py` (слияние fan-out на границе API), `test_tenant_indexer.py` (маршрутизация write path по kb) |
+| изоляция по арендаторам | `test_tenant.py` (имена коллекций, fan-out, гейт ключей), `test_tenant_api.py` (слияние fan-out на границе API), `test_tenant_indexer.py` (маршрутизация write path по kb) |
 | квоты и лимиты | `test_quotas.py` (RPM на principal, токенов в сутки, кап точек) |
-| история коммитов (TB-63) | `test_history.py` (инкрементальный добор коммитов и веток, retention) |
+| история коммитов | `test_history.py` (инкрементальный добор коммитов и веток, retention) |
 | дедупликация | `test_dedup.py` |
 | расписание | `test_schedule.py` |
 | embedding-модели | `test_embed_models.py` |

@@ -37,7 +37,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | секреты | `test_secrets.py` (вырезание и маскирование значений) |
 | ACL: именованные ключи и скоупы | `test_acl.py` (разбор и валидация acl.json, хелперы скоупов), `test_acl_keys_web.py` (e2e CRUD ключей из панели: генерация и маскирование секрета), `test_acl_store_reload.py` (горячая перезагрузка acl.json без рестарта, битый файл не роняет api) |
 | lexical-канал | `test_lexical.py` (RRF-фьюжн, path/title bonus) |
-| точные идентификаторы (TB-68) | `test_exact_id.py` (запрос-идентификатор поднимает точный хит выше dense-соседей, `RAG_EXACT_ID_BONUS`) |
+| точные идентификаторы | `test_exact_id.py` (запрос-идентификатор поднимает точный хит выше dense-соседей, `RAG_EXACT_ID_BONUS`) |
 | фильтры запроса | `test_filters.py` (фильтры → constraint Qdrant, чистая логика) |
 | бюджет токенов | `test_budget.py` (влезание, усечение первого чанка, skip) |
 | результаты выдачи | `test_results.py` (формат хитов, дедуп один чанк на документ) |
@@ -49,9 +49,9 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | веб-панель | `test_web.py` (auth, роли, маскирование журнала, control, прокси), `test_web_overview.py` (`/overview`), `test_web_connection.py` (`/connection`: агрегация, маскирование ключей), `test_web_resources.py` (GET/POST `/resources` и re-apply при старте) |
 | источники данных | `test_sources_ext.py` (gitlab, jira, confluence, logs), `test_sources_youtrack.py` (гейты и пагинация YouTrack) |
 | распределённая индексация | `test_distributed.py` (протокол клеймов) |
-| изоляция по арендаторам (TB-64) | `test_tenant.py` (имена коллекций tenant_*, fan-out по principal'ам, гейт ключей на старте), `test_tenant_api.py` (слияние fan-out на границе API: дедуп по id, глобальные ранги), `test_tenant_indexer.py` (маршрутизация write path, удалений и sweep по kb) |
+| изоляция по арендаторам | `test_tenant.py` (имена коллекций tenant_*, fan-out по principal'ам, гейт ключей на старте), `test_tenant_api.py` (слияние fan-out на границе API: дедуп по id, глобальные ранги), `test_tenant_indexer.py` (маршрутизация write path, удалений и sweep по kb) |
 | квоты и лимиты | `test_quotas.py` (RPM-бакет на principal, токенов в сутки, кап точек; 429 + Retry-After) |
-| история коммитов (TB-63) | `test_history.py` (инкрементальный добор коммитов и веток через фейковый git, retention, force-push) |
+| история коммитов | `test_history.py` (инкрементальный добор коммитов и веток через фейковый git, retention, force-push) |
 | дедупликация | `test_dedup.py` (отпечаток, поиск оригинала, интеграция с sync) |
 | расписание | `test_schedule.py` (арифметика окна, разрешение интервала) |
 | embedding-модели | `test_embed_models.py` (парсинг `RAG_EMBED_MODELS`, дефолты) |

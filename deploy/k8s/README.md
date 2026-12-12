@@ -37,7 +37,7 @@ helm install rag ./deploy/k8s \
 | `config.repos` | — | список `org/repo` для индексации |
 | `config.vectorBackend` | `""` | `RAG_VECTOR_BACKEND`: `qdrant` (default) или `sqlite`; api и indexer должны использовать один и тот же бэкенд |
 | `config.vectorSqlitePath` | `""` | `RAG_VECTOR_SQLITE_PATH`; api и indexer должны смотреть в один файл |
-| `config.distributed` | `false` | `RAG_DISTRIBUTED`; включите ПЕРЕД тем, как поднимать `indexer.replicas` > 1 (claims с TTL, TB-58). `RAG_WORKER_ID` намеренно не выставляется — по умолчанию это hostname пода |
+| `config.distributed` | `false` | `RAG_DISTRIBUTED`; включите ПЕРЕД тем, как поднимать `indexer.replicas` > 1 (claims с TTL). `RAG_WORKER_ID` намеренно не выставляется — по умолчанию это hostname пода |
 | `config.claimTtlSec` | `""` | `RAG_CLAIM_TTL_SEC` (default 900 в коде) |
 | `config.graphEnabled` | `""` | `RAG_GRAPH_ENABLED` (default в API: on) |
 | `config.graphBonus` | `""` | `RAG_GRAPH_BONUS` (default в API: 0.05) |
