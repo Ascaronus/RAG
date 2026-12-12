@@ -469,6 +469,24 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
                 item["rrf"], qterms, item["path"], item["title"],
                 weight=settings.PATH_BONUS, cap=settings.PATH_BONUS_CAP,
                 min_terms=settings.PATH_BONUS_MIN_TERMS, use_title=settings.PATH_BONUS_TITLE)
+    # 3b2) exact identifier boost (TB-68): a query naming an identifier-shaped
+    # token ("TB-61") must rank the hit carrying that identifier above the
+    # dense neighbours. RRF alone cannot: the exact match lives only in the
+    # lexical channel (rank 1 -> 2.0/61 = 0.033) while a dense rank-1 hit
+    # starts at 1/(20+1) = 0.048 and a weak lexical vote pushes it further up
+    # (measured: "TB-61" returned the epic siblings, not TB-61). The path
+    # bonus does not cover it either: identifier fragments are below
+    # PATH_TERM_MIN_LEN. The multiplier lands on rrf (the sort key) and on
+    # boost (the reported value), the same pattern path_bonus uses; queries
+    # that name no identifier are untouched. Off at RAG_EXACT_ID_BONUS=0.
+    if settings.EXACT_ID_BONUS > 0:
+        idents = lexical.query_identifiers(req.query)
+        if idents:
+            for item in by_id.values():
+                item["rrf"], id_boost = lexical.exact_id_boost(
+                    item["rrf"], idents, item["path"], item["title"],
+                    weight=settings.EXACT_ID_BONUS)
+                item["boost"] = item.get("boost", 1.0) * id_boost
     merged = sorted(by_id.values(), key=lambda x: -x["rrf"])
     hybrid_used = bool(lex_ids)
 

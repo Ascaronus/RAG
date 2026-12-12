@@ -296,3 +296,73 @@ def path_bonus(score: float, query_terms: set, path: str, title: str = "",
     boost = 1.0 + inc
     return score * boost, boost
 
+
+# ---------------------------------------------------------------------------
+# Exact identifier boost (TB-68): a query naming an exact identifier ("TB-61",
+# "RAG-123") must rank the hit that carries that identifier above the dense
+# neighbours.
+#
+# Why RRF alone cannot do it: the exact match lives only in the lexical
+# channel (rank 1 -> w/(k+1) = 2.0/61 = 0.033), while a single dense rank-1
+# hit already collects 1/(20+1) = 0.048 -- and a dense top hit that also has
+# a weak lexical vote outranks the document the query literally names.
+# Measured on the youtrack source: query "TB-61" returned the epic siblings
+# (TB-64, TB-65, ...) instead of TB-61, which was at lexical rank 1.
+#
+# The path bonus cannot help either: the identifier fragments ("tb", "61")
+# are below PATH_TERM_MIN_LEN and the hyphenated form is not a term of either
+# tokenizer. So the identifier match is its own stage: a multiplier on the
+# RRF score for hits whose path/title carry a query identifier as a whole
+# token (same shape as path_bonus: weight 0 = off, the response ``boost``
+# field reports the multiplier).
+# ---------------------------------------------------------------------------
+
+# Identifier-shaped tokens: a letters/digits prefix, a hyphen, digits
+# ("TB-61", "x86-64", "RAG-1234"). The `\b` anchors keep the match inside one
+# token: "TB-612" yields "TB-612", not "TB-61".
+ID_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{0,9}-\d{1,8}\b")
+
+
+def query_identifiers(query: str) -> list[str]:
+    """The identifier tokens of the query, lowercased, unique, order kept."""
+    return list(dict.fromkeys(m.group(0).lower() for m in ID_TOKEN_RE.finditer(query)))
+
+
+def _id_in_text(identifier: str, text: str) -> bool:
+    """True when the identifier occurs in the text as a whole token.
+
+    Alphanumerics and hyphens on both sides block partial matches: "tb-61" is
+    not found in "RTB-61", "TB-612" or "TB-61-2"; case-insensitive.
+    """
+    if not text:
+        return False
+    pattern = (r"(?<![A-Za-z0-9-])" + re.escape(identifier)
+               + r"(?![A-Za-z0-9-])")
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+def exact_id_boost(score: float, identifiers: list[str], path: str,
+                   title: str = "", weight: float = 0.0,
+                   cap: float = 0.0) -> tuple[float, float]:
+    """Multiplier for hits whose path/title carries a query identifier.
+
+    Returns ``(score, boost)``. Weight 0 (or no identifiers) = the stage is a
+    no-op. Each DISTINCT identifier found in the hit (path or title) adds
+    ``weight`` to the increment; ``cap`` limits it (0 = no cap). Identifier
+    matches are rare by construction -- a hit carries at most the few
+    identifiers the query names -- so a default weight of 2.0 triples an exact
+    hit: enough to out-rank any dense-only top hit, while queries that name no
+    identifier keep the historical order untouched.
+    """
+    if weight <= 0 or not identifiers:
+        return score, 1.0
+    found = sum(1 for ident in identifiers
+                if _id_in_text(ident, path) or _id_in_text(ident, title))
+    if not found:
+        return score, 1.0
+    inc = weight * found
+    if cap:
+        inc = min(inc, cap)
+    boost = 1.0 + inc
+    return score * boost, boost
+
