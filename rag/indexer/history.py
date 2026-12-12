@@ -21,6 +21,12 @@ never written as history: the regular sync indexes it as current points.
 Distributed mode: the per-repo job runs under its own file claim
 ``history:<slug>`` (the same primitives as the sync claims), so exactly one
 replica backfills a repo per cycle.
+
+Tenant isolation (ADR-0001): history points carry the same ``kb`` as current
+ones, so with ``RAG_TENANT_ISOLATION`` on the job scrolls and deletes run
+over the tenant dense collection of the repo's kb (upserts are routed by the
+payload field in ``store.upsert_points``); with the feature off the historical
+single collection is used byte-for-byte.
 """
 from __future__ import annotations
 
@@ -33,6 +39,9 @@ from rag import events
 from rag.chunking import chunk_point_id, chunk_text, get_encoding, indexable
 from rag.indexer import settings
 from rag.indexer import store as idx_store
+# the REAL store function (tests replace ``history.idx_store`` with a fake, so
+# the tenant check must not go through that attribute): reads the flag live
+from rag.indexer.store import tenant_enabled
 from rag.indexer.gitops import (
     commit_timestamp, ensure_history_clone, git, git_bytes, is_ancestor,
     remote_branches,
@@ -203,6 +212,39 @@ def backfill_commit(model: "TextEmbedding", slug: str, repo_dir, branch: str,
     return made
 
 
+def _repo_kb(slug: str) -> str:
+    """The kb the repo's points are stamped with -- the same resolution the
+    write path uses (git points always come from the "git" source)."""
+    return kb_for(settings.KB_MAP, settings.KB_DEFAULT, "git", slug)
+
+
+def _history_collection(slug: str) -> str:
+    """The dense collection the repo's history points live in.
+
+    Tenant isolation (ADR-0001): the tenant pair of the repo's kb -- history
+    points carry the same kb field as current ones. Feature off: the
+    historical single ``COLLECTION``.
+    """
+    if tenant_enabled():
+        from rag import tenant
+        return tenant.tenant_collection(_repo_kb(slug))
+    return settings.COLLECTION
+
+
+def _delete_history_ids(ids: list[str], slug: str):
+    """Delete history point ids, routed to the repo's tenant pair when on.
+
+    Feature off: the plain single-argument call (the historical path, and the
+    shape every fake store in the test suite implements).
+    """
+    if not ids:
+        return
+    if tenant_enabled():
+        idx_store.delete_ids(ids, kb=_repo_kb(slug))
+    else:
+        idx_store.delete_ids(ids)
+
+
 def _scroll_history(slug: str, extra_must: list[dict] | None = None,
                     with_payload: bool = False) -> list[dict]:
     """All history points of a repo (paginated scroll over the dense collection)."""
@@ -218,7 +260,7 @@ def _scroll_history(slug: str, extra_must: list[dict] | None = None,
     try:
         while True:
             res = idx_store.STORE.scroll(
-                settings.COLLECTION, flt=flt, limit=256,
+                _history_collection(slug), flt=flt, limit=256,
                 with_payload=with_payload, offset=offset,
             ).get("result", {})
             points.extend(res.get("points", []))
@@ -239,8 +281,7 @@ def delete_branch_points(slug: str, branch: str) -> int:
         {"key": "branch", "match": {"value": branch}},
     ])
     ids = [p["id"] for p in points]
-    if ids:
-        idx_store.delete_ids(ids)
+    _delete_history_ids(ids, slug)
     return len(ids)
 
 
@@ -252,8 +293,7 @@ def delete_repo_history(slug: str) -> int:
     """
     points = _scroll_history(slug)
     ids = [p["id"] for p in points]
-    if ids:
-        idx_store.delete_ids(ids)
+    _delete_history_ids(ids, slug)
     return len(ids)
 
 
@@ -291,7 +331,7 @@ def apply_retention(slug: str) -> dict | None:
             else:
                 kept += 1
     if doomed:
-        idx_store.delete_ids(doomed)
+        _delete_history_ids(doomed, slug)
     return {"removed": len(doomed), "kept": kept}
 
 

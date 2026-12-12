@@ -9,6 +9,17 @@ connection problems propagate as ``urllib.error.URLError``.
 The lexical channel is strictly additive to `code`: on any sparse-channel
 trouble it is disabled and indexing proceeds as before; the dense channel is
 the source of truth and its failure stops writing the file.
+
+Per-tenant isolation (epic TB-64, ADR-0001, ``RAG_TENANT_ISOLATION``): every
+knowledge base (``kb``) gets its own dense/lex collection pair. With the flag
+on, the write path (:func:`upsert_points`) routes each point to the pair of
+its ``payload["kb"]`` (points are grouped by kb for batching), deletions and
+reconciliation take the kb that owns the points, and the startup guarantee
+(:func:`ensure_tenant_collections`) creates every planned pair. With the flag
+off -- the default -- every helper keeps the historical single-pair behaviour
+(``COLLECTION`` / ``LEX_COLLECTION``) byte-for-byte; the legacy ``code``
+collection is NOT migrated automatically (a full re-index is required, the
+documented behaviour of the phase).
 """
 import os
 import sys
@@ -38,6 +49,55 @@ CLIENT = Qdrant(QDRANT_URL, QDRANT_API_KEY)
 # Qdrant-specific paths: the collection snapshot in the recreate path and the
 # whole lexical channel.
 STORE = get_store()
+
+
+# --- tenant routing (epic TB-64, ADR-0001) ----------------------------------------
+# The flag lives in rag.config and is read at CALL time (module attribute), so
+# a flip is honoured live and the feature-off default never imports rag.tenant.
+# rag.tenant is the contract module of the phase: planned_kbs(),
+# tenant_collection(kb), tenant_lex_collection(kb).
+
+
+def tenant_enabled() -> bool:
+    """``RAG_TENANT_ISOLATION`` read live via the ``rag.config`` attribute."""
+    from rag import config
+    return bool(getattr(config, "TENANT_ISOLATION", False))
+
+
+def dense_collection_for(kb: str | None = None) -> str:
+    """The dense collection the points of this kb belong to.
+
+    Feature off: the configured ``COLLECTION`` (byte-for-byte the old path).
+    Feature on: ``tenant.tenant_collection(kb)``; a missing/empty kb falls
+    back to the hashed name of the empty string -- callers must pass the real
+    kb, this only keeps the function total.
+    """
+    if not tenant_enabled():
+        return COLLECTION
+    from rag import tenant
+    return tenant.tenant_collection(kb or "")
+
+
+def lex_collection_for(kb: str | None = None) -> str:
+    """The lexical mirror collection for this kb (same rule as above)."""
+    if not tenant_enabled():
+        return LEX_COLLECTION
+    from rag import tenant
+    return tenant.tenant_lex_collection(kb or "")
+
+
+def planned_tenant_pairs() -> list[tuple[str, str, str]]:
+    """``(kb, dense, lex)`` for every planned kb; empty when the feature is off.
+
+    The plan input is ``tenant.planned_kbs()`` (KB_MAP values plus the
+    default kb, sorted and deduplicated) -- the same "plan the collections at
+    startup" pattern the multi-model plan uses.
+    """
+    if not tenant_enabled():
+        return []
+    from rag import tenant
+    return [(kb, tenant.tenant_collection(kb), tenant.tenant_lex_collection(kb))
+            for kb in tenant.planned_kbs()]
 
 
 def qdrant(path: str, method: str = "GET", body: dict | None = None) -> dict:
@@ -143,18 +203,38 @@ LEX_FILTER_FIELDS = (
     ("token_count", "integer"),
 )
 
-_lex_state = "unknown"  # unknown -> ok | off
-_lex_baseline: tuple[int, int] | None = None  # (dense, lex) after the last full reconciliation
+# Per-collection lexical state (tenant mode plans one mirror per kb): the
+# state machine is keyed by the collection name. ``_lex_state`` keeps the
+# historical view of the DEFAULT collection's state (existing readers/tests
+# consult it); ``_lex_baselines`` holds the post-rebuild (dense, lex) counts
+# per pair -- the reconciliation invariant is kept per pair separately.
+_lex_states: dict[str, str] = {}  # collection name -> unknown | ok | off
+_lex_state = "unknown"  # unknown -> ok | off (the default LEX_COLLECTION view)
+_lex_baselines: dict[tuple[str, str], tuple[int, int]] = {}
 
 
-def lex_collection_config_ok() -> bool:
+def _set_lex_state(name: str, state: str):
+    global _lex_state
+    _lex_states[name] = state
+    if name == LEX_COLLECTION:
+        _lex_state = state
+
+
+def _get_lex_state(name: str) -> str:
+    if name in _lex_states:
+        return _lex_states[name]
+    return _lex_state if name == LEX_COLLECTION else "unknown"
+
+
+def lex_collection_config_ok(name: str | None = None) -> bool:
     """The sparse vector's name in the existing collection must match ours."""
+    name = name or LEX_COLLECTION
     try:
-        sparse = lexical.lex_sparse_params(qdrant(f"/collections/{LEX_COLLECTION}"))
+        sparse = lexical.lex_sparse_params(qdrant(f"/collections/{name}"))
     except Exception:
         return True  # we do not read this build's config shape — do not disable the channel just in case
     if not sparse:
-        print(f"[lex] no sparse vector in {LEX_COLLECTION} — channel disabled", flush=True)
+        print(f"[lex] no sparse vector in {name} — channel disabled", flush=True)
         return False
     if lexical.LEX_VECTOR not in sparse:
         print(f"[lex] the sparse vector is named not {lexical.LEX_VECTOR!r} ({list(sparse)}) "
@@ -168,46 +248,50 @@ def lex_collection_config_ok() -> bool:
     return True
 
 
-def ensure_lex_collection() -> bool:
-    """Creates the sparse collection (only if it does not exist) and prepares the payload indexes."""
-    global _lex_state
+def ensure_lex_collection(name: str | None = None) -> bool:
+    """Creates the sparse collection (only if it does not exist) and prepares the payload indexes.
+
+    ``name`` defaults to the configured ``LEX_COLLECTION`` -- the historical
+    single mirror; tenant mode passes the mirror of a planned kb.
+    """
+    name = name or LEX_COLLECTION
     if not LEX_BACKEND_ENABLED:
         # sqlite backend: the store serves the lexical channel itself (FTS5
         # over the dense collection's texts), there is no separate sparse
         # collection to manage - every lex call downstream is a no-op.
-        _lex_state = "off"
+        _set_lex_state(name, "off")
         return False
     if not LEX_ENABLED:
-        _lex_state = "off"
+        _set_lex_state(name, "off")
         return False
-    if _lex_state == "ok":
+    if _get_lex_state(name) == "ok":
         return True
     try:
-        qdrant(f"/collections/{LEX_COLLECTION}")
+        qdrant(f"/collections/{name}")
     except RuntimeError as e:
         if "HTTP 404" not in str(e):
-            print(f"[lex] {LEX_COLLECTION} unreadable: {e} — channel disabled", flush=True)
-            _lex_state = "off"
+            print(f"[lex] {name} unreadable: {e} — channel disabled", flush=True)
+            _set_lex_state(name, "off")
             return False
         try:
-            qdrant(f"/collections/{LEX_COLLECTION}", "PUT", lexical.lex_collection_body())
-            print(f"[lex] created sparse collection {LEX_COLLECTION} "
+            qdrant(f"/collections/{name}", "PUT", lexical.lex_collection_body())
+            print(f"[lex] created sparse collection {name} "
                   f"(modifier={lexical.LEX_MODIFIER})", flush=True)
         except RuntimeError as ce:
-            print(f"[lex] failed to create {LEX_COLLECTION}: {ce} — channel disabled", flush=True)
-            _lex_state = "off"
+            print(f"[lex] failed to create {name}: {ce} — channel disabled", flush=True)
+            _set_lex_state(name, "off")
             return False
-    if not lex_collection_config_ok():
-        _lex_state = "off"
+    if not lex_collection_config_ok(name):
+        _set_lex_state(name, "off")
         return False
     for field, ftype in LEX_FILTER_FIELDS:
         try:
-            qdrant(f"/collections/{LEX_COLLECTION}/index", "PUT",
+            qdrant(f"/collections/{name}/index", "PUT",
                    {"field_name": field, "field_type": ftype})
         except RuntimeError as e:
             # without the index the filter still works, just slower
             print(f"[lex] payload index {field}: {e}", flush=True)
-    _lex_state = "ok"
+    _set_lex_state(name, "ok")
     return True
 
 
@@ -233,12 +317,14 @@ def lex_mirror_points(points: list[dict]) -> list[dict]:
     return mirror
 
 
-def lex_upsert(points: list[dict]):
-    if not ensure_lex_collection():
+def lex_upsert(points: list[dict], name: str | None = None):
+    """Mirror points into one sparse collection (default: LEX_COLLECTION)."""
+    name = name or LEX_COLLECTION
+    if not ensure_lex_collection(name):
         return
     mirror = lex_mirror_points(points)
     if mirror:
-        qdrant(f"/collections/{LEX_COLLECTION}/points", "PUT", {"points": mirror})
+        qdrant(f"/collections/{name}/points", "PUT", {"points": mirror})
 
 
 def upsert_points(points: list[dict]):
@@ -246,20 +332,39 @@ def upsert_points(points: list[dict]):
 
     A lexical-channel failure is not counted: without it search remains fully working,
     just without the second channel, and it will be rebuilt during reconciliation.
+
+    Tenant isolation (ADR-0001): with the flag on the points are grouped by
+    ``payload["kb"]`` and every group goes to its tenant pair (dense + lex);
+    with the flag off the whole batch goes to the single configured pair,
+    byte-for-byte the historical path.
     """
-    STORE.upsert_points(COLLECTION, points)
-    try:
-        lex_upsert(points)
-    except Exception as e:
-        print(f"[lex] upsert skipped (dense channel intact): {str(e)[:200]}", flush=True)
+    if not tenant_enabled():
+        STORE.upsert_points(COLLECTION, points)
+        try:
+            lex_upsert(points)
+        except Exception as e:
+            print(f"[lex] upsert skipped (dense channel intact): {str(e)[:200]}", flush=True)
+        return
+    groups: dict[str, list[dict]] = {}
+    for p in points:
+        kb = (p.get("payload") or {}).get("kb") or ""
+        groups.setdefault(kb, []).append(p)
+    for kb, batch in groups.items():
+        STORE.upsert_points(dense_collection_for(kb), batch)
+        try:
+            lex_upsert(batch, lex_collection_for(kb))
+        except Exception as e:
+            print(f"[lex] upsert skipped (dense channel intact): {str(e)[:200]}", flush=True)
 
 
-def lex_delete_ids(ids: list[str]):
-    if _lex_state != "ok" or not ids:
+def lex_delete_ids(ids: list[str], name: str | None = None):
+    """Delete ids from one sparse collection (default: LEX_COLLECTION)."""
+    name = name or LEX_COLLECTION
+    if _get_lex_state(name) != "ok" or not ids:
         return
     for start in range(0, len(ids), 256):
         try:
-            qdrant(f"/collections/{LEX_COLLECTION}/points/delete",
+            qdrant(f"/collections/{name}/points/delete",
                    "POST", {"points": ids[start:start + 256]})
         except Exception as e:
             print(f"[lex] delete skipped: {str(e)[:200]}", flush=True)
@@ -272,25 +377,28 @@ def collection_points_count(name: str) -> int | None:
         return None
 
 
-def lex_rebuild():
+def lex_rebuild(dense: str | None = None, lex: str | None = None):
     """Rebuilds the lexical channel from the dense one: text is in the payload, embeddings are not needed.
 
     It also cleans up orphans — sparse-channel points that have no pair in the dense one.
-    The operation is additive to `code`: it reads it and never writes to it.
+    The operation is additive to the dense collection: it reads it and never writes to it.
+    ``dense``/``lex`` default to the configured pair; tenant mode passes one pair.
     """
+    dense = dense or COLLECTION
+    lex = lex or LEX_COLLECTION
     made, seen, offset = 0, 0, None
     known: set[str] = set()
     while True:
         body: dict = {"limit": 64, "with_payload": True}
         if offset:
             body["offset"] = offset
-        res = qdrant(f"/collections/{COLLECTION}/points/scroll", "POST", body).get("result", {})
+        res = qdrant(f"/collections/{dense}/points/scroll", "POST", body).get("result", {})
         page = res.get("points", [])
         seen += len(page)
         known.update(p["id"] for p in page)
         mirror = lex_mirror_points(page)
         if mirror:
-            qdrant(f"/collections/{LEX_COLLECTION}/points", "PUT", {"points": mirror})
+            qdrant(f"/collections/{lex}/points", "PUT", {"points": mirror})
             made += len(mirror)
         offset = res.get("next_page_offset")
         if not offset:
@@ -303,7 +411,7 @@ def lex_rebuild():
         body = {"limit": 256, "with_payload": False}
         if offset:
             body["offset"] = offset
-        res = qdrant(f"/collections/{LEX_COLLECTION}/points/scroll", "POST", body).get("result", {})
+        res = qdrant(f"/collections/{lex}/points/scroll", "POST", body).get("result", {})
         for p in res.get("points", []):
             if p["id"] not in known:
                 stale.append(p["id"])
@@ -311,13 +419,13 @@ def lex_rebuild():
         if not offset:
             break
     for start in range(0, len(stale), 256):
-        qdrant(f"/collections/{LEX_COLLECTION}/points/delete",
+        qdrant(f"/collections/{lex}/points/delete",
                "POST", {"points": stale[start:start + 256]})
     print(f"[lex] rebuilt {made} points, removed {len(stale)} orphans", flush=True)
 
 
-def lex_reconcile():
-    """Channel reconciliation by the invariant `code_lex ⊆ code`.
+def _lex_reconcile_pair(dense: str, lex: str):
+    """The historical reconciliation logic for ONE (dense, lex) pair.
 
     Counter equality is the wrong criterion: a chunk without words has no sparse vector,
     so the lexical channel is legally smaller than the dense one, and equality would catch
@@ -328,30 +436,83 @@ def lex_reconcile():
 
     Scrolling both channels every cycle is more expensive for the 0.4 CPU limit than two
     counter queries: divergence is a rare event, and the normal path writes both channels at once.
+    The reference is kept per pair: with tenant isolation the invariant
+    (lex subset of dense) holds for every pair separately.
     """
-    global _lex_baseline
-    if not ensure_lex_collection():
+    if not ensure_lex_collection(lex):
         return
-    dense = collection_points_count(COLLECTION)
-    lex = collection_points_count(LEX_COLLECTION)
-    if dense is None or lex is None:
+    dense_n = collection_points_count(dense)
+    lex_n = collection_points_count(lex)
+    if dense_n is None or lex_n is None:
         return
-    if _lex_baseline is not None:
-        gap = dense - lex
-        base = _lex_baseline[0] - _lex_baseline[1]
+    baseline = _lex_baselines.get((dense, lex))
+    if baseline is not None:
+        gap = dense_n - lex_n
+        base = baseline[0] - baseline[1]
         if 0 <= gap <= base:
             return
         why = "orphans in the lexical channel" if gap < 0 else f"lag of {gap - base} points"
     else:
         why = "first reconciliation"
-    print(f"[lex] dense={dense}, lex={lex} ({why}) — reconciling the lexical channel", flush=True)
-    lex_rebuild()
-    _lex_baseline = (collection_points_count(COLLECTION), collection_points_count(LEX_COLLECTION))
+    print(f"[lex] dense={dense_n}, lex={lex_n} ({why}) — reconciling the lexical channel", flush=True)
+    lex_rebuild(dense, lex)
+    _lex_baselines[(dense, lex)] = (collection_points_count(dense), collection_points_count(lex))
 
 
-def delete_ids(ids: list[str]):
+def lex_reconcile():
+    """Channel reconciliation by the invariant `lex subset of dense`, per pair.
+
+    Feature off: exactly the historical single pair (``COLLECTION`` /
+    ``LEX_COLLECTION``). Feature on (ADR-0001): every planned tenant pair is
+    reconciled separately -- one pair's divergence never masks another's.
+    """
+    if not tenant_enabled():
+        _lex_reconcile_pair(COLLECTION, LEX_COLLECTION)
+        return
+    for _kb, dense, lex in planned_tenant_pairs():
+        _lex_reconcile_pair(dense, lex)
+
+
+def delete_ids(ids: list[str], kb: str | None = None):
+    """Delete ids from the dense collection and their lexical mirrors.
+
+    ``kb`` routes the tenant pair (ADR-0001) and is only consulted when the
+    feature is on -- with it off the ids go to ``COLLECTION``/``LEX_COLLECTION``
+    exactly as before. Tenant-mode callers MUST pass the kb that owns the
+    points (the write path stamped it); a missing kb falls back to the hashed
+    name of the empty string and is a bug, not a mode.
+    """
+    dense = COLLECTION
+    lex = LEX_COLLECTION
+    if tenant_enabled():
+        dense = dense_collection_for(kb)
+        lex = lex_collection_for(kb)
     for start in range(0, len(ids), 256):
         batch = ids[start:start + 256]
-        STORE.delete_ids(COLLECTION, batch)
+        STORE.delete_ids(dense, batch)
         # the same ids in the lexical channel: otherwise dead points remain in the sparse collection
-        lex_delete_ids(batch)
+        lex_delete_ids(batch, lex)
+
+
+def ensure_tenant_collections() -> list[tuple[str, str, str]]:
+    """Startup guarantee (ADR-0001): every planned kb gets its pair.
+
+    For each kb of ``tenant.planned_kbs()`` the dense collection is ensured
+    through the existing ``ensure_collection`` (same dimension as the default)
+    and the lexical mirror through ``ensure_lex_collection``. The kb ->
+    collections map is printed in the style of the multi-model plan
+    (``rag.indexer.models``). Feature off: no-op, empty list.
+
+    The legacy single collection is NOT migrated here: with the feature on the
+    indexer simply stops writing to it (documented behaviour -- a full
+    re-index is required to populate the tenant pairs).
+    """
+    pairs = planned_tenant_pairs()
+    if not pairs:
+        return []
+    plan = ", ".join(f"{kb}->{dense}+{lex}" for kb, dense, lex in pairs)
+    print(f"[tenant] planned collections: [{plan}]", flush=True)
+    for _kb, dense, lex in pairs:
+        ensure_collection(dense)
+        ensure_lex_collection(lex)
+    return pairs

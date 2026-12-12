@@ -42,7 +42,7 @@ from collections import OrderedDict
 
 from fastapi import HTTPException
 
-from rag import config, control, events, lexical
+from rag import config, control, events, lexical, tenant
 from rag.acl import ScopeError
 from rag.api import deps, settings
 from rag.api.services import budget as budget_svc
@@ -73,7 +73,7 @@ _cache_lock = threading.Lock()
 
 
 def _cache_key(req, principal=None) -> tuple:
-    return (
+    key = (
         req.query,
         req.top_k,
         req.max_tokens,
@@ -88,6 +88,19 @@ def _cache_key(req, principal=None) -> tuple:
         # collision can never leak across principals.
         principal.scope_signature() if principal is not None else "",
     )
+    if config.TENANT_ISOLATION and principal is not None:
+        # TB-64: the fan-out target set is derived from the principal's kb
+        # scope. Include the collection pairs explicitly so a cached result
+        # can never be served across a different collection set -- the cache
+        # must not depend on the kb->collection naming rule staying stable.
+        try:
+            collections = tuple(tenant.principal_collections(principal))
+        except Exception:
+            # a kb-less principal under isolation raises here; the request
+            # fails later anyway, the key must not be poisoned by the error
+            collections = ()
+        key = key + (collections,)
+    return key
 
 
 def cache_get(key: tuple, ttl: float):
@@ -347,35 +360,97 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
     # fewer documents than Top-K. Golden-set measurement: 3x -> 8x raises
     # MRR, details in eval/. The width is tunable without rebuilding the image.
     fetch = min(max(top_k * settings.SEARCH_FETCH_MULT, settings.SEARCH_FETCH_MIN), 256)
-    try:
-        res = deps.STORE.dense_search(config.COLLECTION, [float(x) for x in vector],
-                                      flt, fetch)
-    except QdrantError as e:
-        message = deps.qdrant_error(e)
-        _journal_error("api", "qdrant_search", message, request_id=request_id,
-                       principal=principal)
-        raise HTTPException(status_code=502, detail=message)
+    # TB-64 (epic TB-64, ADR-0001): per-tenant index isolation. The flag is
+    # read live from rag.config: OFF keeps the historical single-collection
+    # path byte-for-byte; ON fans both channels out over the principal's
+    # tenant collections and merges each channel into one global rank list,
+    # so every downstream stage (RRF, bonuses, rerank, budget, response
+    # shape) sees exactly the shape the single-collection path produced.
+    tenant_on = config.TENANT_ISOLATION
+    pairs = tenant.principal_collections(principal) if tenant_on else []
     dense_ids: list[str] = []
     by_id: dict[str, dict] = {}
-    for rank, h in enumerate(res.get("result", []), start=1):
-        pid = str(h.get("id"))
-        item = build_hit(pid, h.get("payload"))
-        item["score"] = h.get("score", 0.0)
-        item["dense_rank"] = rank
-        dense_ids.append(pid)
-        by_id[pid] = item
+    if tenant_on:
+        # one dense query per tenant collection; a Qdrant failure on any of
+        # them is a failed request, exactly like the single-collection path
+        raw_hits: list[dict] = []
+        for dense_coll, _lex_coll in pairs:
+            try:
+                res = deps.STORE.dense_search(dense_coll, [float(x) for x in vector],
+                                              flt, fetch)
+            except QdrantError as e:
+                message = deps.qdrant_error(e)
+                _journal_error("api", "qdrant_search", message, request_id=request_id,
+                               principal=principal)
+                raise HTTPException(status_code=502, detail=message)
+            raw_hits.extend(res.get("result", []))
+        # global dense list: concatenate, sort by score desc (stable: ties
+        # keep collection order), dedup by point id keeping the first/best,
+        # dense_rank = the final position
+        raw_hits.sort(key=lambda h: -h.get("score", 0.0))
+        for h in raw_hits:
+            pid = str(h.get("id"))
+            if pid in by_id:
+                continue  # dedup: the first (best-scored) occurrence wins
+            item = build_hit(pid, h.get("payload"))
+            item["score"] = h.get("score", 0.0)
+            item["dense_rank"] = len(dense_ids) + 1
+            dense_ids.append(pid)
+            by_id[pid] = item
+    else:
+        try:
+            res = deps.STORE.dense_search(config.COLLECTION, [float(x) for x in vector],
+                                          flt, fetch)
+        except QdrantError as e:
+            message = deps.qdrant_error(e)
+            _journal_error("api", "qdrant_search", message, request_id=request_id,
+                           principal=principal)
+            raise HTTPException(status_code=502, detail=message)
+        for rank, h in enumerate(res.get("result", []), start=1):
+            pid = str(h.get("id"))
+            item = build_hit(pid, h.get("payload"))
+            item["score"] = h.get("score", 0.0)
+            item["dense_rank"] = rank
+            dense_ids.append(pid)
+            by_id[pid] = item
 
     # 2) lexical channel: BM25 over `code_lex`, same filters, same chunk ids
     want_hybrid = req.hybrid if req.hybrid is not None else settings.LEX_DEFAULT
-    hybrid_on = want_hybrid and lexical_channel.lex_available()
     lex_ids: list[str] = []
-    if hybrid_on:
-        for rank, h in enumerate(lexical_channel.lexical_hits(search_text, flt, settings.LEX_LIMIT), start=1):
-            pid = h["id"]
-            item = by_id.setdefault(pid, build_hit(pid, h["payload"]))
-            item["lex_rank"] = rank
-            item["lex_score"] = round(h["lex_score"], 6)
-            lex_ids.append(pid)
+    if tenant_on:
+        # one lexical query per available tenant mirror with the same filter;
+        # a failing mirror never breaks the request -- the query proceeds over
+        # the mirrors that answered, and when none answers the hybrid flag
+        # stays false exactly like the single-collection outage case
+        if want_hybrid:
+            lex_raw: list[dict] = []
+            for _dense_coll, lex_coll in pairs:
+                if not lexical_channel.lex_available(lex_coll):
+                    continue
+                lex_raw.extend(lexical_channel.lexical_hits(
+                    search_text, flt, settings.LEX_LIMIT, lex_coll))
+            # global lex list: concatenate, sort by BM25 score desc (stable),
+            # dedup by point id keeping the first/best, lex_rank = position
+            lex_raw.sort(key=lambda h: -h.get("lex_score", 0.0))
+            lex_seen: set[str] = set()
+            for h in lex_raw:
+                pid = h["id"]
+                if pid in lex_seen:
+                    continue
+                lex_seen.add(pid)
+                item = by_id.setdefault(pid, build_hit(pid, h["payload"]))
+                item["lex_rank"] = len(lex_ids) + 1
+                item["lex_score"] = round(h["lex_score"], 6)
+                lex_ids.append(pid)
+    else:
+        hybrid_on = want_hybrid and lexical_channel.lex_available()
+        if hybrid_on:
+            for rank, h in enumerate(lexical_channel.lexical_hits(search_text, flt, settings.LEX_LIMIT), start=1):
+                pid = h["id"]
+                item = by_id.setdefault(pid, build_hit(pid, h["payload"]))
+                item["lex_rank"] = rank
+                item["lex_score"] = round(h["lex_score"], 6)
+                lex_ids.append(pid)
 
     # 3) RRF merge: rrf = sum w/(k_channel + rank)
     rrf = lexical.rrf_scores(dense_ids, lex_ids, (settings.RRF_K_DENSE, settings.RRF_K_LEX),
@@ -400,7 +475,9 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
     # 3c) texts of the lexical finds: there is no text in `code_lex`, so before the
     # token budget we pull them with one batched points/get from `code`. Otherwise
     # empty fragments sit in Top-K, which the budget does not even count.
-    hydrated = hydrate_texts(by_id)
+    # TB-64: in tenant mode a lexical-only find may live in any of the
+    # principal's tenant dense collections, so the backfill walks them.
+    hydrated = hydrate_texts(by_id, [d for d, _ in pairs] if tenant_on else None)
 
     # 3d) link-graph bonus (plan item 41, TB-58): graph.json on the repos
     # volume holds the per-repo file links the indexer extracted during

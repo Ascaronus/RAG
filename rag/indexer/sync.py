@@ -24,7 +24,38 @@ from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep
 from rag.indexer.settings import DEDUP_ENABLED, MAX_FILE_KB, RAG_REPOS, REPOS_DIR
 from rag.indexer.sources import create_source, source_names
 from rag.indexer.state import mark_attempt, mark_result, save_state
-from rag.indexer.store import delete_ids, ensure_lex_collection, lex_reconcile
+from rag.indexer.store import (delete_ids, ensure_lex_collection, lex_reconcile,
+                               tenant_enabled)
+from rag.kb import kb_for
+
+
+def _delete_ids_routed(ids: list[str], source: str, slug: str):
+    """``delete_ids`` with the tenant pair routed by the source/repo kb.
+
+    Tenant isolation (ADR-0001): the kb is resolved with the same ``kb_for()``
+    the write path stamps, so the deletes land in the pair the points were
+    written to. Feature off (the default): the plain historical call.
+    """
+    if not ids:
+        return
+    if tenant_enabled():
+        delete_ids(ids, kb=kb_for(settings.KB_MAP, settings.KB_DEFAULT, source, slug))
+    else:
+        delete_ids(ids)
+
+
+def _ensure_lex_collections():
+    """Lexical mirrors to ensure this cycle.
+
+    Feature off: the single configured ``LEX_COLLECTION`` (historical call).
+    Feature on: every planned tenant mirror -- the shared one is not touched.
+    """
+    if tenant_enabled():
+        from rag.indexer.store import planned_tenant_pairs
+        for _kb, _dense, lex in planned_tenant_pairs():
+            ensure_lex_collection(lex)
+    else:
+        ensure_lex_collection()
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from fastembed import TextEmbedding
@@ -244,7 +275,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
             if dup_of:
                 old_ids = prev_files.get(p, {}).get("ids", [])
                 if old_ids:
-                    delete_ids(old_ids)
+                    _delete_ids_routed(old_ids, "git", slug)
                 st["files"][p] = {
                     "hash": tracked[p],
                     "csum": csum,
@@ -279,7 +310,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         old_ids = prev_files.get(p, {}).get("ids", [])
         dropped = [i for i in old_ids if i not in set(new_ids)]
         if dropped:
-            delete_ids(dropped)
+            _delete_ids_routed(dropped, "git", slug)
         rec = {
             "hash": tracked[p],
             "chunker": CHUNKER_VERSION,
@@ -313,7 +344,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
 
     # deleted / no-longer-indexable files: we clean their points after the main wave
     for p in stale_files:
-        delete_ids(prev_files[p].get("ids", []))
+        _delete_ids_routed(prev_files[p].get("ids", []), "git", slug)
         st["files"].pop(p, None)
         # link graph (plan item 41): a deleted file must not keep outgoing
         # links; an empty list replaces the old ones in the same-commit merge
@@ -396,7 +427,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
                 if dup_of:
                     old_ids = prev.get("ids", [])
                     if old_ids:
-                        delete_ids(old_ids)
+                        _delete_ids_routed(old_ids, src.name, src.slug)
                     st["files"][doc.id] = {
                         "hash": dhash,
                         "csum": csum,
@@ -429,7 +460,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
             old_ids = prev_files.get(doc.id, {}).get("ids", [])
             dropped = [i for i in old_ids if i not in set(new_ids)]
             if dropped:
-                delete_ids(dropped)
+                _delete_ids_routed(dropped, src.name, src.slug)
             rec = {
                 "hash": dhash,
                 "chunker": CHUNKER_VERSION,
@@ -453,7 +484,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     if complete:
         # vanished documents (closed/deleted in the source) — we clean them after the main wave
         for p in [p for p in prev_files if p not in seen]:
-            delete_ids(prev_files[p].get("ids", []))
+            _delete_ids_routed(prev_files[p].get("ids", []), src.name, src.slug)
             st["files"].pop(p, None)
         expected = {i for f in st["files"].values() for i in f.get("ids", [])}
         sweep_orphans(src.slug, expected, src.name)
@@ -533,7 +564,7 @@ def sync_external(model: "TextEmbedding", state: dict):
 
 
 def sync_all(model: "TextEmbedding", state: dict):
-    ensure_lex_collection()
+    _ensure_lex_collections()
     # control plane (TB-55): pause is checked before the cycle and re-checked
     # between sources; the indexer is a poll loop, so there is no HTTP endpoint.
     # A paused cycle stops at a saved batch boundary: progress is kept, search
