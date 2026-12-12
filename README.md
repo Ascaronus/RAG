@@ -6,7 +6,6 @@
 
 **English** · [Русский](README.ru.md)
 
-[![M8ven Score](https://m8ven.ai/badge/mcp/ascaronus-rag-t468pq?v=a42036b7e213b613021c70ae15479e74)](https://m8ven.ai/mcp/ascaronus-rag-t468pq?s=readme)
 [![M8ven Score](https://m8ven.ai/badge/mcp/ascaronus/rag)](https://m8ven.ai/mcp/ascaronus/rag?s=readme)
 
 <p>
