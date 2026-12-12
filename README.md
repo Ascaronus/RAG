@@ -5,13 +5,13 @@
 # RAG — one search service for all your project knowledge
 
 **English** · [Русский](README.ru.md)
-[![M8ven Score](https://m8ven.ai/badge/mcp/ascaronus-rag-t468pq?v=a42036b7e213b613021c70ae15479e74)](https://m8ven.ai/mcp/ascaronus-rag-t468pq?s=readme)
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <a href="https://github.com/Ascaronus/RAG/releases"><img src="https://img.shields.io/github/v/release/Ascaronus/RAG" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/self--hosted-yes-2e8b57" alt="Self-hosted">
   <img src="https://img.shields.io/badge/GPU-not_required-2e8b57" alt="No GPU required">
   <img src="https://img.shields.io/badge/integrations-MCP%20%7C%20REST-555555" alt="MCP and REST">
+  [![M8ven Score](https://m8ven.ai/badge/mcp/ascaronus-rag-t468pq?v=a42036b7e213b613021c70ae15479e74)](https://m8ven.ai/mcp/ascaronus-rag-t468pq?s=readme)
 </p>
 
 **Find the right information in your code, documentation, issues and test cases — and give your AI assistant the context it needs.**
