@@ -5,7 +5,7 @@
 # RAG — one search service for all your project knowledge
 
 **English** · [Русский](README.ru.md)
-
+[![M8ven Score](https://m8ven.ai/badge/mcp/ascaronus-rag-t468pq?v=a42036b7e213b613021c70ae15479e74)](https://m8ven.ai/mcp/ascaronus-rag-t468pq?s=readme)
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
   <a href="https://github.com/Ascaronus/RAG/releases"><img src="https://img.shields.io/github/v/release/Ascaronus/RAG" alt="Latest release"></a>
