@@ -129,8 +129,15 @@ API_KEYS = {k.strip() for k in os.environ.get("RAG_API_KEYS", "").split(",") if 
 RAG_API_KEY = os.environ.get("RAG_API_KEY", "").strip()
 if r_ok(RAG_API_KEY):
     API_KEYS.add(RAG_API_KEY)
-if not API_KEYS:
-    raise RuntimeError("not_configured: set RAG_API_KEYS or RAG_API_KEY")
+# A configured ACL file is a key source in its own right (TB-59/TB-64): with
+# RAG_ACL_FILE set the service may start without any env key -- the store is
+# built and validated fail-fast in rag.api.deps. The tenant-isolation gate
+# (RAG_TENANT_ISOLATION) rejects env keys outright, so requiring one here
+# would make isolation impossible to run.
+ACL_FILE = os.environ.get("RAG_ACL_FILE", "")
+if not API_KEYS and not ACL_FILE:
+    raise RuntimeError(
+        "not_configured: set RAG_API_KEYS, RAG_API_KEY, or RAG_ACL_FILE")
 
 # Public-repository privacy: keys are not printed anywhere — not in responses,
 # not in logs (Qdrant error texts are passed through to the response, they may contain URLs).

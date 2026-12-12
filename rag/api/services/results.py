@@ -55,40 +55,57 @@ def dedupe(items: list[dict], limit: int) -> list[dict]:
     return out
 
 
-def hydrate_texts(items: dict[str, dict]) -> int:
+def hydrate_texts(items: dict[str, dict], collections: list[str] | None = None) -> int:
     """Backfills text for points that came only from the lexical channel.
 
     Returns the number of filled points.
+
+    ``collections`` (TB-64 tenant isolation): the dense collections the
+    fan-out searched. Needed ids are backfilled collection by collection
+    until every one of them is found, because a lexical-only hit may live in
+    any of the principal's tenant collections. ``None`` keeps the historical
+    single-collection target (``config.COLLECTION``), byte-for-byte.
     """
     need = [pid for pid, it in items.items() if not it["text"]]
     if not need:
         return 0
     from rag import config
 
-    try:
-        res = STORE.get_points(config.COLLECTION, need[:256],
-                               ["text", "path", "repo", "source", "kind", "commit",
-                                "url", "title", "chunk", "token_count",
-                                "branch", "is_history", "commit_ts"])
-    except QdrantError:
-        return 0  # texts are not critical: an empty fragment is better than a search error
+    targets = [config.COLLECTION] if collections is None else list(collections)
+    pending = need[:256]
     filled = 0
-    for p in res.get("result", []):
-        it = items.get(str(p.get("id")))
-        payload = p.get("payload") or {}
-        text = payload.get("text") or ""
-        if it is None or not text:
+    for coll in targets:
+        if not pending:
+            break
+        try:
+            res = STORE.get_points(coll, pending,
+                                   ["text", "path", "repo", "source", "kind", "commit",
+                                    "url", "title", "chunk", "token_count",
+                                    "branch", "is_history", "commit_ts"])
+        except QdrantError:
+            # texts are not critical: this collection is skipped (an empty
+            # fragment is better than a search error); the next target is tried
             continue
-        it["text"] = text
-        for f in ("path", "repo", "source", "kind", "commit", "url", "title", "branch"):
-            if not it.get(f):
-                it[f] = payload.get(f) or ""
-        if not it.get("is_history"):
-            it["is_history"] = bool(payload.get("is_history", False))
-        if it.get("commit_ts") is None:
-            it["commit_ts"] = payload.get("commit_ts")
-        it["chunk"] = payload.get("chunk", it["chunk"])
-        it["token_count"] = payload.get("token_count", it["token_count"])
-        it["hydrated"] = True
-        filled += 1
+        found: set[str] = set()
+        for p in res.get("result", []):
+            pid = str(p.get("id"))
+            found.add(pid)
+            it = items.get(pid)
+            payload = p.get("payload") or {}
+            text = payload.get("text") or ""
+            if it is None or not text:
+                continue
+            it["text"] = text
+            for f in ("path", "repo", "source", "kind", "commit", "url", "title", "branch"):
+                if not it.get(f):
+                    it[f] = payload.get(f) or ""
+            if not it.get("is_history"):
+                it["is_history"] = bool(payload.get("is_history", False))
+            if it.get("commit_ts") is None:
+                it["commit_ts"] = payload.get("commit_ts")
+            it["chunk"] = payload.get("chunk", it["chunk"])
+            it["token_count"] = payload.get("token_count", it["token_count"])
+            it["hydrated"] = True
+            filled += 1
+        pending = [pid for pid in pending if pid not in found]
     return filled

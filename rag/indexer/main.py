@@ -32,6 +32,11 @@ per-collection writes, the ``/status`` section and the API collection parameter
 are the follow-up batch (the config layer in ``rag.indexer.models`` is ready
 for them).
 
+Tenant isolation (epic TB-64, ADR-0001): with ``RAG_TENANT_ISOLATION`` on,
+startup also guarantees every planned kb its dense/lex collection pair and
+prints the kb -> collections map (the multi-model plan pattern); with the
+feature off this is a no-op and the single collection behaviour is untouched.
+
 Observability (TB-55): every cycle gets a ``run_id`` (printed to the log so
 the error journal can be cross-referenced with the server log), the heartbeat
 file is written at the cycle start and end, and stale event files are pruned
@@ -56,7 +61,7 @@ from rag.indexer.settings import (DISTRIBUTED_ENABLED, RAG_REPOS, SYNC_INTERVAL_
                                   SYNC_ON_START, SYNC_WINDOW, WORKER_ID)
 from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
-from rag.indexer.store import ensure_collection
+from rag.indexer.store import ensure_collection, ensure_tenant_collections
 from rag.indexer.sync import sync_all
 
 # while window-paused the loop wakes this often: the heartbeat (the liveness
@@ -119,6 +124,10 @@ def main():
             # ensure_collection() call
             for e in entries:
                 ensure_collection(e["collection"], e["dim"])
+            # tenant isolation (ADR-0001): every planned kb pair (dense + lex
+            # mirror) exists before the first cycle; the kb -> collections map
+            # is printed inside. No-op when the feature is off.
+            ensure_tenant_collections()
             break
         except Exception as e:
             print(f"qdrant wait: {e}", flush=True)

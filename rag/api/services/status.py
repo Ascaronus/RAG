@@ -4,10 +4,18 @@ Additive contract: MCP ``list_repos`` and the web panel read ``by_source`` and
 the top-level fields; new sections (freshness, sources) may be appended, but
 existing keys keep their meaning. A facet failure must not fail the whole
 status — the facets are wrapped in their own try/except.
+
+TB-64 (epic TB-64, ADR-0001): with RAG_TENANT_ISOLATION on the status is
+assembled over the principal's OWN tenant collections -- the point counts and
+facets are aggregated across them, the ``collection`` field lists the dense
+collections, the freshness entries are filtered to the principal's repo/source
+scope (a foreign corpus structure must not leak), and an additive ``tenant``
+section reports the mode. Off: the historical single-collection shape,
+byte-for-byte (no ``tenant`` section).
 """
 from fastapi import HTTPException
 
-from rag import acl, config, control, lexical
+from rag import acl, config, control, lexical, tenant
 from rag.api import deps, settings
 from rag.api.services import freshness, lexical_channel, rerank as rerank_svc
 from rag.qdrant import QdrantError
@@ -21,44 +29,94 @@ def build_status(principal=None) -> dict:
     the status), and an ``acl`` section reports the key configuration
     (enabled flag, key count, unscoped and scoped principal names -- never
     secrets; TB-62 phase 3 adds the scoped names next to the unscoped ones).
+
+    TB-64: with the isolation flag on, ``principal`` must carry a kb scope
+    (the startup gate guarantees it); the stats cover only that principal's
+    tenant collections, so no foreign data is reachable through /status.
     """
+    tenant_on = config.TENANT_ISOLATION
+    pairs = tenant.principal_collections(principal) if tenant_on else []
+    dense_collections = [d for d, _ in pairs] if tenant_on else [config.COLLECTION]
     try:
-        info = deps.STORE.collection_info(config.COLLECTION)["result"]
-        out = {
-            "collection": config.COLLECTION,
-            "points": info.get("points_count"),
-            "indexed": info.get("indexed"),
-            "embed_model": config.EMBED_MODEL,
-            "embed_dim": config.EMBED_DIM,
-            "embed_model_loaded": deps.model_loaded(),
-            "max_context_tokens": config.MAX_CONTEXT_TOKENS,
-        }
+        if tenant_on:
+            infos = [deps.STORE.collection_info(c)["result"] for c in dense_collections]
+            out = {
+                # the principal's own dense collections, as a list (TB-64)
+                "collection": dense_collections,
+                "points": sum(int(i.get("points_count") or 0) for i in infos),
+                "indexed": all(bool(i.get("indexed")) for i in infos),
+                "embed_model": config.EMBED_MODEL,
+                "embed_dim": config.EMBED_DIM,
+                "embed_model_loaded": deps.model_loaded(),
+                "max_context_tokens": config.MAX_CONTEXT_TOKENS,
+            }
+        else:
+            info = deps.STORE.collection_info(config.COLLECTION)["result"]
+            out = {
+                "collection": config.COLLECTION,
+                "points": info.get("points_count"),
+                "indexed": info.get("indexed"),
+                "embed_model": config.EMBED_MODEL,
+                "embed_dim": config.EMBED_DIM,
+                "embed_model_loaded": deps.model_loaded(),
+                "max_context_tokens": config.MAX_CONTEXT_TOKENS,
+            }
     except QdrantError as e:
         raise HTTPException(status_code=502, detail=deps.qdrant_error(e))
     try:
         # Qdrant >= 1.12: POST /collections/{name}/facet with the "key" field
         # (the /facets + facet_name variants in 1.16.0 give 404). The facade
         # maps one call to one facet key, so the two keys are two calls.
-        # TB-59: a scoped key sees only its own facet counts.
+        # TB-59: a scoped key sees only its own facet counts. TB-64: in tenant
+        # mode the facets are computed per tenant collection and aggregated
+        # (the counts of the same value are summed across collections).
         scope = acl.scope_filter(principal) if principal is not None else None
-        facets = deps.STORE.facet(config.COLLECTION, "repo", flt=scope)
-        out["by_repo"] = {f["value"]: f["count"]
-                          for f in facets.get("result", {}).get("hits", [])}
-        facets = deps.STORE.facet(config.COLLECTION, "source", flt=scope)
-        out["by_source"] = {f["value"]: f["count"]
-                            for f in facets.get("result", {}).get("hits", [])}
+        if tenant_on:
+            by_repo: dict[str, int] = {}
+            by_source: dict[str, int] = {}
+            for coll in dense_collections:
+                facets = deps.STORE.facet(coll, "repo", flt=scope)
+                for f in facets.get("result", {}).get("hits", []):
+                    by_repo[f["value"]] = by_repo.get(f["value"], 0) + f["count"]
+                facets = deps.STORE.facet(coll, "source", flt=scope)
+                for f in facets.get("result", {}).get("hits", []):
+                    by_source[f["value"]] = by_source.get(f["value"], 0) + f["count"]
+            out["by_repo"] = by_repo
+            out["by_source"] = by_source
+        else:
+            facets = deps.STORE.facet(config.COLLECTION, "repo", flt=scope)
+            out["by_repo"] = {f["value"]: f["count"]
+                              for f in facets.get("result", {}).get("hits", [])}
+            facets = deps.STORE.facet(config.COLLECTION, "source", flt=scope)
+            out["by_source"] = {f["value"]: f["count"]
+                                for f in facets.get("result", {}).get("hits", [])}
     except Exception:
         out["by_repo"] = None  # facets are not critical: status must not fail because of them
-    out["lexical"] = {
-        "collection": config.LEX_COLLECTION,
-        "enabled": lexical_channel.lex_available(),
-        "points": lexical_channel.lex_points_count(),
-        "rrf_k": settings.RRF_K,
-        "lex_weight": settings.LEX_WEIGHT,
-        "lex_limit": settings.LEX_LIMIT,
-        "lex_default": settings.LEX_DEFAULT,
-        "modifier": lexical.LEX_MODIFIER,
-    }
+    if tenant_on:
+        lex_collections = [l for _, l in pairs]
+        lex_points: list[int] = [n for n in (lexical_channel.lex_points_count(c)
+                                             for c in lex_collections) if n is not None]
+        out["lexical"] = {
+            "collection": lex_collections,
+            "enabled": any(lexical_channel.lex_available(c) for c in lex_collections),
+            "points": sum(lex_points) if lex_points else None,
+            "rrf_k": settings.RRF_K,
+            "lex_weight": settings.LEX_WEIGHT,
+            "lex_limit": settings.LEX_LIMIT,
+            "lex_default": settings.LEX_DEFAULT,
+            "modifier": lexical.LEX_MODIFIER,
+        }
+    else:
+        out["lexical"] = {
+            "collection": config.LEX_COLLECTION,
+            "enabled": lexical_channel.lex_available(),
+            "points": lexical_channel.lex_points_count(),
+            "rrf_k": settings.RRF_K,
+            "lex_weight": settings.LEX_WEIGHT,
+            "lex_limit": settings.LEX_LIMIT,
+            "lex_default": settings.LEX_DEFAULT,
+            "modifier": lexical.LEX_MODIFIER,
+        }
     out["search"] = {
         "fetch_mult": settings.SEARCH_FETCH_MULT,
         "fetch_min": settings.SEARCH_FETCH_MIN,
@@ -92,15 +150,26 @@ def build_status(principal=None) -> dict:
     # TB-55 freshness: per-source attempt/success times from the indexer's
     # state.json (read-only mount). Additive: existing keys keep their meaning;
     # null when the state is not readable — a missing measurement is not zero.
-    out["sources"] = freshness.sources_summary()
+    # TB-64: in tenant mode the entries are filtered to the principal's
+    # repo/source scope -- foreign repository/source names must not leak.
+    out["sources"] = (freshness.sources_summary(principal) if tenant_on
+                      else freshness.sources_summary())
     # TB-63 history indexing (opt-in, off by default): the enabled flag and
     # the number of history points in the collection. Additive: a counting
-    # failure leaves points null and never fails the whole status.
+    # failure leaves points null and never fails the whole status. TB-64: in
+    # tenant mode the count is summed over the principal's dense collections.
     out["history"] = {"enabled": settings.HISTORY_ENABLED, "points": None}
     try:
-        result = deps.STORE.count(config.COLLECTION,
-                                  {"must": [{"key": "is_history", "match": {"value": True}}]})
-        out["history"]["points"] = result.get("result", {}).get("count")
+        hist_flts = {"must": [{"key": "is_history", "match": {"value": True}}]}
+        if tenant_on:
+            total = 0
+            for coll in dense_collections:
+                result = deps.STORE.count(coll, hist_flts)
+                total += result.get("result", {}).get("count") or 0
+            out["history"]["points"] = total
+        else:
+            result = deps.STORE.count(config.COLLECTION, hist_flts)
+            out["history"]["points"] = result.get("result", {}).get("count")
     except Exception:
         pass  # points are not critical: the section keeps null on any error
     # TB-59 phase 1: the key configuration. Names only -- secrets never leave
@@ -115,4 +184,8 @@ def build_status(principal=None) -> dict:
         "unscoped": [p.name for p in deps.ACL_STORE.unscoped_principals()],
         "scoped": [p.name for p in deps.ACL_STORE.principals() if not p.unscoped],
     }
+    if tenant_on:
+        # TB-64 additive section: reports the isolation mode. Off: the section
+        # is absent and the response shape is the historical one.
+        out["tenant"] = {"enabled": True}
     return out

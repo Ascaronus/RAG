@@ -18,7 +18,7 @@ from rag.chunking import chunk_point_id, chunk_text, get_encoding
 from rag.indexer import settings
 from rag.indexer.files import read_file_chunks
 from rag.indexer.settings import COLLECTION, DIM
-from rag.indexer.store import delete_ids, qdrant, upsert_points
+from rag.indexer.store import delete_ids, qdrant, tenant_enabled, upsert_points
 from rag.kb import kb_for
 from rag.secrets import scrub_secrets
 
@@ -176,6 +176,11 @@ def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
     source is an extra payload.source filter: for external sources the slug can
     match (youtrack and youtrack-att are the same host), without this filter one
     source's sweep would remove the other's points. For git points source is always "git" — the filter is not needed.
+
+    Tenant isolation (ADR-0001): the sweep runs over the tenant dense
+    collection of the kb the source/repo pair resolves to -- the same resolution
+    the write path stamps -- and the deletes are routed to that pair. Feature
+    off: exactly the historical single-collection sweep.
     """
     must = [{"key": "repo", "match": {"value": slug}}]
     if source:
@@ -188,6 +193,12 @@ def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
         "must": must,
         "must_not": [{"key": "is_history", "match": {"value": True}}],
     }
+    # the kb this source/repo pair was (and will be) stamped with
+    kb = kb_for(settings.KB_MAP, settings.KB_DEFAULT, source or "git", slug)
+    collection = COLLECTION
+    if tenant_enabled():
+        from rag import tenant
+        collection = tenant.tenant_collection(kb)
     stale, offset = [], None
     while True:
         body = {
@@ -197,7 +208,7 @@ def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
         }
         if offset:
             body["offset"] = offset
-        res = qdrant(f"/collections/{COLLECTION}/points/scroll", "POST", body).get("result", {})
+        res = qdrant(f"/collections/{collection}/points/scroll", "POST", body).get("result", {})
         for p in res.get("points", []):
             if p["id"] not in expected_ids:
                 stale.append(p["id"])
@@ -206,4 +217,7 @@ def sweep_orphans(slug: str, expected_ids: set[str], source: str = ""):
             break
     if stale:
         print(f"[{slug}] sweep: removing {len(stale)} orphans", flush=True)
-        delete_ids(stale)
+        if tenant_enabled():
+            delete_ids(stale, kb=kb)
+        else:
+            delete_ids(stale)

@@ -36,3 +36,12 @@ MAX_CONTEXT_TOKENS = int(os.environ.get("RAG_MAX_CONTEXT_TOKENS", "2048"))
 KB_MAP_RAW = os.environ.get("RAG_KB_MAP", "")
 KB_DEFAULT = os.environ.get("RAG_KB_DEFAULT", "default")
 KB_MAP = parse_kb_map(KB_MAP_RAW)
+
+# Per-tenant index isolation (epic TB-64, ADR-0001): a tenant is a knowledge
+# base (kb), and each tenant gets its own pair of Qdrant collections (dense
+# plus the lexical sparse mirror). Off by default: with the flag unset the
+# system keeps the historical single-collection behaviour byte-for-byte.
+# Enable with RAG_TENANT_ISOLATION=1/true/yes; the startup gate
+# (rag.tenant.check_tenant_gate) then requires every API key to carry a kb
+# scope, so an unscoped legacy key cannot start the service in this mode.
+TENANT_ISOLATION = os.environ.get("RAG_TENANT_ISOLATION", "").strip().lower() in ("1", "true", "yes")

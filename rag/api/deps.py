@@ -19,7 +19,7 @@ import os
 import threading
 import time
 
-from rag import acl, config
+from rag import acl, config, tenant
 from rag.api import settings
 from rag.api.services import rerank as rerank_mod
 from rag.qdrant import Qdrant, QdrantError
@@ -38,6 +38,13 @@ STORE = get_store()
 # A set but missing or invalid file raises at import: fail fast at startup
 # instead of running with a silently wrong ACL (the RAG_KB_MAP pattern).
 ACL_STORE = acl.build_store(settings.API_KEYS, os.environ.get("RAG_ACL_FILE", "").strip())
+
+# TB-64 tenant isolation gate (ADR-0001, key gate item 8): with
+# RAG_TENANT_ISOLATION on, every key must carry a kb scope -- an unscoped or
+# kb-less key would read and write the shared collection and break isolation,
+# so the service refuses to start. Same fail-fast pattern as a broken ACL
+# file; the flag is off by default, so the gate is a no-op in the normal mode.
+tenant.check_tenant_gate(ACL_STORE)
 
 # ---------------- ACL hot reload (TB-62 phase 3) ----------------
 #
@@ -121,7 +128,11 @@ def get_acl_store() -> acl.AclStore:
             _acl_cache["store"] = ACL_STORE
             if ACL_STORE.file_path != file_path:
                 try:
-                    _acl_cache["store"] = acl.build_store(settings.API_KEYS, file_path)
+                    rebuilt = acl.build_store(settings.API_KEYS, file_path)
+                    # TB-64: the reloaded keys must stay tenant-safe too; a
+                    # store that would break isolation keeps the previous one
+                    tenant.check_tenant_gate(rebuilt)
+                    _acl_cache["store"] = rebuilt
                 except acl.AclError as e:
                     _journal_acl_reload_error(file_path, e)
             _acl_cache["mtime"] = _stat_mtime(file_path)
@@ -132,7 +143,12 @@ def get_acl_store() -> acl.AclStore:
         mtime = _stat_mtime(file_path)
         if mtime is not None and mtime != _acl_cache["mtime"]:
             try:
-                _acl_cache["store"] = acl.build_store(settings.API_KEYS, file_path)
+                rebuilt = acl.build_store(settings.API_KEYS, file_path)
+                # TB-64: same gate as the startup one -- a hot reload that
+                # introduces an unscoped or kb-less key keeps the previous
+                # store instead of silently breaking tenant isolation
+                tenant.check_tenant_gate(rebuilt)
+                _acl_cache["store"] = rebuilt
                 _acl_cache["mtime"] = mtime
             except acl.AclError as e:
                 _journal_acl_reload_error(file_path, e)

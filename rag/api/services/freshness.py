@@ -61,8 +61,41 @@ def _attempt_ts(entry: dict) -> str:
     return ts if isinstance(ts, str) else ""
 
 
-def sources_summary() -> dict | None:
-    """{source key: freshness + stats}, or None when the state is unreadable."""
+def _key_scope(key: str) -> tuple[str, str]:
+    """The (source, repo) a state key describes.
+
+    State keys are git slugs (``owner/repo``) or ``name:slug`` pairs where
+    ``name`` is the external source connector (youtrack, kiwi, ...). A bare
+    key is therefore a git repository; a keyed one carries its source.
+    """
+    if ":" in key:
+        source, _sep, repo = key.partition(":")
+        return source, repo
+    return "git", key
+
+
+def _in_scope(key: str, principal) -> bool:
+    """Whether a freshness entry is visible to the principal's scope.
+
+    TB-64 tenant isolation: a scoped key must not learn the corpus structure
+    of foreign repositories/sources through /status. A dimension that is None
+    on the principal is unrestricted for that dimension (the TB-59 semantics).
+    """
+    source, repo = _key_scope(key)
+    if principal.source is not None and source not in principal.source:
+        return False
+    if principal.repo is not None and repo not in principal.repo:
+        return False
+    return True
+
+
+def sources_summary(principal=None) -> dict | None:
+    """{source key: freshness + stats}, or None when the state is unreadable.
+
+    ``principal`` (TB-64): when given, entries outside the principal's
+    repo/source scope are hidden -- foreign corpus structure must not leak
+    through the status. None keeps the historical unfiltered view.
+    """
     merged: dict[str, dict] = {}
     found = False
     for path in _state_files():
@@ -81,6 +114,8 @@ def sources_summary() -> dict | None:
         return None
     out: dict[str, dict] = {}
     for key, st in merged.items():
+        if principal is not None and not _in_scope(key, principal):
+            continue  # TB-64: foreign repo/source entries stay hidden
         fr = st.get("freshness") or {}
         stats = st.get("stats") or {}
         out[key] = {

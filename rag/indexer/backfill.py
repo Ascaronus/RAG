@@ -9,6 +9,10 @@ stamps only the points whose payload differs (missing or wrong value).
 Properties: idempotent (a second run updates nothing), needs no embedding
 models - only the vector store facade from ``rag.indexer.store``.
 
+Tenant isolation (ADR-0001): with ``RAG_TENANT_ISOLATION`` on the script
+walks every planned tenant pair instead of the single legacy pair (which is
+not migrated automatically).
+
 Usage:
     python -m rag.indexer.backfill [--dry-run]
 """
@@ -68,6 +72,23 @@ def backfill_collection(name: str, dry_run: bool = False) -> tuple[int, int]:
     return updated, skipped
 
 
+def _collections_to_backfill() -> list[str]:
+    """The collections the script walks.
+
+    Feature off (the default): the historical pair ``COLLECTION`` /
+    ``LEX_COLLECTION``. Tenant isolation on (ADR-0001): every planned tenant
+    pair -- the legacy single collection is not part of the plan (it is not
+    migrated automatically; see the phase documentation).
+    """
+    from rag.indexer.store import planned_tenant_pairs
+    if not planned_tenant_pairs():
+        return [settings.COLLECTION, settings.LEX_COLLECTION]
+    names: list[str] = []
+    for _kb, dense, lex in planned_tenant_pairs():
+        names.extend([dense, lex])
+    return names
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m rag.indexer.backfill",
@@ -77,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     total_updated = total_skipped = failed = 0
-    for name in (settings.COLLECTION, settings.LEX_COLLECTION):
+    for name in _collections_to_backfill():
         try:
             updated, skipped = backfill_collection(name, dry_run=args.dry_run)
         except Exception as e:  # a missing collection or a connection problem: keep going
