@@ -22,7 +22,9 @@ def check_key(request: Request) -> Principal:
     never returned or logged -- only the principal (name + scope lists).
     """
     key = request.headers.get("x-api-key", "")
-    principal = deps.ACL_STORE.authenticate(key)
+    # get_acl_store() (TB-62 phase 3): hot-reloads the store when the ACL
+    # file changes, so panel key edits take effect without a restart
+    principal = deps.get_acl_store().authenticate(key)
     if principal is None:
         raise HTTPException(status_code=401, detail="invalid or missing x-api-key")
     return principal

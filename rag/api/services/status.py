@@ -19,7 +19,8 @@ def build_status(principal=None) -> dict:
     TB-59 phase 1: for a scoped key the facet counts are restricted to the
     principal's own scope (a foreign repo/source name must not leak through
     the status), and an ``acl`` section reports the key configuration
-    (enabled flag, key count, unscoped principal names -- never secrets).
+    (enabled flag, key count, unscoped and scoped principal names -- never
+    secrets; TB-62 phase 3 adds the scoped names next to the unscoped ones).
     """
     try:
         info = deps.STORE.collection_info(config.COLLECTION)["result"]
@@ -103,10 +104,15 @@ def build_status(principal=None) -> dict:
     except Exception:
         pass  # points are not critical: the section keeps null on any error
     # TB-59 phase 1: the key configuration. Names only -- secrets never leave
-    # the store; unscoped (full-access) keys are listed per the key lifecycle
+    # the store; unscoped (full-access) keys are listed per the key lifecycle.
+    # TB-62 phase 3: a ``scoped`` list of the scoped key names mirrors it, so
+    # the panel can map a journal ``principal`` name to its key type. Names
+    # are secret-free (env keys carry an irreversible fingerprint name); the
+    # secret itself stays behind ``by_key`` and is never serialized.
     out["acl"] = {
         "enabled": deps.ACL_STORE.enabled,
         "keys": len(deps.ACL_STORE.by_key),
         "unscoped": [p.name for p in deps.ACL_STORE.unscoped_principals()],
+        "scoped": [p.name for p in deps.ACL_STORE.principals() if not p.unscoped],
     }
     return out

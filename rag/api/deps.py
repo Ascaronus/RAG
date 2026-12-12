@@ -8,8 +8,16 @@ The API-key ACL store (TB-59 phase 1) lives here too: it is an api-service
 singleton, deliberately NOT in settings.py, which the web panel imports for
 the key contract alone (the web container does not mount the repos volume
 where the ACL file lives).
+
+TB-62 phase 3 adds hot reload: when RAG_ACL_FILE is set, the store built at
+import stays as the fail-fast baseline, and :func:`get_acl_store` may rebuild
+it in place when the file's mtime changes (panel edits take effect without a
+restart). The startup behaviour is unchanged: a set-but-missing or invalid
+file still raises at import.
 """
 import os
+import threading
+import time
 
 from rag import acl, config
 from rag.api import settings
@@ -30,6 +38,107 @@ STORE = get_store()
 # A set but missing or invalid file raises at import: fail fast at startup
 # instead of running with a silently wrong ACL (the RAG_KB_MAP pattern).
 ACL_STORE = acl.build_store(settings.API_KEYS, os.environ.get("RAG_ACL_FILE", "").strip())
+
+# ---------------- ACL hot reload (TB-62 phase 3) ----------------
+#
+# The panel writes acl.json on the shared volume; the api must see key edits
+# without a restart. Same pattern as the link-graph cache in
+# rag.api.services.search: stat the file at most once per ACL_RELOAD_TTL
+# seconds and rebuild only when the mtime really changed. A missing file or
+# a file that fails validation at reload time keeps the previous store (the
+# startup fail-fast above already proved the file good once); the error is
+# journaled best-effort, never logged with secrets and never fatal.
+
+ACL_RELOAD_TTL = 5.0
+
+# cache state: {"store": current store or None until first use,
+#                "mtime": mtime of the file the store was built from,
+#                "at": monotonic time of the last check}
+_acl_cache: dict = {"store": None, "mtime": None, "at": 0.0}
+_acl_cache_lock = threading.Lock()
+
+
+def _stat_mtime(file_path: str) -> float | None:
+    """The file mtime, or None when the stat fails (missing file, I/O error)."""
+    try:
+        return os.stat(file_path).st_mtime
+    except OSError:
+        return None
+
+
+def _journal_acl_reload_error(file_path: str, e: acl.AclError) -> None:
+    """Best-effort journal entry for a failed hot reload; never raises.
+
+    The message carries the file path and the validation error text only --
+    AclError messages are built from entry names and field names, and the
+    text is additionally run through the secret redactor as defence in depth;
+    key secrets never reach the journal.
+    """
+    try:
+        from rag import events
+
+        events.append_event("api", {
+            "type": "acl_reload_error",
+            "component": "api",
+            "operation": "acl_reload",
+            "source": None,
+            "message": redact(
+                f"ACL hot reload failed for {file_path}; "
+                f"keeping the previous store: {e}"),
+            "request_id": None,
+        })
+    except Exception:
+        pass  # journaling must never break authentication
+
+
+def get_acl_store() -> acl.AclStore:
+    """The current ACL store, hot-reloaded when RAG_ACL_FILE changes (TB-62 p3).
+
+    - Empty ``RAG_ACL_FILE`` (feature off): returns the module-level
+      ``ACL_STORE`` as-is. This also keeps the test seam intact: tests that
+      monkeypatch ``deps.ACL_STORE`` keep working because the patched
+      attribute is read on every call.
+    - Set: under a short lock, at most once per ``ACL_RELOAD_TTL`` seconds,
+      stat the file; when the mtime changed, rebuild via ``acl.build_store``
+      and swap the cached store. A missing file (stat failure) keeps the
+      previous store; an ``AclError`` at rebuild time also keeps the previous
+      store and is journaled best-effort -- a bad intermediate file must not
+      take the running service down (the startup fail-fast already passed).
+
+    The lock is held only for the stat and the rare rebuild; request latency
+    is unaffected except on the TTL boundary.
+    """
+    file_path = os.environ.get("RAG_ACL_FILE", "").strip()
+    if not file_path:
+        return ACL_STORE
+    now = time.monotonic()
+    with _acl_cache_lock:
+        if _acl_cache["store"] is None:
+            # first call: seed from the import-time store (already validated
+            # fail-fast). If the import-time store was built from a different
+            # file path (RAG_ACL_FILE appeared or changed after import),
+            # rebuild it right away instead of trusting the stale store.
+            _acl_cache["store"] = ACL_STORE
+            if ACL_STORE.file_path != file_path:
+                try:
+                    _acl_cache["store"] = acl.build_store(settings.API_KEYS, file_path)
+                except acl.AclError as e:
+                    _journal_acl_reload_error(file_path, e)
+            _acl_cache["mtime"] = _stat_mtime(file_path)
+            _acl_cache["at"] = now
+            return _acl_cache["store"]
+        if now - _acl_cache["at"] < ACL_RELOAD_TTL:
+            return _acl_cache["store"]
+        mtime = _stat_mtime(file_path)
+        if mtime is not None and mtime != _acl_cache["mtime"]:
+            try:
+                _acl_cache["store"] = acl.build_store(settings.API_KEYS, file_path)
+                _acl_cache["mtime"] = mtime
+            except acl.AclError as e:
+                _journal_acl_reload_error(file_path, e)
+        _acl_cache["at"] = now
+        return _acl_cache["store"]
+
 
 _model = None
 

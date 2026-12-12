@@ -30,6 +30,8 @@ zero-result and error cases) and one ``embed_search`` event for the MiniLM
 call; errors additionally produce an ``error`` event. The journal stores a
 scrubbed, truncated query PREVIEW and never the full text, keys or tokens.
 The ``request_id`` ties the response, the events and the server log together.
+TB-62 phase 3: search and error events also carry the ``principal`` key NAME
+(secret-free), so a ``request_id`` can be traced back to the API key.
 """
 import copy
 import json
@@ -208,13 +210,17 @@ def _apply_graph_bonus(items: list[dict]) -> list[dict]:
 
 def _journal_search(request_id: str, channel: str, req, duration_ms: float,
                     result: dict | None, ok: bool, error: str | None,
-                    cached_hit: bool = False):
+                    cached_hit: bool = False, principal=None):
     results = (result or {}).get("results") or []
     first = results[0] if results else {}
     events.append_event("api", {
         "type": "search",
         "request_id": request_id,
         "channel": channel,
+        # TB-62 phase 3: the key NAME only (secret-free by design), so a
+        # request_id can be traced back to the API key that made the call;
+        # the secret itself is never journaled
+        "principal": principal.name if principal is not None else None,
         "query_preview": events.preview(req.query),
         "filters": req.filters or {},
         "duration_ms": duration_ms,
@@ -231,7 +237,8 @@ def _journal_search(request_id: str, channel: str, req, duration_ms: float,
 
 
 def _journal_error(component: str, operation: str, message: str,
-                   request_id: str | None = None, source: str | None = None):
+                   request_id: str | None = None, source: str | None = None,
+                   principal=None):
     events.append_event("api", {
         "type": "error",
         "component": component,
@@ -239,6 +246,9 @@ def _journal_error(component: str, operation: str, message: str,
         "source": source,
         "message": str(message)[:300],
         "request_id": request_id,
+        # TB-62 phase 3: the key NAME only (secret-free); None when the error
+        # happens outside an authenticated search request
+        "principal": principal.name if principal is not None else None,
     })
 
 
@@ -253,23 +263,27 @@ def run_search(req, channel: str = "api", principal=None) -> dict:
         if cached is not None:
             cached["request_id"] = request_id
             _journal_search(request_id, channel, req, _ms(started), cached,
-                            True, None, cached_hit=True)
+                            True, None, cached_hit=True, principal=principal)
             return cached
     try:
         result = _run_search(req, request_id, channel, principal)
     except ScopeError as e:
         # TB-59 phase 1: an explicit out-of-scope filter is a 403 (the owner
         # rejected the silent empty result); journaled like any other failure
-        _journal_search(request_id, channel, req, _ms(started), None, False, str(e))
+        _journal_search(request_id, channel, req, _ms(started), None, False, str(e),
+                        principal=principal)
         raise HTTPException(status_code=403, detail=str(e))
     except HTTPException as e:
-        _journal_search(request_id, channel, req, _ms(started), None, False, str(e.detail))
+        _journal_search(request_id, channel, req, _ms(started), None, False, str(e.detail),
+                        principal=principal)
         raise
     except Exception as e:
-        _journal_search(request_id, channel, req, _ms(started), None, False, str(e)[:300])
-        _journal_error("api", "search", e, request_id=request_id)
+        _journal_search(request_id, channel, req, _ms(started), None, False, str(e)[:300],
+                        principal=principal)
+        _journal_error("api", "search", e, request_id=request_id, principal=principal)
         raise
-    _journal_search(request_id, channel, req, _ms(started), result, True, None)
+    _journal_search(request_id, channel, req, _ms(started), result, True, None,
+                    principal=principal)
     if cache_ttl > 0:
         # store BEFORE request_id is attached: the cached copy must not carry
         # the first caller's id (cache_get deep-copies and the hit path
@@ -325,7 +339,8 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
         "error": embed_error,
     })
     if embed_error is not None:
-        _journal_error("api", "embed", embed_error, request_id=request_id)
+        _journal_error("api", "embed", embed_error, request_id=request_id,
+                       principal=principal)
         raise HTTPException(status_code=500, detail="embedding failed")
     # The selection is taken with a margin: below Top-K it collapses into "one chunk
     # per document" (dedup by repo+path), and a narrow selection after dedup gives
@@ -337,7 +352,8 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
                                       flt, fetch)
     except QdrantError as e:
         message = deps.qdrant_error(e)
-        _journal_error("api", "qdrant_search", message, request_id=request_id)
+        _journal_error("api", "qdrant_search", message, request_id=request_id,
+                       principal=principal)
         raise HTTPException(status_code=502, detail=message)
     dense_ids: list[str] = []
     by_id: dict[str, dict] = {}
@@ -397,7 +413,8 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
         try:
             merged = _apply_graph_bonus(merged)
         except Exception as e:
-            _journal_error("graph", "search_graph_bonus", e, request_id=request_id)
+            _journal_error("graph", "search_graph_bonus", e, request_id=request_id,
+                           principal=principal)
 
     # 3e) stage-2 reranker (TB-50): re-order the top-N candidates by a multilingual
     # cross-encoder. OFF by default (RAG_RERANK=none); blend mode multiplies the RRF
@@ -415,7 +432,7 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
         # soft degradation must not be silent: stage-1 order is kept, but the
         # failure is journaled (TB-55) and stays visible in /status
         _journal_error("rerank", "search_rerank", rerank_stats["error"],
-                       request_id=request_id)
+                       request_id=request_id, principal=principal)
 
     # 4) junk paths + context budget in real BPE tokens (not characters)
     if settings.JUNK_PATHS:

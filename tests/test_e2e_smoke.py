@@ -645,6 +645,7 @@ def test_status_acl_section_env_only_store(client, store):
         "enabled": False,
         "keys": 1,
         "unscoped": [acl.env_principal_name(KEY)],
+        "scoped": [],
     }
 
 
