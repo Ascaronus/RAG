@@ -1,6 +1,7 @@
 # RAG API — build context is the repository ROOT (docker compose:
 # context: ., dockerfile: docker/api.Dockerfile).
 FROM python:3.12-slim
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # The tokenizer's BPE files are warmed up at build time (tiktoken pulls them from azureedge);
 # all versions are explicitly pinned — the image must build identically on the runner without network.
@@ -14,6 +15,10 @@ RUN apt-get update \
  && python -c "import tiktoken; tiktoken.get_encoding('cl100k_base'); tiktoken.get_encoding('o200k_base')"
 
 WORKDIR /app
+
+# License files shipped with the image.
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES ./
+
 # The single shared package (config/qdrant/lexical/secrets/chunking + api + indexer + mcp).
 # Copying the whole package keeps one source of truth; the heavy pip layers above
 # still cache independently of code changes.

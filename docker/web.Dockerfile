@@ -1,6 +1,7 @@
 # RAG web panel backend — build context is the repository ROOT
 # (docker compose: context: ., dockerfile: docker/web.Dockerfile).
 FROM python:3.12-slim
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # The docker CLI for the allow-listed container actions (start/stop/restart);
 # the daemon itself lives on the host (socket mounted by docker-compose).
@@ -22,6 +23,10 @@ RUN apt-get update \
 RUN pip install --no-cache-dir fastapi==0.119.0 uvicorn==0.32.1 httpx==0.28.1
 
 WORKDIR /app
+
+# License files shipped with the image.
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES ./
+
 # The shared package namespace (rag.web + the rag.api.settings key contract).
 COPY rag/ rag/
 

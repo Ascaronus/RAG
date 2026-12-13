@@ -62,4 +62,4 @@ python -m pytest tests/
 ## Лицензия
 
 Отправляя изменение, вы соглашаетесь, что оно будет распространяться под лицензией
-MIT (см. [LICENSE](LICENSE)).
+Apache License 2.0 (см. [LICENSE](LICENSE)).

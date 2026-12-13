@@ -1,8 +1,12 @@
 # RAG MCP server — build context is the repository ROOT (docker compose:
 # context: ., dockerfile: docker/mcp.Dockerfile).
 FROM python:3.12-slim
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 WORKDIR /app
+
+# License files shipped with the image.
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES ./
 
 # MCP SDK 1.x (the staging instance is not latest v2 with a different module structure).
 # pydantic < 2.12: 2.14 removed eval_type_backport, which mcp 1.13.1 depends on.

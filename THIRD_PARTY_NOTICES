@@ -1,0 +1,77 @@
+Third-Party Notices
+===================
+
+The RAG project is licensed under the Apache License, Version 2.0 (see the
+LICENSE file). This file lists third-party components that are distributed
+with the project (Docker images published to GHCR, tar and deb packages)
+together with their licenses and attribution.
+
+Models
+------
+
+Model weights are not stored in the git repository. They are downloaded from
+Hugging Face at image build time or at run time.
+
+- Reranker (stage 2, optional, off by default):
+  SugoLabs/mmarco-mMiniLMv2-L12-H384-v1 (ONNX int8 export)
+  License: Apache-2.0
+  Source: https://huggingface.co/SugoLabs/mmarco-mMiniLMv2-L12-H384-v1
+  The quantized ONNX weights and the tokenizer are downloaded into the API
+  image at build time (docker/api.Dockerfile). The location can be overridden
+  by mounting a directory over /app/rerank-model (RERANK_MODEL_DIR).
+
+- Default embedding model:
+  sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+  License: Apache-2.0 (per the Hugging Face model card)
+  Source: https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+  The weights are downloaded at run time by fastembed and cached in the
+  rag-embed-cache volume; they are not redistributed by the project.
+  fastembed uses the ONNX mirror
+  Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q (Apache-2.0):
+  https://huggingface.co/Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q
+
+Python runtime dependencies
+---------------------------
+
+Runtime dependencies are pinned per service in docker/*.Dockerfile. All of
+them are permissively licensed and compatible with the Apache License 2.0.
+Their license files are retained inside the images (site-packages metadata,
+standard pip behaviour).
+
+- fastapi (MIT), uvicorn (BSD-3-Clause), httpx (BSD-3-Clause),
+  mcp (MIT), pydantic (MIT), pytest (MIT, dev only)
+- fastembed (Apache-2.0; the upstream NOTICE file is retained in the package),
+  onnxruntime (MIT), tokenizers (Apache-2.0), tiktoken (MIT)
+- trafilatura (Apache-2.0), pypdf (BSD-3-Clause), python-docx (MIT),
+  openpyxl (MIT), python-pptx (MIT)
+- Notable transitive dependencies: starlette (BSD-3-Clause), anyio (MIT),
+  httpcore (BSD-3-Clause), huggingface-hub (Apache-2.0), requests (Apache-2.0),
+  numpy (BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0),
+  pillow (MIT-CMU), lxml (BSD-3-Clause), urllib3 (MIT), jsonschema (MIT),
+  pydantic-settings (MIT), sse-starlette (BSD-3-Clause), click (BSD-3-Clause),
+  h11 (MIT), loguru (MIT), mmh3 (MIT), regex (Apache-2.0 AND CNRI-Python)
+
+MPL-2.0 components
+------------------
+
+- certifi (MPL-2.0) and tqdm (MPL-2.0 AND MIT): file-level copyleft. These
+  packages remain under their own licenses; their files are not modified and
+  are not relicensed by this project. Source code is available from the
+  respective PyPI packages.
+
+Base images and external components
+-----------------------------------
+
+- python:3.12-slim (base image of all service images): CPython (PSF-2.0) and
+  Debian packages (free licenses).
+- Docker CLI static binary (web image, container actions): Apache-2.0
+  (https://github.com/moby/moby).
+- qdrant/qdrant:v1.16.0 (docker-compose and Helm chart): Apache-2.0
+  (https://github.com/qdrant/qdrant). Pulled as an external service image;
+  it is not redistributed by this project.
+
+Historical note
+---------------
+
+Versions of the project published before this migration were distributed
+under the MIT License. Those versions retain their MIT license terms.

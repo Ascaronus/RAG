@@ -7,7 +7,7 @@
 [English](README.md) · **Русский**
 
 <p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="Лицензия MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Лицензия Apache 2.0"></a>
   <a href="https://github.com/Ascaronus/RAG/releases"><img src="https://img.shields.io/github/v/release/Ascaronus/RAG" alt="Последний релиз"></a>
   <img src="https://img.shields.io/badge/self--hosted-yes-2e8b57" alt="На своём сервере">
   <img src="https://img.shields.io/badge/GPU-not_required-2e8b57" alt="Видеокарта не нужна">
@@ -114,7 +114,7 @@ RAG позволяет искать по этим источникам из од
 - **Настройка без изменения кода.** Источники, параметры поиска и пользователи панели задаются через конфигурацию; готовые шаблоны облегчают подключение клиентов.
 - **Контроль и прозрачность.** Состояние сервисов, потребление ресурсов, ошибки, метрики запросов и аудит управления доступны для диагностики.
 - **Удобное развёртывание.** Docker Compose, скрипты для Linux и Windows, TAR и DEB, Helm chart для Kubernetes. Образы сервисов публикуются в GitHub Container Registry (GHCR) при выпуске тегов.
-- **Открытый исходный код.** Лицензия MIT позволяет использовать, адаптировать и развивать сервис под свои задачи.
+- **Открытый исходный код.** Лицензия Apache License 2.0 позволяет использовать, адаптировать и развивать сервис под свои задачи.
 
 ## Быстрый старт
 
@@ -263,4 +263,7 @@ MCP-сервер предоставляет инструменты `search_code`
 
 ## Лицензия
 
-[MIT](LICENSE) — свободное использование, изменение и распространение на условиях лицензии.
+Copyright © 2026 Igor Demin.
+
+Проект распространяется на условиях лицензии Apache License 2.0.
+Подробности приведены в файле [LICENSE](LICENSE).
