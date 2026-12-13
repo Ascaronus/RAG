@@ -10,7 +10,7 @@ Last updated: December 13, 2026
 
 ### Purpose
 
-The purpose of this policy is to describe, in plain terms, what data the RAG project processes, where that data lives, who controls it, and what mechanisms exist for its protection, retention and deletion.
+The purpose of this policy is to explain to users and administrators how the RAG project handles data: what data is processed, where it is stored, who controls it, and what mechanisms exist for its protection, retention and deletion.
 
 ### Project description
 
