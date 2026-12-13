@@ -260,10 +260,18 @@ class SqliteStore:
             return {k: v for k, v in payload.items() if k in with_payload}
         return payload
 
-    def _lex_write(self, base: str, pid: str, text: str):
+    def _lex_write(self, base: str, pid: str, text: str,
+                   path: str = "", title: str = ""):
         """(Re)write the FTS5 row and the term vocabulary for one point."""
         self._conn.execute(f"DELETE FROM {base}_lex WHERE point_id = ?", (pid,))
         tokens = lexical.terms(text) if text else []
+        # identifier boost of path/title, mirroring lexical.doc_vector (TB-71):
+        # the card's own identifier terms get extra tf; repeated tokens are how
+        # FTS5 term frequency carries the same signal
+        boost = lexical.LEX_PATH_ID_BOOST
+        if boost > 0:
+            for term in lexical.path_title_id_terms(path, title):
+                tokens += [term] * boost
         if not tokens:
             return
         self._conn.execute(
@@ -346,7 +354,9 @@ class SqliteStore:
                     "VALUES (?, ?, ?)",
                     (pid, json.dumps(payload, ensure_ascii=False), blob))
                 if self._fts_ok:
-                    self._lex_write(base, pid, payload.get("text") or "")
+                    self._lex_write(base, pid, payload.get("text") or "",
+                                    payload.get("path") or "",
+                                    payload.get("title") or "")
             self._conn.commit()
         return {"result": {"operation_id": self._next_op()}}
 
@@ -394,7 +404,9 @@ class SqliteStore:
                     f"UPDATE {base}_points SET payload = ? WHERE id = ?",
                     (json.dumps(merged, ensure_ascii=False), pid))
                 if self._fts_ok and "text" in payload:
-                    self._lex_write(base, pid, merged.get("text") or "")
+                    self._lex_write(base, pid, merged.get("text") or "",
+                                    merged.get("path") or "",
+                                    merged.get("title") or "")
             self._conn.commit()
         return {"result": {"operation_id": self._next_op()}}
 
@@ -530,6 +542,10 @@ class SqliteStore:
             if not _filter_ok(payload, flt):
                 continue
             doc_terms = set(lexical.terms(payload.get("text") or ""))
+            # path/title identifier terms count as present (TB-71), the coarse
+            # mirror of the tf boost the FTS/Qdrant paths carry
+            doc_terms.update(lexical.path_title_id_terms(
+                payload.get("path") or "", payload.get("title") or ""))
             hits = len(wanted & doc_terms)
             if hits:
                 scored.append((hits, pid, payload))
