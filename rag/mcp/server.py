@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from rag.mcp import auth
 
@@ -91,7 +92,19 @@ def _fmt_hit(h: dict) -> str:
     return "\n".join(x for x in out if x)
 
 
-@mcp.tool()
+# Annotations rationale (explicit booleans, both tools alike): the tools only
+# read the index (POST /search and /status are read operations), so they are
+# read-only and non-destructive; repeated identical calls add no new side
+# effects (index state changes only via the indexer); the interaction domain
+# is closed: they touch nothing beyond the internal RAG API and its index —
+# no web, LLM or third-party services are involved at call time.
+@mcp.tool(annotations=ToolAnnotations(
+    title="Search indexed sources",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
                 limit: int = 3, max_tokens: int = 2048, hybrid: bool = False) -> str:
     """Search over indexed sources (ru/en/sr) — returns fragments.
@@ -134,7 +147,15 @@ def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
     return "\n\n".join(hits) + "\n\n" + footer
 
 
-@mcp.tool()
+# Same annotation rationale as search_code: read-only view over the index,
+# no side effects, closed interaction domain (internal RAG API only).
+@mcp.tool(annotations=ToolAnnotations(
+    title="List indexed repositories",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def list_repos() -> str:
     """What is indexed: collection, chunk count by sources and repositories."""
     res = _api("/status", {})
