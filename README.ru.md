@@ -267,3 +267,12 @@ Copyright © 2026 Igor Demin.
 
 Проект распространяется на условиях лицензии Apache License 2.0.
 Подробности приведены в файле [LICENSE](LICENSE).
+
+## Контакты
+
+**Igor Demin** — разработчик проекта.
+
+- GitHub: [@Ascaronus](https://github.com/Ascaronus)
+- Email: [vicommsk@gmail.com](mailto:vicommsk@gmail.com)
+- Discord: @giper_kh
+- Телефон: +381638854907
