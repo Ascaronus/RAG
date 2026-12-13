@@ -59,7 +59,7 @@
 
 ## Материалы проекта
 
-[Участие в развитии](../CONTRIBUTING.md) · [Политика безопасности](../SECURITY.md) · [План развития](../CHANGE-PLAN.md) · [Лицензия](../LICENSE) · [Релизы](https://github.com/Ascaronus/RAG/releases)
+[Участие в развитии](../CONTRIBUTING.md) · [Политика безопасности](../SECURITY.md) · [Политика конфиденциальности](../PRIVACY.ru.md) · [План развития](../CHANGE-PLAN.md) · [Лицензия](../LICENSE) · [Релизы](https://github.com/Ascaronus/RAG/releases)
 
 ## Технические ресурсы
 

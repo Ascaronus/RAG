@@ -251,7 +251,7 @@ Guides for installing, configuring, operating and extending RAG.
 | [FAQ](docs/FAQ.md) | Frequently asked questions |
 | [Integrations](docs/integrations.md) | Ollama, LM Studio and other external tools |
 
-**Project information:** [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Change plan](CHANGE-PLAN.md) · [License](LICENSE) · [Releases](https://github.com/Ascaronus/RAG/releases)
+**Project information:** [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Privacy Policy](PRIVACY.md) · [Change plan](CHANGE-PLAN.md) · [License](LICENSE) · [Releases](https://github.com/Ascaronus/RAG/releases)
 
 **Technical resources:** [Environment reference](.env.example) · [Grafana resources](deploy/grafana/) · [Benchmarks](bench/README.md) · [Search evaluation](eval/README.md)
 

@@ -247,7 +247,7 @@ MCP-сервер предоставляет инструменты `search_code`
 | [FAQ](docs/FAQ.md) | Часто задаваемые вопросы |
 | [Интеграции](docs/integrations.md) | Ollama, LM Studio и другие внешние инструменты |
 
-**Дополнительная информация:** [Участие в развитии](CONTRIBUTING.md) · [Политика безопасности](SECURITY.md) · [План развития](CHANGE-PLAN.md) · [Лицензия](LICENSE) · [Релизы](https://github.com/Ascaronus/RAG/releases)
+**Дополнительная информация:** [Участие в развитии](CONTRIBUTING.md) · [Политика безопасности](SECURITY.md) · [Политика конфиденциальности](PRIVACY.ru.md) · [План развития](CHANGE-PLAN.md) · [Лицензия](LICENSE) · [Релизы](https://github.com/Ascaronus/RAG/releases)
 
 **Технические ресурсы:** [Пример конфигурации](.env.example) · [Ресурсы Grafana](deploy/grafana/) · [Бенчмарки](bench/README.md) · [Оценка качества поиска](eval/README.md)
 
