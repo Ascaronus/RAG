@@ -57,6 +57,21 @@ TERM_ID_MOD = 2 ** 31
 # 2+ chars: single letters and digits only dilute the vocabulary.
 TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
 
+# Identifier-shaped tokens: a letters/digits prefix, a hyphen, digits
+# ("TB-61", "x86-64", "RAG-1234"). The `\b` anchors keep the match inside one
+# token: "TB-612" yields "TB-612", not "TB-61".
+#
+# The sparse tokenizer keeps such a run as ONE term (TB-71): `\w{2,}` splits
+# "TB-61" into the fragments "tb" and "61", both frequent in the corpus, so a
+# query naming an exact identifier never out-scores the noise and the card
+# carrying the identifier sits at a low lexical rank. As a single term the
+# identifier is rare by construction: the Qdrant idf modifier weights it high
+# and the exact card rises to the top of the lexical channel on its own. The
+# fragments are still indexed (see terms()) so plain-word queries keep matching.
+# The same regex feeds the exact-identifier boost stage below: one definition
+# of "identifier-shaped" for the whole module.
+ID_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{0,9}-\d{1,8}\b")
+
 # BM25 parameters. k1/b are classic; REF_LEN is fixed, not computed over the corpus:
 # chunks are bounded by the model window (<=139 tokens), median ~98, so a constant
 # reference length removes the weights' dependence on the indexing moment.
@@ -75,19 +90,39 @@ LEX_MODIFIER = "idf"
 
 
 def tokenize(text: str) -> list[str]:
-    r"""Lowercased words (Cyrillic/Latin/digits via \w UNICODE)."""
-    return [t.lower() for t in TOKEN_RE.findall(text)]
+    r"""Lowercased words (Cyrillic/Latin/digits via \w UNICODE).
+
+    Identifier-shaped hyphenated runs (ID_TOKEN_RE: "TB-61", "RAG-1234",
+    "x86-64") stay a single token instead of splitting on the hyphen (TB-71).
+    """
+    out: list[str] = []
+    pos = 0
+    for m in ID_TOKEN_RE.finditer(text):
+        out.extend(t.lower() for t in TOKEN_RE.findall(text[pos:m.start()]))
+        out.append(m.group(0).lower())
+        pos = m.end()
+    out.extend(t.lower() for t in TOKEN_RE.findall(text[pos:]))
+    return out
 
 
 def terms(text: str) -> list[str]:
-    """Unigrams plus bigrams of adjacent words.
+    """Unigrams plus bigrams of adjacent words, plus identifier fragments.
 
     Bigrams keep collocations like `test_login` or "place an order": without them
     a two-word query falls apart into two frequent noise tokens and drags junk in.
+
+    Identifier fragments ("tb", "61" of "tb-61") stay terms as well (TB-71): the
+    whole-identifier term is the rare high-idf signal, but a query that spells
+    the identifier without the hyphen, or hits its number alone, must still
+    match the documents the identifier appears in. Fragments of fewer than two
+    characters are dropped, the same rule as the word tokenizer.
     """
     toks = tokenize(text)
     out = list(toks)
     out += [f"{a}_{b}" for a, b in zip(toks, toks[1:])]
+    for t in toks:
+        if "-" in t:
+            out += [p for p in t.split("-") if len(p) >= 2]
     return out
 
 
@@ -105,14 +140,70 @@ def tf_map(text: str) -> dict[int, int]:
     return counts
 
 
-def doc_vector(text: str) -> dict:
+# Terms a hit's path/title identifier contributes (the whole identifier and
+# its fragments, see path_title_id_terms) get this many extra tf units in the
+# point vector (TB-71). Why a boost and not just the whole-identifier term:
+# sibling cards and code comments quote the identifier in their TEXT all the
+# time (a defect card about "TB-61" mentions it repeatedly), so text tf alone
+# does not put the card the query names first. A YouTrack/Kiwi card IS its
+# identifier (the path field), and a git file whose title carries one is about
+# it too: adding the tf on every chunk of the card makes the card's own
+# identifier term dominant under the Qdrant idf modifier, and the exact card
+# rises to the top of the lexical channel naturally. 0 disables the boost (the
+# whole-identifier term alone still indexes, see ID_TOKEN_RE).
+LEX_PATH_ID_BOOST = int(os.environ.get("RAG_LEX_PATH_ID_BOOST", "3"))
+
+
+def path_title_identifiers(path: str, title: str) -> list[str]:
+    """Identifier-shaped tokens of a hit's path and title, lowercased, unique.
+
+    Same shape as query_identifiers() on the query side, so a query identifier
+    and the path/title identifiers it meets are compared as whole terms.
+    """
+    out: list[str] = []
+    for text in (path or "", title or ""):
+        for m in ID_TOKEN_RE.finditer(text):
+            ident = m.group(0).lower()
+            if ident not in out:
+                out.append(ident)
+    return out
+
+
+def path_title_id_terms(path: str, title: str) -> list[str]:
+    """Terms a hit's path/title contribute to its lexical vector (TB-71).
+
+    Each identifier-shaped token contributes itself PLUS its fragments (the
+    same 2+ char rule as the word tokenizer): the whole identifier is the rare
+    high-idf signal, but a sibling card quoting the identifier twice in its
+    text would out-score the exact card on the fragment terms alone if the
+    card's own fragments stayed at text tf. Boosting both keeps the card the
+    query names on top of the lexical channel.
+    """
+    out: list[str] = []
+    for ident in path_title_identifiers(path, title):
+        for t in (ident, *(p for p in ident.split("-") if len(p) >= 2)):
+            if t not in out:
+                out.append(t)
+    return out
+
+
+def doc_vector(text: str, path: str = "", title: str = "") -> dict:
     """BM25 tf component of the document in Qdrant sparse vector format.
 
     Value = tf*(k1+1)/(tf + k1*(1-b+b*dl/REF_LEN)). Document length enters through
     the point values, so lengthened chunks do not win the lexical channel just by
     volume (verified with probes/lex-probe.sh).
+
+    `path` and `title` participate through the identifier boost (TB-71): each
+    term of path_title_id_terms() they contribute gets LEX_PATH_ID_BOOST tf
+    units (see the constant's comment). The indexer passes the point payload's
+    path/title; the API never builds document vectors, only queries.
     """
     tf = tf_map(text)
+    if LEX_PATH_ID_BOOST > 0:
+        for t in path_title_id_terms(path, title):
+            tid = term_id(t)
+            tf[tid] = tf.get(tid, 0) + LEX_PATH_ID_BOOST
     if not tf:
         return {}
     dl = sum(tf.values())
@@ -310,18 +401,18 @@ def path_bonus(score: float, query_terms: set, path: str, title: str = "",
 # (TB-64, TB-65, ...) instead of TB-61, which was at lexical rank 1.
 #
 # The path bonus cannot help either: the identifier fragments ("tb", "61")
-# are below PATH_TERM_MIN_LEN and the hyphenated form is not a term of either
-# tokenizer. So the identifier match is its own stage: a multiplier on the
-# RRF score for hits whose path/title carry a query identifier as a whole
-# token (same shape as path_bonus: weight 0 = off, the response ``boost``
-# field reports the multiplier).
+# are below PATH_TERM_MIN_LEN. Since TB-71 the lexical channel itself ranks
+# the exact card first (the identifier is one whole BM25 term, plus the
+# path/title tf boost in doc_vector), but RRF still weighs the dense channel
+# higher at the top, so the identifier match remains its own stage: a
+# multiplier on the RRF score for hits whose path/title carry a query
+# identifier as a whole token (same shape as path_bonus: weight 0 = off, the
+# response ``boost`` field reports the multiplier).
 # ---------------------------------------------------------------------------
 
-# Identifier-shaped tokens: a letters/digits prefix, a hyphen, digits
-# ("TB-61", "x86-64", "RAG-1234"). The `\b` anchors keep the match inside one
-# token: "TB-612" yields "TB-612", not "TB-61".
-ID_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]{0,9}-\d{1,8}\b")
-
+# The identifier shape is the shared ID_TOKEN_RE defined at the top of the
+# module: the sparse tokenizer keeps it whole and the boost below lifts hits
+# that carry a query identifier as a whole token.
 
 def query_identifiers(query: str) -> list[str]:
     """The identifier tokens of the query, lowercased, unique, order kept."""

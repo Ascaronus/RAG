@@ -349,7 +349,10 @@ def lex_mirror_points(points: list[dict]) -> list[dict]:
     mirror = []
     for p in points:
         pl = p.get("payload") or {}
-        vec = lexical.doc_vector(pl.get("text", ""))
+        # path/title feed the identifier boost of the lexical channel (TB-71):
+        # a card whose path IS the identifier gets that term on every chunk
+        vec = lexical.doc_vector(pl.get("text", ""),
+                                 pl.get("path", ""), pl.get("title", ""))
         if not vec:
             continue
         mirror.append({
