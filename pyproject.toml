@@ -8,6 +8,7 @@ dynamic = ["version"]
 description = "Retrieval-only RAG: dense + lexical hybrid search over code, tasks and test cases (no generation, no LLM)"
 readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
 
 # NOTE: runtime dependencies are pinned per service in the Dockerfiles
 # (docker/*.Dockerfile) — those pins are the deployment source of truth.

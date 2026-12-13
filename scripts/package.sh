@@ -91,7 +91,7 @@ for item in rag docker docs eval scripts; do
   [ -e "$REPO_ROOT/$item" ] || die "missing '$item' in the repository root"
   cp -R "$REPO_ROOT/$item" "$STAGE/"
 done
-for file in docker-compose.yml .env.example .dockerignore README.md README.ru.md VERSION; do
+for file in docker-compose.yml .env.example .dockerignore README.md README.ru.md VERSION LICENSE NOTICE THIRD_PARTY_NOTICES; do
   [ -e "$REPO_ROOT/$file" ] || die "missing '$file' in the repository root"
   cp "$REPO_ROOT/$file" "$STAGE/"
 done
@@ -185,6 +185,12 @@ esac
 exit 0
 EOF
 chmod 755 "$DEB_ROOT/DEBIAN/postinst"
+
+# License metadata: Debian policy puts the package copyright file under
+# /usr/share/doc/<package>/copyright; full license texts also ship in the
+# /opt/rag payload (LICENSE, NOTICE, THIRD_PARTY_NOTICES).
+mkdir -p "$DEB_ROOT/usr/share/doc/rag"
+cp "$REPO_ROOT/LICENSE" "$DEB_ROOT/usr/share/doc/rag/copyright"
 
 DEB="$OUT_DIR/rag_${VERSION}_all.deb"
 dpkg-deb --build "$DEB_ROOT" "$DEB"

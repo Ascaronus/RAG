@@ -1,12 +1,16 @@
 # RAG indexer — build context is the repository ROOT (docker compose:
 # context: ., dockerfile: docker/indexer.Dockerfile).
 FROM python:3.12-slim
+LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+# License files shipped with the image.
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES ./
 
 # tiktoken downloads its BPE files on first use; pin the version, warm the cache at
 # build time and keep the same cache dir at runtime so the indexer never depends on
