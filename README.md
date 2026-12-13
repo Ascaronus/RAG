@@ -271,3 +271,12 @@ Copyright © 2026 Igor Demin.
 
 This project is licensed under the Apache License 2.0.
 See the [LICENSE](LICENSE) file for details.
+
+## Contact
+
+**Igor Demin** — project maintainer.
+
+- GitHub: [@Ascaronus](https://github.com/Ascaronus)
+- Email: [vicommsk@gmail.com](mailto:vicommsk@gmail.com)
+- Discord: @giper_kh
+- Phone: +381638854907
