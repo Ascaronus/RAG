@@ -1,4 +1,10 @@
-"""The git plumbing: clone/pull with depth, and the two facts the payload needs."""
+"""The git plumbing: clone/pull with depth, and the two facts the payload needs.
+
+Git is the built-in source: ``sync.py`` walks ``RAG_REPOS`` and this module is
+its machinery, so git is NOT a registered connector (no registry factory, no
+env gate). It lives in ``sources/`` next to the connectors because it is the
+git source's code.
+"""
 import subprocess
 from pathlib import Path
 

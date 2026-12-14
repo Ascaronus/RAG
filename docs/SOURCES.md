@@ -15,7 +15,7 @@ RAG индексирует данные из внешних систем и пр
 
 | Источник | `source` в payload | Что извлекается | Коннектор |
 |---|---|---|---|
-| GitHub | `git` | Текстовые файлы репозиториев из `RAG_REPOS` (клон depth 50, дефолтная ветка) | ядро индексатора: `rag/indexer/gitops.py`, `rag/indexer/sync.py` |
+| GitHub | `git` | Текстовые файлы репозиториев из `RAG_REPOS` (клон depth 50, дефолтная ветка) | ядро индексатора: `rag/indexer/sources/gitops.py`, `rag/indexer/sync.py` |
 | GitLab | `gitlab` | Текстовые файлы проектов из `GITLAB_PROJECTS` (дефолтная ветка, REST API v4; только расширения из `TEXT_EXTENSIONS`: `.py`, `.md`, `.yml`, `.json`, ... ) | `rag/indexer/sources/gitlab.py` |
 | YouTrack | `youtrack` | Задачи: номер, заголовок, статус, приоритет, severity, теги, даты, описание, последние 10 комментариев, custom fields | `rag/indexer/sources/youtrack.py` |
 | Вложения YouTrack | `youtrack-att` | PDF/Office-документы, прикреплённые к задачам (`.pdf`, `.docx`, `.xlsx`, `.pptx`), извлечённые в текст | `rag/indexer/sources/youtrack_att.py` |

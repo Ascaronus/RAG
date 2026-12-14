@@ -19,10 +19,10 @@ from rag.graph import build_graph, extract_links
 from rag.indexer import claims, history, settings
 from rag.indexer.dedup import content_fingerprint, find_original
 from rag.indexer.graph_store import update_repo_graph
-from rag.indexer.gitops import commit_timestamp, git, sync_repo
 from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep_orphans
 from rag.indexer.settings import DEDUP_ENABLED, MAX_FILE_KB, RAG_REPOS, REPOS_DIR
 from rag.indexer.sources import create_source, source_names
+from rag.indexer.sources.gitops import commit_timestamp, git, sync_repo
 from rag.indexer.state import mark_attempt, mark_result, save_state
 from rag.indexer.store import (delete_ids, ensure_lex_collection, lex_reconcile,
                                tenant_enabled)

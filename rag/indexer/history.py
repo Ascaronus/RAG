@@ -42,7 +42,7 @@ from rag.indexer import store as idx_store
 # the REAL store function (tests replace ``history.idx_store`` with a fake, so
 # the tenant check must not go through that attribute): reads the flag live
 from rag.indexer.store import tenant_enabled
-from rag.indexer.gitops import (
+from rag.indexer.sources.gitops import (
     commit_timestamp, ensure_history_clone, git, git_bytes, is_ancestor,
     remote_branches,
 )
