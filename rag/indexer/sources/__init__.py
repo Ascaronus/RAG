@@ -1,7 +1,9 @@
 """The indexer's sources package.
 
-Importing the package registers the connectors in the registry (@register_source decorators).
-Git remains a built-in loop in `app.py`; only external sources go here.
+Importing the package registers the external connectors in the registry
+(@register_source decorators). Git is not a registered connector: the built-in
+loop in ``sync.py`` drives it from ``RAG_REPOS``, and its plumbing (``gitops``,
+also in this package) is imported directly where needed.
 """
 from . import (  # noqa: F401 — side effect: registration in the registry
     confluence,

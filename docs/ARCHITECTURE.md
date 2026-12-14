@@ -128,10 +128,12 @@ flowchart TB
 вне окна цикл не стартует, heartbeat сообщает `window-paused`).
 
 Источники подключаются коннекторами (`rag/indexer/sources/`, реестр
-`@register_source`): git (ядро `rag/indexer/gitops.py`, GitHub Contents API),
-GitLab, YouTrack (+ вложения `youtrack_att.py`), Jira, Kiwi TCMS (JSON-RPC),
-Confluence, лог-файлы, веб-страницы белого списка. Источник включается переменными
-из `.env`; без них фабрика возвращает `None` и источник не участвует в цикле.
+`@register_source`): GitLab, YouTrack (+ вложения `youtrack_att.py`), Jira,
+Kiwi TCMS (JSON-RPC), Confluence, лог-файлы, веб-страницы белого списка.
+Источник включается переменными из `.env`; без них фабрика возвращает `None`
+и источник не участвует в цикле. Git — встроенный источник: цикл ведёт
+`sync.py` по списку `RAG_REPOS` (клон/pull через git), а его git-механика
+(`gitops.py`) лежит в `rag/indexer/sources/` рядом с остальными коннекторами.
 Документы (PDF/Office/сканы) проходят через экстракторы
 (`rag/indexer/extractors/`: `pdf.py`, `office.py`, опциональный внешний OCR —
 `ocr.py` при заданном `RAG_OCR_URL`).

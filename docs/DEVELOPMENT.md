@@ -47,7 +47,6 @@ RAG/
 │   │   ├── main.py          # точка входа: ожидание хранилища, модель, цикл
 │   │   ├── sync.py          # оркестрация цикла: репозитории, источники, sweep, reconcile
 │   │   ├── indexing.py      # write path: документ → чанки → эмбеддинги → upsert → prune
-│   │   ├── gitops.py        # git-источник (клон, pull, commit)
 │   │   ├── state.py         # state.json: свежесть, статистика, duplicate_of
 │   │   ├── claims.py        # файловые клеймы distributed-режима (RAG_DISTRIBUTED)
 │   │   ├── schedule.py      # расписание: интервал, активное окно (чистая логика)
@@ -58,8 +57,8 @@ RAG/
 │   │   ├── history.py       # индексация истории: коммиты и ветки в ту же коллекцию
 │   │   ├── files.py         # чтение файлов и чанков
 │   │   ├── backfill.py      # одноразовый backfill kb-тегов (python -m rag.indexer.backfill)
-│   │   ├── sources/         # коннекторы: base, registry, gitlab, youtrack, youtrack_att,
-│   │   │                    #   jira, kiwi, confluence, logs, web_pages
+│   │   ├── sources/         # коннекторы: base, registry, gitops, gitlab, youtrack,
+│   │   │                    #   youtrack_att, jira, kiwi, confluence, logs, web_pages
 │   │   └── extractors/      # извлечение текста: pdf, office, ocr (внешний эндпоинт)
 │   ├── mcp/                 # MCP-сервер (тонкий прокси к API, python -m rag.mcp)
 │   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
