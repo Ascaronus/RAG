@@ -25,7 +25,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 
 ### Что покрывают тесты
 
-В `tests/` — **50 файлов** `test_*.py` (+ `conftest.py` с фикстурами: dummy
+В `tests/` — **54 файла** `test_*.py` (+ `conftest.py` с фикстурами: dummy
 `RAG_API_KEYS`, `RAG_WEB_SESSION_SECRET`, пользователи панели для тестов
 входа). Тесты покрывают чистую логику без живого Qdrant и модели
 эмбеддингов. Группы файлов:

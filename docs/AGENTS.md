@@ -55,12 +55,14 @@
 |---|---|---|---|
 | `git` | рабочие репозитории GitHub | `your-org/qa-automation`, `your-org/app` | путь файла в репозитории |
 | `gitlab` | проекты GitLab | хост GitLab | `project/путь-файла` (project — slug вида `group%2Frepo`) |
+| `github` | issues и pull requests GitHub (kind `issue`, `pull_request`) | хост API (`api.github.com` или хост GitHub Enterprise) | `owner/repo/issues/N` или `owner/repo/pulls/N` |
 | `youtrack` | задачи трекера | хост трекера | id задачи (`SHORTNAME-NN`) |
 | `youtrack-att` | вложения задач YouTrack (PDF/Office-документы) | хост трекера | `<id задачи>/<id вложения>` |
 | `jira` | задачи Jira | хост Jira | ключ задачи (`SHORTNAME-NN`) |
 | `kiwi` | тест-кейсы TCMS | хост TCMS | id тест-кейса |
 | `confluence` | страницы Confluence | хост Confluence | id страницы |
 | `logs` | лог-файлы | `local` | путь файла |
+| `local` | файлы на хосте индексатора (kind `document`) | `local` | абсолютный путь файла |
 | `web` | страницы белого списка URL | хост первого URL из списка | нормализованный URL страницы |
 
 Разделителей между источниками **нет**: один запрос смешивает код, тикеты и

@@ -133,8 +133,9 @@ class Doc:
 | `meta` | `doc.meta` (произвольный dict источника) |
 
 Значения `kind`, встречающиеся в коде: `code` (git и gitlab — файлы кода),
-`issue` (youtrack, jira), `testcase` и `run` (kiwi), `page` (confluence, web),
-`log` (logs), `attachment` (youtrack-att). `kind` — свободная строка: фильтр
+`issue` (youtrack, jira, github), `pull_request` (github), `testcase` и `run`
+(kiwi), `page` (confluence, web), `log` (logs), `attachment` (youtrack-att),
+`document` (локальные файлы). `kind` — свободная строка: фильтр
 `kind` в `/search` принимает любое значение; новые источники вводят собственные
 значения (например, `kb-article` у вики-коннектора из CHANGE-PLAN).
 

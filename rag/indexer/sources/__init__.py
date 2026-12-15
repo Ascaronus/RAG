@@ -7,9 +7,11 @@ also in this package) is imported directly where needed.
 """
 from . import (  # noqa: F401 — side effect: registration in the registry
     confluence,
+    github,
     gitlab,
     jira,
     kiwi,
+    local_files,
     logs,
     web_pages,
     youtrack,
