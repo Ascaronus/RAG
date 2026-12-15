@@ -52,8 +52,23 @@ data:
   {{- with .Values.config.confluenceSpaces }}
   CONFLUENCE_SPACES: {{ . | quote }}
   {{- end }}
+  {{- with .Values.config.githubRepos }}
+  GITHUB_REPOS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.githubUrl }}
+  GITHUB_URL: {{ . | quote }}
+  {{- end }}
   {{- with .Values.config.logPaths }}
   RAG_LOG_PATHS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.localPaths }}
+  RAG_LOCAL_PATHS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.localExclude }}
+  RAG_LOCAL_EXCLUDE: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.localMaxFileKb }}
+  RAG_LOCAL_MAX_FILE_KB: {{ . | quote }}
   {{- end }}
   {{- with .Values.config.vectorBackend }}
   RAG_VECTOR_BACKEND: {{ . | quote }}

@@ -50,12 +50,14 @@ These are example queries, not preloaded content or generated answers. The resul
 | Source | Searchable content |
 |---|---|
 | GitHub / GitLab | Code, configuration files and repository documentation |
+| GitHub Issues and Pull Requests | Issues and pull requests via the GitHub REST API (enable with `GITHUB_REPOS`) |
 | YouTrack | Issues and optional PDF/Office attachments |
 | Jira | Issues and requirements recorded in them |
 | Confluence | Pages and technical documentation |
 | Kiwi TCMS | Test cases |
 | Log files | Configured local application and service logs |
 | Web pages | Content from explicitly configured URLs |
+| Local files | Text/code files and PDF/Office documents on the indexer host (enable with `RAG_LOCAL_PATHS`) |
 
 Only configured sources are indexed. You can add your own connector without rewriting the search engine. You can also group sources into separate knowledge bases and filter searches by project or knowledge base.
 

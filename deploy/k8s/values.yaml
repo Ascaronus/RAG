@@ -96,6 +96,8 @@ secrets:
   gitlabToken: ""
   jiraToken: ""
   confluenceToken: ""
+  # GitHub token; reused by the git source and the issues/pull-requests connector
+  githubToken: ""
   # OCR API key for the indexer's external OCR service (RAG_OCR_API_KEY)
   ocrApiKey: ""
 
@@ -121,7 +123,18 @@ config:
   jiraProjects: ""
   confluenceUrl: ""
   confluenceSpaces: ""
+  # GitHub issues/pull requests connector (GITHUB_REPOS); empty = disabled
+  githubRepos: ""
+  # GITHUB_URL: API base (default https://api.github.com in code)
+  githubUrl: ""
   logPaths: ""
+  # RAG_LOCAL_PATHS: files/directories/glob patterns on the indexer host;
+  # empty = disabled
+  localPaths: ""
+  # RAG_LOCAL_EXCLUDE: glob patterns matched against the full path or basename
+  localExclude: ""
+  # RAG_LOCAL_MAX_FILE_KB (default 2048 in code)
+  localMaxFileKb: ""
   # RAG_VECTOR_BACKEND: "qdrant" (default) or "sqlite"; api and indexer must
   # use the same backend (and the same file when sqlite)
   vectorBackend: ""

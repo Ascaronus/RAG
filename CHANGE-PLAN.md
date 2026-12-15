@@ -1514,3 +1514,50 @@ PRIVACY.md, PRIVACY.ru.md и секции #privacy сайта.
 **Проверка.** Старых ссылок на `rag/indexer/gitops.py` / `rag.indexer.gitops`
 в репозитории не осталось (grep по всему дереву). CI PR: pytest + сборка
 docker-образов (результат — в комментарии к задаче и в статусе PR).
+
+## TB-66 (фаза 1): коннекторы локальных файлов и GitHub (15 дек 2026)
+
+**Задача.** Роадмап расширения платформы: расширить список внешних источников без
+дублирования уже имеющихся (git, gitlab, jira, confluence, logs, kiwi,
+youtrack). В рамках инкремента реализованы два коннектора: локальные файлы на
+хосте индексатора и GitHub Issues/Pull Requests через REST API. Остальные
+фазы роадмапа (расширение MCP и пр.) — вне этого инкремента.
+
+**Изменения:**
+
+- `rag/indexer/sources/local_files.py` — коннектор `local` (kind
+  `document`): `RAG_LOCAL_PATHS` (файлы/каталоги/glob-маски, рекурсивный
+  обход с пропуском шумовых и скрытых каталогов), `RAG_LOCAL_EXCLUDE`
+  (маски по пути/имени), `RAG_LOCAL_MAX_FILE_KB` (дефолт 2048).
+  Текстовые/код-файлы читаются тем же фильтром `indexable`, что и git-путь;
+  PDF/Office (.pdf/.docx/.xlsx/.pptx) — через общий слой экстракторов с мягкой
+  деградацией (нет библиотеки — пропуск с логом). `documents()` никогда не
+  бросает: локальный файл — не временный сетевой сбой, prune цикла не
+  блокируется.
+- `rag/indexer/sources/github.py` — коннектор `github` (kind `issue` /
+  `pull_request`): `GITHUB_REPOS` (`owner/repo` или полные URL),
+  `GITHUB_TOKEN` (опциональная, переиспользуется переменная приватных
+  git-клонов), `GITHUB_URL` (дефолт `https://api.github.com`, поддержка GHE).
+  Текст карточки: заголовок (state/labels/author/updated) + body + последние 30
+  комментариев (хронологически); PR-айтемы из issues-эндпоинта пропускаются
+  (их покрывает pulls-эндпоинт). Модель ошибок как у gitlab: 401 — ясное
+  сообщение про токен; 403/5xx/сеть — временные (блокируют prune); 404/410 —
+  детерминированный пропуск репозитория.
+- Регистрация в `rag/indexer/sources/__init__.py`; перечень источников в
+  docstring `search_code` (`rag/mcp/server.py`) дополнен.
+- `.env.example` — секции обоих коннекторов; k8s-чарт (configmap/secret/
+  values) — опциональные блоки `GITHUB_REPOS`/`GITHUB_URL`/`GITHUB_TOKEN`/
+  `RAG_LOCAL_*` по паттерну gitlab/jira/confluence.
+- Документация: SOURCES.md, CONFIGURATION.md, AGENTS.md, MCP.md, API.md,
+  CONNECTORS.md, README.md/README.ru.md, TESTING.md (актуализировано число
+  файлов тестов).
+- Тесты: `tests/test_local_files.py`, `tests/test_github.py` — без сети:
+  scripted-подклассы и моки urlopen (паттерн test_sources_ext.py).
+- Бамп версии 0.8.2b5 -> 0.8.3a1 (VERSION, `__version__`, appVersion чарта;
+  `tests/test_version.py` зелёный).
+
+**Проверка.** Полный pytest в контейнере (python:3.12-slim): все тесты зелёные,
+кроме `tests/test_graph.py::test_search_graph_reread_after_ttl_expiry` —
+предсуществующая нестабильность на Docker Desktop (Windows) из-за гранулярности
+mtime на bind-mount: падает и на чистом main, поодиночке и в Linux-CI проходит.
+CI PR: pytest + сборка четырёх docker-образов.
