@@ -35,6 +35,12 @@ RUN pip install --no-cache-dir -r docker/indexer-web-requirements.txt
 COPY docker/indexer-extractors-requirements.txt docker/indexer-extractors-requirements.txt
 RUN pip install --no-cache-dir -r docker/indexer-extractors-requirements.txt
 
+# S3 connector deps (boto3) in their own layer: code changes must not reinstall
+# botocore. If boto3 is unavailable the connector is not created (the indexer
+# logs "not created" and continues) — see rag/indexer/sources/s3.py.
+COPY docker/indexer-s3-requirements.txt docker/indexer-s3-requirements.txt
+RUN pip install --no-cache-dir -r docker/indexer-s3-requirements.txt
+
 # The single shared package (one copy of the lexical module — the API image
 # imports the same rag/lexical.py, divergence is impossible by construction).
 COPY rag/ rag/

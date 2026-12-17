@@ -1586,3 +1586,57 @@ CI PR: pytest + сборка четырёх docker-образов.
   `owner/repo/pulls/N`, kind `pull_request`, текст карточки с body);
   `/status` by_source: github — 54 точки. Коннектор `local` на стенде не
   включался (`RAG_LOCAL_PATHS` пуст — гейт работает как задумано).
+
+## TB-66 (фаза 1, инкремент 2): коннекторы Notion и S3/MinIO (17 дек 2026)
+
+**Задача.** Продолжение роадмапа расширения источников: ещё два коннектора из
+оставшейся части P1 (после локальных файлов и GitHub в инкременте 0.8.3a1):
+Notion (страницы по явному списку) и S3/MinIO (объекты бакетов AWS и
+S3-совместимых хранилищ). Остаток P1 роадмапа: Google Drive и Slack.
+
+**Изменения:**
+
+- `rag/indexer/sources/notion.py` — коннектор `notion` (kind `page`):
+  `NOTION_TOKEN` (интеграция; гейт), `NOTION_PAGES` (список страниц: голый
+  32-hex id, UUID с дефисами или полная ссылка notion.so — нормализация в
+  32-hex, dedup, невалидные записи пропускаются), `NOTION_MAX_BLOCKS`
+  (страховочный кап блоков на страницу, дефолт 300). Один документ на
+  страницу: заголовок/URL/last_edited_time из `GET /v1/pages/{id}`, тело —
+  рекурсивный обход `GET /v1/blocks/{id}/children` (page_size=100,
+  start_cursor; `child_page` и `toggle` обходятся вкладно) в markdown-подобный
+  текст (заголовки, списки, to-do, code fence, divider, bookmark). Модель
+  ошибок как у github: 401 — ясное сообщение про токен (проброс наверх);
+  404/410 — детерминированный пропуск страницы; 429 — повтор после
+  Retry-After (до 3 попыток, cap ожидания 30 с); временные ошибки копятся и
+  блокируют prune в `documents()`. Страница короче MIN_TEXT_CHARS (200) —
+  пропуск как пустая.
+- `rag/indexer/sources/s3.py` — коннектор `s3` (kind `document`):
+  `RAG_S3_BUCKETS` (записи `bucket` или `bucket/prefix`, dedup; гейт),
+  `RAG_S3_ENDPOINT_URL` (S3-совместимые хранилища: MinIO/R2/LocalStack;
+  slug — хост endpoint, иначе `aws`), `RAG_S3_REGION`,
+  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (явные креденшелы; пусты —
+  цепочка boto3), `RAG_S3_MAX_FILE_KB` (дефолт 2048; размер проверяется по
+  листингу ДО скачивания), `RAG_S3_MAX_OBJECTS` (дефолт 5000). Листинг —
+  `list_objects_v2` с ContinuationToken-пагинацией, «папочные» ключи
+  пропускаются. Ветвление по расширениям и слой экстракторов — как у
+  `local_files`; клиент boto3 инъектируется в конструктор (тесты — с фейком,
+  без сети и без обязательного boto3). Ошибка листинга — временная (блокирует
+  prune); ошибка скачивания объекта — мягкий пропуск. `boto3` — ленивый импорт
+  в factory: без библиотеки источник не создаётся («not created» в логе),
+  цикл продолжается.
+- `docker/indexer-s3-requirements.txt` — отдельный слой зависимостей
+  (`boto3==1.40.61`) + слой в `docker/indexer.Dockerfile` (по паттерну
+  web/extractors-слоёв): изменение кода не переустанавливает botocore.
+- Регистрация в `rag/indexer/sources/__init__.py`; перечень источников в
+  docstring `search_code` (`rag/mcp/server.py`) дополнен.
+- `.env.example` — секции обоих коннекторов; k8s-чарт (configmap/secret/
+  values) — опциональные блоки `NOTION_PAGES`/`NOTION_MAX_BLOCKS`/
+  `NOTION_TOKEN`/`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`RAG_S3_*` по
+  паттерну github/local.
+- Документация: SOURCES.md, CONFIGURATION.md, AGENTS.md, MCP.md, API.md,
+  CONNECTORS.md, README.md/README.ru.md, TESTING.md (актуализировано число
+  файлов тестов).
+- Тесты: `tests/test_notion.py`, `tests/test_s3.py` — без сети:
+  scripted-подклассы и моки urlopen (паттерн test_github.py), фейк S3-клиент.
+- Бамп версии 0.8.3a1 -> 0.8.3a2 (VERSION, `__version__`, appVersion чарта;
+  `tests/test_version.py` зелёный).

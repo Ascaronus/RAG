@@ -98,6 +98,11 @@ secrets:
   confluenceToken: ""
   # GitHub token; reused by the git source and the issues/pull-requests connector
   githubToken: ""
+  # Notion integration token for the pages connector (NOTION_TOKEN)
+  notionToken: ""
+  # S3 credentials for the S3/MinIO connector; empty = boto3 default chain
+  awsAccessKeyId: ""
+  awsSecretAccessKey: ""
   # OCR API key for the indexer's external OCR service (RAG_OCR_API_KEY)
   ocrApiKey: ""
 
@@ -135,6 +140,22 @@ config:
   localExclude: ""
   # RAG_LOCAL_MAX_FILE_KB (default 2048 in code)
   localMaxFileKb: ""
+  # Notion pages connector: comma-separated page ids or notion.so URLs
+  # (NOTION_PAGES); empty = disabled
+  notionPages: ""
+  # NOTION_MAX_BLOCKS (default 300 in code)
+  notionMaxBlocks: ""
+  # S3/MinIO connector: comma-separated "bucket" or "bucket/prefix" entries
+  # (RAG_S3_BUCKETS); empty = disabled
+  s3Buckets: ""
+  # RAG_S3_ENDPOINT_URL: custom endpoint for S3-compatible storage (MinIO/R2)
+  s3EndpointUrl: ""
+  # RAG_S3_REGION (empty = boto3 default)
+  s3Region: ""
+  # RAG_S3_MAX_FILE_KB (default 2048 in code)
+  s3MaxFileKb: ""
+  # RAG_S3_MAX_OBJECTS (default 5000 in code)
+  s3MaxObjects: ""
   # RAG_VECTOR_BACKEND: "qdrant" (default) or "sqlite"; api and indexer must
   # use the same backend (and the same file when sqlite)
   vectorBackend: ""

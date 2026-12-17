@@ -13,6 +13,8 @@ from . import (  # noqa: F401 — side effect: registration in the registry
     kiwi,
     local_files,
     logs,
+    notion,
+    s3,
     web_pages,
     youtrack,
     youtrack_att,

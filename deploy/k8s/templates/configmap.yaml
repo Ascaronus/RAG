@@ -70,6 +70,27 @@ data:
   {{- with .Values.config.localMaxFileKb }}
   RAG_LOCAL_MAX_FILE_KB: {{ . | quote }}
   {{- end }}
+  {{- with .Values.config.notionPages }}
+  NOTION_PAGES: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.notionMaxBlocks }}
+  NOTION_MAX_BLOCKS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3Buckets }}
+  RAG_S3_BUCKETS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3EndpointUrl }}
+  RAG_S3_ENDPOINT_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3Region }}
+  RAG_S3_REGION: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3MaxFileKb }}
+  RAG_S3_MAX_FILE_KB: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3MaxObjects }}
+  RAG_S3_MAX_OBJECTS: {{ . | quote }}
+  {{- end }}
   {{- with .Values.config.vectorBackend }}
   RAG_VECTOR_BACKEND: {{ . | quote }}
   {{- end }}
