@@ -63,6 +63,8 @@
 | `confluence` | страницы Confluence | хост Confluence | id страницы |
 | `logs` | лог-файлы | `local` | путь файла |
 | `local` | файлы на хосте индексатора (kind `document`) | `local` | абсолютный путь файла |
+| `notion` | страницы Notion (kind `page`) | `notion` | id страницы (32-hex) |
+| `s3` | объекты бакетов S3/MinIO (kind `document`) | хост endpoint или `aws` | `s3://bucket/key` |
 | `web` | страницы белого списка URL | хост первого URL из списка | нормализованный URL страницы |
 
 Разделителей между источниками **нет**: один запрос смешивает код, тикеты и
