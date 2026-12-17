@@ -57,8 +57,9 @@ RAG/
 │   │   ├── history.py       # индексация истории: коммиты и ветки в ту же коллекцию
 │   │   ├── files.py         # чтение файлов и чанков
 │   │   ├── backfill.py      # одноразовый backfill kb-тегов (python -m rag.indexer.backfill)
-│   │   ├── sources/         # коннекторы: base, registry, gitops, gitlab, youtrack,
-│   │   │                    #   youtrack_att, jira, kiwi, confluence, logs, web_pages
+│   │   ├── sources/         # коннекторы: base, registry, gitops, gitlab, github,
+│   │   │                    #   youtrack, youtrack_att, jira, kiwi, confluence,
+│   │   │                    #   logs, local_files, notion, s3, web_pages
 │   │   └── extractors/      # извлечение текста: pdf, office, ocr (внешний эндпоинт)
 │   ├── mcp/                 # MCP-сервер (тонкий прокси к API, python -m rag.mcp)
 │   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
@@ -75,7 +76,7 @@ RAG/
 │       ├── resources.py     # лимиты CPU/RAM: диапазон, docker update, persistence
 │       ├── events_view.py   # представления журнала (search/recent/errors)
 │       └── tools.py         # генерация password_hash (python -m rag.web.tools <password>)
-├── tests/                   # pytest: 50 файлов тестов (см. «Тесты» ниже)
+├── tests/                   # pytest: 56 файлов тестов (см. «Тесты» ниже)
 ├── bench/                   # бенчмарки: bench_index.py, bench_search.py (режим --fake без стенда)
 ├── eval/                    # оценка качества retrieval: gs_eval.py, cmp_live.py, gs_diag.py
 │                            #   (golden set приватный, в git не коммитится; см. eval/README.md)
@@ -164,7 +165,7 @@ RAG_LIVE_BASE_URL=http://127.0.0.1:8080 pytest -m live
 | журнал событий и метрики | `test_events.py`, `test_metrics.py` |
 | свежесть индекса | `test_freshness_api.py`, `test_freshness_state.py` |
 | веб-панель | `test_web.py`, `test_web_overview.py`, `test_web_connection.py`, `test_web_resources.py` |
-| источники | `test_sources_ext.py`, `test_sources_youtrack.py` |
+| источники | `test_sources_ext.py`, `test_sources_youtrack.py`, `test_github.py`, `test_local_files.py`, `test_notion.py`, `test_s3.py` |
 | распределённая индексация | `test_distributed.py` |
 | изоляция по арендаторам | `test_tenant.py` (имена коллекций, fan-out, гейт ключей), `test_tenant_api.py` (слияние fan-out на границе API), `test_tenant_indexer.py` (маршрутизация write path по kb) |
 | квоты и лимиты | `test_quotas.py` (RPM на principal, токенов в сутки, кап точек) |
