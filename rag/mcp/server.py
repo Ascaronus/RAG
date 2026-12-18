@@ -115,7 +115,7 @@ def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
 
     query      — a natural-language query;
     repo       — exact repository name from list_repos (for trackers — their domain);
-    source     — git | github | gitlab | youtrack | jira | kiwi | confluence | logs | web | local | notion | s3;
+    source     — git | github | gitlab | youtrack | jira | kiwi | confluence | logs | web | local | notion | s3 | slack | gdrive;
     kb         - knowledge-base name (as configured via RAG_KB_MAP on the server);
                  empty = search across all knowledge bases;
     limit      — how many documents to return (Top-K, default 3);

@@ -65,6 +65,8 @@
 | `local` | файлы на хосте индексатора (kind `document`) | `local` | абсолютный путь файла |
 | `notion` | страницы Notion (kind `page`) | `notion` | id страницы (32-hex) |
 | `s3` | объекты бакетов S3/MinIO (kind `document`) | хост endpoint или `aws` | `s3://bucket/key` |
+| `slack` | сообщения каналов Slack (kind `message`) | `slack` | `channel:YYYY-MM-DD` (канал-день) |
+| `gdrive` | файлы Google Drive (kind `document`) | `drive` | id файла |
 | `web` | страницы белого списка URL | хост первого URL из списка | нормализованный URL страницы |
 
 Разделителей между источниками **нет**: один запрос смешивает код, тикеты и

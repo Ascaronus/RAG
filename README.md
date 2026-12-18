@@ -60,6 +60,8 @@ These are example queries, not preloaded content or generated answers. The resul
 | Local files | Text/code files and PDF/Office documents on the indexer host (enable with `RAG_LOCAL_PATHS`) |
 | Notion | Page content of explicitly configured Notion pages (enable with `NOTION_PAGES`) |
 | S3 / MinIO | Text/code objects and PDF/Office documents of configured buckets (enable with `RAG_S3_BUCKETS`) |
+| Slack | Messages of configured channels, one document per channel-day (enable with `SLACK_CHANNELS`) |
+| Google Drive | Files of configured Drive folders: Google-native files exported, regular files via the extractors layer (enable with `GDRIVE_FOLDERS`) |
 
 Only configured sources are indexed. You can add your own connector without rewriting the search engine. You can also group sources into separate knowledge bases and filter searches by project or knowledge base.
 

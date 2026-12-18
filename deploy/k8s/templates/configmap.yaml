@@ -91,6 +91,27 @@ data:
   {{- with .Values.config.s3MaxObjects }}
   RAG_S3_MAX_OBJECTS: {{ . | quote }}
   {{- end }}
+  {{- with .Values.config.slackChannels }}
+  SLACK_CHANNELS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.slackLookbackDays }}
+  SLACK_LOOKBACK_DAYS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.slackMaxMessages }}
+  SLACK_MAX_MESSAGES: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gdriveFolders }}
+  GDRIVE_FOLDERS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gdriveScopes }}
+  GDRIVE_SCOPES: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gdriveMaxFileKb }}
+  GDRIVE_MAX_FILE_KB: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gdriveMaxFiles }}
+  GDRIVE_MAX_FILES: {{ . | quote }}
+  {{- end }}
   {{- with .Values.config.vectorBackend }}
   RAG_VECTOR_BACKEND: {{ . | quote }}
   {{- end }}

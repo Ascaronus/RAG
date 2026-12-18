@@ -1653,3 +1653,64 @@ S3-совместимых хранилищ). Остаток P1 роадмапа:
   api/indexer/mcp/web (теги 0.8.3a2 и latest) в GHCR. CI PR #55: все 5 проверок
   зелёные (pytest + сборка четырёх docker-образов, включая слой boto3
   индексатора).
+
+## TB-66 (фаза 1, инкремент 3): коннекторы Slack и Google Drive (18 дек 2026)
+
+**Задача.** Завершение P1 роадмапа расширения источников: последние два
+коннектора из списка высокого приоритета — Slack (сообщения каналов) и
+Google Drive (файлы папок). С этого инкремента все семь P1-коннекторов
+реализованы.
+
+**Изменения:**
+
+- `rag/indexer/sources/slack.py` — коннектор `slack` (kind `message`):
+  `SLACK_BOT_TOKEN` (bot-токен; гейт; секрет — никогда не попадает в логи и
+  исключения), `SLACK_CHANNELS` (каналы через запятую: id, имя `#general`/
+  `general` или URL воркспейса; имена разрешаются одним вызовом
+  `conversations.list` за цикл, невалидные записи пропускаются с логом,
+  dedup), `SLACK_LOOKBACK_DAYS` (дефолт 30), `SLACK_MAX_MESSAGES` (дефолт
+  5000). Один документ на канал-день (UTC): история `conversations.history`
+  (oldest = now − lookback, cursor-пагинация) группируется по календарным
+  дням и рендерится строками `[дата время] user: текст`, обрезка с сохранением
+  хвоста (свежие сообщения важнее); сообщения без текста и с подтипами
+  пропускаются; ответы в тредах отдельно не индексируются (ограничение v1).
+  Модель ошибок как у notion: Slack возвращает HTTP 200 при `{ok: false}` —
+  маппинг кодов внутри вызова; невалидный токен/недостаточно scope — источник
+  лежит; канал не найден/бот не в канале/архив — детерминированный пропуск;
+  `ratelimited`/429 — повтор после Retry-After (до 3 попыток, cap 30 с);
+  временные ошибки блокируют prune в `documents()`.
+- `rag/indexer/sources/gdrive.py` — коннектор `gdrive` (kind `document`):
+  `GDRIVE_CREDENTIALS_FILE` (JSON-ключ service account; гейт; нечитаемый файл
+  — понятная ошибка «not created»), `GDRIVE_FOLDERS` (папки: id или URL
+  `drive.google.com/drive/folders/<id>`; гейт), `GDRIVE_SCOPES` (дефолт —
+  readonly), `GDRIVE_MAX_FILE_KB` (дефолт 2048; размер из листинга до
+  скачивания, чтение потока с капом), `GDRIVE_MAX_FILES` (дефолт 500).
+  Drive v3: листинг файлов папки (`'<folder>' in parents and trashed = false`,
+  pageToken-пагинация); Google-native экспортируются (Docs/Slides →
+  text/plain, Sheets → text/csv; forms/drawings/scripts — пропуск), обычные
+  файлы идут тем же ветвлением по расширениям и слоем экстракторов, что
+  `local_files`/`s3`; shortcut-файлы пропускаются (v1). Аутентификация —
+  `ServiceAccountTokenProvider` (ленивое создание credentials, refresh при
+  истечении); HTTP — stdlib urllib. Ошибки листинга папки блокируют prune;
+  ошибки скачивания — мягкий пропуск; из тела ошибки 403 извлекаются только
+  reason-строки из белого списка (квота, доступ). `google-auth` — ленивый
+  импорт в factory: без библиотеки источник не создаётся, цикл продолжается.
+- `docker/indexer-gdrive-requirements.txt` — отдельный слой зависимостей
+  (`google-auth==2.63.7`) + слой в `docker/indexer.Dockerfile` (по паттерну
+  boto3-слоя). `requests` (нужен `google.auth.transport.requests`) приходит
+  транзитивно через fastembed в базовом слое.
+- Регистрация в `rag/indexer/sources/__init__.py`; перечень источников в
+  docstring `search_code` (`rag/mcp/server.py`) дополнен.
+- `.env.example` — секции обоих коннекторов; k8s-чарт (configmap/secret/
+  values) — опциональные блоки `SLACK_CHANNELS`/`SLACK_LOOKBACK_DAYS`/
+  `SLACK_MAX_MESSAGES`/`SLACK_BOT_TOKEN`/`GDRIVE_FOLDERS`/`GDRIVE_SCOPES`/
+  `GDRIVE_MAX_FILE_KB`/`GDRIVE_MAX_FILES` по паттерну s3/notion.
+- Документация: SOURCES.md, CONFIGURATION.md, AGENTS.md, MCP.md, API.md,
+  CONNECTORS.md, README.md/README.ru.md, TESTING.md, DEVELOPMENT.md
+  (актуализировано число файлов тестов).
+- Тесты: `tests/test_slack.py` (58 тестов), `tests/test_gdrive.py` (47
+  тестов) — без сети: scripted-подклассы и моки urlopen (паттерн
+  test_github.py), фейковый token_provider, фейковые модули google-auth
+  через sys.modules.
+- Бамп версии 0.8.3a2 -> 0.8.3a3 (VERSION, `__version__`, appVersion чарта;
+  `tests/test_version.py` зелёный).
