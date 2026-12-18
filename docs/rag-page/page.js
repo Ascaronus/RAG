@@ -2,13 +2,29 @@
 const root = document.documentElement;
 const $ = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
-const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
 const save = (key,value) => { try { localStorage.setItem(key,value); } catch {} };
-const query = new URL(location.href).searchParams.get('lang');
-const preferred = query || read('rag-lang');
-let lang = Object.hasOwn(languages, preferred) ? preferred : 'en';
+// A language URL has stable content regardless of browser settings or earlier visits.
+const assets = new URL('.', document.currentScript.src);
+const requested = new URL(location.href);
+const language = requested.searchParams.get('lang');
+const selected = all('#choices a').find(link => link.lang === language);
+const embedded = $('#ui-strings').textContent;
+let lang = root.lang;
+let words;
+if (embedded) {
+  // A Pages build includes the translated HTML and the active UI strings.
+  words = JSON.parse(embedded);
+  if (language !== null) {
+    const target = new URL(selected?.href || location.href);
+    requested.searchParams.delete('lang');
+    target.search = requested.search;
+    target.hash = requested.hash;
+    if (target.pathname !== location.pathname) location.replace(target);
+    else history.replaceState(null, '', target);
+  }
+}
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-let paused = reduced.matches || Boolean(navigator.connection?.saveData), stage = 0, mode = 0, copying;
+let paused = reduced.matches || Boolean(navigator.connection?.saveData), stage = 0, mode = 0;
 const stageNames = ['connectText','indexText','searchText','retrieveText'];
 const choices = $('#choices'), nav = $('#navigation');
 const scripts = [
@@ -25,37 +41,20 @@ unset RAG_KEY`
 function showStep(index) {
   stage = index;
   all('#steps button').forEach((b,i) => b.setAttribute('aria-pressed',String(i === stage)));
-  $('#explain').textContent = languages[lang][stageNames[stage]];
+  $('#explain').textContent = words[stageNames[stage]];
   $('#example').hidden = stage !== 2;
-  $('#example').textContent = '“' + languages[lang].example + '”';
+  $('#example').textContent = '“' + words.example + '”';
 }
 function showMode(index) {
   mode = index;
   all('#modes button').forEach((b,i) => b.setAttribute('aria-pressed', String(i === mode)));
   $('#start-code').textContent = scripts[mode];
-  $('#copy').textContent = languages[lang].copy;
+  $('#copy').textContent = words.copy;
 }
 function updateMotion() {
   root.classList.toggle('still',paused);
   $('#motion').classList.toggle('paused',paused);
-  $('#motion').setAttribute('aria-label',languages[lang][paused?'play':'pause']);
-}
-function translate() {
-  const words = languages[lang];
-  root.lang = lang;
-  root.dir = lang === 'ar' ? 'rtl' : 'ltr';
-  document.title = 'RAG · ' + words.title + ' ' + words.accent;
-  $('meta[name="description"]').content = words.lead;
-  all('[data-t]').forEach(el => { el.textContent = words[el.dataset.t]; });
-  all('[data-label]').forEach(el => el.setAttribute('aria-label',words[el.dataset.label]));
-  $('#language span').textContent = lang.toUpperCase();
-  $('#language').setAttribute('aria-label',words.language+' · '+words.name);
-  all('#choices button').forEach(b => b.setAttribute('aria-pressed',String(b.lang === lang)));
-  $('#privacy').href = 'https://github.com/Ascaronus/RAG/blob/main/PRIVACY'+(lang==='ru'?'.ru':'')+'.md';
-  if (lang === 'en') $('[data-t=title]').textContent = words.title.replace('for all your','for\u00a0all\u00a0your');
-  showStep(stage);
-  showMode(mode);
-  updateMotion();
+  $('#motion').setAttribute('aria-label',words[paused?'play':'pause']);
 }
 function closeMenus() {
   choices.hidden = true;
@@ -63,30 +62,18 @@ function closeMenus() {
   $('#language').setAttribute('aria-expanded','false');
   $('#menu').setAttribute('aria-expanded','false');
 }
-for (const [code,words] of Object.entries(languages)) {
-  const button = document.createElement('button');
-  button.textContent = words.name;
-  button.lang = code;
-  button.dir = 'auto';
-  button.onclick = () => {
-    lang = code;
-    save('rag-lang',lang);
-    const url = new URL(location.href);
-    url.searchParams.set('lang',lang);
-    try { history.replaceState(null,'',url); } catch {}
-    closeMenus();
-    translate();
-    $('#language').focus({preventScroll:true});
-  };
-  choices.append(button);
+function linkToSection() {
+  all('#choices a').forEach(link => { link.hash = location.hash; });
 }
+linkToSection();
+window.addEventListener('hashchange',linkToSection);
 $('#language').onclick = () => {
   const open = choices.hidden;
   closeMenus();
   if (open) {
     choices.hidden = false;
     $('#language').setAttribute('aria-expanded','true');
-    $('#choices [aria-pressed=true]').focus({preventScroll:true});
+    $('#choices [aria-current=page]').focus({preventScroll:true});
   }
 };
 $('#menu').onclick = () => {
@@ -109,20 +96,25 @@ document.addEventListener('keydown', e => {
 document.addEventListener('focusin', e => {if (!e.target.closest('header')) closeMenus();});
 all('#steps button').forEach((b,i) => b.onclick = () => showStep(i));
 all('#modes button').forEach((b,i) => b.onclick = () => showMode(i));
-$('#copy').onclick = async () => {
-  let ok = false;
-  try { await navigator.clipboard.writeText(scripts[mode]); ok = true; }
-  catch {
-    const selection = getSelection();
-    selection.selectAllChildren($('#start-code'));
-    try { ok = document.execCommand('copy'); } catch {}
-    if (ok) selection.removeAllRanges();
-  }
-  clearTimeout(copying);
-  $('#copy').textContent = ok ? languages[lang].copied : 'Ctrl / ⌘ + C';
-  copying = setTimeout(() => { $('#copy').textContent = languages[lang].copy; },1700);
-};
-const dialog = $('dialog');
+function bindCopy(button,code) {
+  let timer;
+  button.onclick = async () => {
+    let ok = false;
+    try { await navigator.clipboard.writeText(code.textContent); ok = true; }
+    catch {
+      const selection = getSelection();
+      selection.selectAllChildren(code);
+      try { ok = document.execCommand('copy'); } catch {}
+      if (ok) selection.removeAllRanges();
+    }
+    clearTimeout(timer);
+    button.textContent = ok ? words.copied : 'Ctrl / ⌘ + C';
+    timer = setTimeout(() => { button.textContent = words.copy; },1700);
+  };
+}
+bindCopy($('#copy'),$('#start-code'));
+bindCopy($('#sample-copy'),$('#sample'));
+const dialog = $('#walkthrough');
 const policy = $('#policy');
 const article = $('#policy article');
 let policyLoad;
@@ -135,7 +127,7 @@ async function openPolicy() {
   article.lang = locale;
   article.replaceChildren();
   try {
-    policyLoad ??= fetch('./rag-page/privacy.json').then(r=>r.json());
+    policyLoad ??= fetch(new URL('privacy.json',assets)).then(r=>r.json());
     const rows = await policyLoad;
     for (const row of rows) {
       const el = document.createElement(row.tag);
@@ -147,16 +139,53 @@ async function openPolicy() {
 $('#privacy').onclick = e => { e.preventDefault(); openPolicy(); };
 $('#policy button').onclick = () => policy.close();
 policy.addEventListener('close',schedule);
-if (location.hash === '#privacy') requestAnimationFrame(openPolicy);
+
 window.addEventListener('hashchange',()=>{ if (location.hash === '#privacy') openPolicy(); });
+// Replayable example only. Never contact a visitor's local MCP endpoint.
+const examples = [
+  { key: 'RAG_POLL_SECONDS', value: '300', line: 61 },
+  { key: 'RAG_REPOS', value: 'example-org/example-repo:main,example-org/another-repo:main', line: 60 }
+];
+let step = 0, param = 0;
+function showDemo(n) {
+  step = n;
+  const item = examples[param];
+  dialog.dataset.step = String(n);
+  $('#demo-text').textContent = [words.demoConnect,words.demoSearch,words.demoResult][n];
+  $('#parameters').hidden = n !== 1;
+  all('#parameters button').forEach((button,i) => button.setAttribute('aria-pressed',String(i === param)));
+  all('#demo-steps button').forEach((button,i) => button.setAttribute('aria-pressed',String(i === n)));
+  $('#filename').textContent = ['opencode.json','MCP · search_code','Ascaronus/RAG · .env.example'][n];
+  $('#sample').textContent = [
+    JSON.stringify(JSON.parse(scripts[2])),
+    'search_code(query="' + item.key + '", limit=1)',
+    item.key + '=' + item.value
+  ][n];
+  $('#sample-copy').textContent = words.copy;
+  const source = $('#demo-source');
+  source.textContent = n === 2 ? '.env.example ↗' : 'MCP.md ↗';
+  source.href = 'https://github.com/Ascaronus/RAG/blob/' + (n === 2 ?
+    '740645f3186786828bb8830c611cd50b4fbeeb34/.env.example#L' + item.line : 'main/docs/MCP.md');
+  $('#advance').textContent = n === 2 ? words.restart : words.next;
+  $('#mini-core').innerHTML = sculpture(.66 + .36*n,.35,n === 1 ? .8 : .15,0,root.dataset.theme==='light')
+    .replaceAll('id="','id="demo-').replaceAll('url(#','url(#demo-');
+}
+all('#demo-steps button').forEach((button,i) => button.onclick = () => showDemo(i));
+all('#parameters button').forEach((button,i) => button.onclick = () => {param = i; showDemo(1);});
+$('#advance').onclick = () => showDemo((step + 1) % 3);
 $('#demo').onclick = () => {
-  $('dialog img').src = './rag-page/walkthrough.gif';
+  param = 0;
+  showDemo(0);
   dialog.showModal();
+  dialog.scrollTop = 0;
   schedule();
 };
 $('#close').onclick = () => dialog.close();
-dialog.addEventListener('click', e => {if (e.target === dialog) dialog.close();});
-dialog.addEventListener('close', () => { $('dialog img').removeAttribute('src'); schedule(); });
+dialog.addEventListener('click',e => {
+  const box = dialog.getBoundingClientRect();
+  if (e.target === dialog && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) dialog.close();
+});
+dialog.addEventListener('close',schedule);
 
 // Reuse the product site's projected plates. Only the SVG drawing changes on a frame.
 const model = $('#model'), scene = $('.scene');
@@ -229,6 +258,36 @@ all('.node').forEach((node,i) => {
     all('#sources bdi, #sources span[data-t=other]').forEach((el,j)=>el.classList.toggle('selected',j===(i<6?i:8)));
   };
 });
-translate();
-paint();
-schedule();
+// When docs/ is served directly, use the same JSON files without a build.
+async function loadSourceLocale() {
+  const code = selected?.lang || 'en';
+  const response = await fetch(new URL('locales/'+code+'.json',assets));
+  if (!response.ok) throw new Error('Missing locale: '+code);
+  words = await response.json();
+  lang = root.lang = code;
+  root.dir = code === 'ar' ? 'rtl' : 'ltr';
+  document.title = words.seo;
+  $('meta[name="description"]').content = words.lead;
+  all('[data-t]').forEach(el => { el.textContent = words[el.dataset.t]; });
+  all('[data-label]').forEach(el => el.setAttribute('aria-label',words[el.dataset.label]));
+  $('#language span').textContent = code.toUpperCase();
+  $('#language').setAttribute('aria-label',words.language+' · '+words.name);
+  if (selected) {
+    $('#choices [aria-current]').removeAttribute('aria-current');
+    selected.setAttribute('aria-current','page');
+  }
+  if (code === 'ru') $('#privacy').href = $('#privacy').href.replace('PRIVACY.md','PRIVACY.ru.md');
+  if (code === 'en') $('[data-t=title]').textContent = words.title.replace('for all your','for\u00a0all\u00a0your');
+  showStep(stage);
+}
+function startPage() {
+  updateMotion();
+  if (location.hash === '#privacy') requestAnimationFrame(openPolicy);
+  paint();
+  schedule();
+}
+if (embedded) startPage();
+else loadSourceLocale().then(startPage).catch(error => {
+  console.error(error);
+  if (selected && selected.lang !== 'en') location.replace('./'+location.hash);
+});

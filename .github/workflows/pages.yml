@@ -1,0 +1,65 @@
+name: RAG Pages
+
+on:
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'scripts/build-pages.cjs'
+      - '.github/workflows/pages.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'scripts/build-pages.cjs'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify all translations and render the landing page
+        run: node scripts/build-pages.cjs
+      - name: Stage the documentation and the rendered landing page
+        run: |
+          cp -R docs build/source
+          cp -R build/pages/. build/source/
+      - name: Keep existing documentation routes
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./build/source
+          destination: ./_site
+      - uses: actions/upload-pages-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
