@@ -50,7 +50,14 @@ const languages = {
     "files": "Files",
     "logs": "Logs",
     "web": "Web pages",
-    "example": "Where is the password reset token checked?"
+    "example": "Where is the password reset token checked?",
+    "seo": "RAG – Self-hosted search for code, docs and AI agents",
+    "demoConnect": "Connect OpenCode to your local RAG server over MCP.",
+    "demoSearch": "Choose a setting. OpenCode sends a search request to the index.",
+    "demoResult": "RAG returns the matching line and a link to the original file.",
+    "interactive": "Interactive example",
+    "next": "Next",
+    "restart": "Restart"
   },
   "zh-CN": {
     "name": "简体中文",
@@ -103,7 +110,14 @@ const languages = {
     "files": "文件",
     "logs": "日志",
     "web": "网页",
-    "example": "在哪里验证密码重置令牌？"
+    "example": "在哪里验证密码重置令牌？",
+    "seo": "RAG – 面向代码、文档和 AI 智能体的自托管搜索",
+    "demoConnect": "通过 MCP 将 OpenCode 连接到本地 RAG 服务器。",
+    "demoSearch": "选择一个配置项。OpenCode 会向索引发送搜索请求。",
+    "demoResult": "RAG 返回匹配的行和原始文件链接。",
+    "interactive": "互动示例",
+    "next": "下一步",
+    "restart": "重新开始"
   },
   "zh-TW": {
     "name": "繁體中文",
@@ -156,7 +170,14 @@ const languages = {
     "files": "檔案",
     "logs": "日誌",
     "web": "網頁",
-    "example": "在哪裡驗證密碼重設權杖？"
+    "example": "在哪裡驗證密碼重設權杖？",
+    "seo": "RAG – 程式碼、文件與 AI 代理的自架搜尋引擎",
+    "demoConnect": "透過 MCP 將 OpenCode 連接到本機 RAG 伺服器。",
+    "demoSearch": "選擇一項設定。OpenCode 會向索引送出搜尋請求。",
+    "demoResult": "RAG 會傳回符合的文字行和原始檔案連結。",
+    "interactive": "互動範例",
+    "next": "下一步",
+    "restart": "重新開始"
   },
   "es": {
     "name": "Español",
@@ -209,7 +230,14 @@ const languages = {
     "files": "Archivos",
     "logs": "Registros",
     "web": "Web",
-    "example": "¿Dónde se valida el token de restablecimiento de contraseña?"
+    "example": "¿Dónde se valida el token de restablecimiento de contraseña?",
+    "seo": "RAG – Búsqueda autoalojada para código, documentos y agentes de IA",
+    "demoConnect": "Conecta OpenCode a tu servidor RAG local mediante MCP.",
+    "demoSearch": "Elige un parámetro. OpenCode envía una consulta al índice.",
+    "demoResult": "RAG devuelve la línea coincidente y un enlace al archivo original.",
+    "interactive": "Ejemplo interactivo",
+    "next": "Siguiente",
+    "restart": "Reiniciar"
   },
   "ru": {
     "name": "Русский",
@@ -262,7 +290,14 @@ const languages = {
     "files": "Файлы",
     "logs": "Логи",
     "web": "Веб-страницы",
-    "example": "Где проверяется токен сброса пароля?"
+    "example": "Где проверяется токен сброса пароля?",
+    "seo": "RAG — поиск по коду и документам на своём сервере для команд и ИИ-агентов",
+    "demoConnect": "Подключите OpenCode к локальному серверу RAG через MCP.",
+    "demoSearch": "Выберите параметр. OpenCode отправит поисковый запрос по индексу.",
+    "demoResult": "RAG вернёт найденную строку и ссылку на исходный файл.",
+    "interactive": "Интерактивный пример",
+    "next": "Далее",
+    "restart": "Сначала"
   },
   "de": {
     "name": "Deutsch",
@@ -315,7 +350,14 @@ const languages = {
     "files": "Dateien",
     "logs": "Logs",
     "web": "Webseiten",
-    "example": "Wo wird das Token zum Zurücksetzen des Passworts geprüft?"
+    "example": "Wo wird das Token zum Zurücksetzen des Passworts geprüft?",
+    "seo": "RAG – Selbst gehostete Suche für Code, Dokumente und KI-Agenten",
+    "demoConnect": "Verbinden Sie OpenCode über MCP mit Ihrem lokalen RAG-Server.",
+    "demoSearch": "Wählen Sie einen Parameter. OpenCode sendet eine Suchanfrage an den Index.",
+    "demoResult": "RAG liefert die passende Zeile und einen Link zur Quelldatei.",
+    "interactive": "Interaktives Beispiel",
+    "next": "Weiter",
+    "restart": "Neustart"
   },
   "fr": {
     "name": "Français",
@@ -368,7 +410,14 @@ const languages = {
     "files": "Fichiers",
     "logs": "Journaux",
     "web": "Pages web",
-    "example": "Où le jeton de réinitialisation du mot de passe est-il vérifié ?"
+    "example": "Où le jeton de réinitialisation du mot de passe est-il vérifié ?",
+    "seo": "RAG – Recherche autohébergée pour le code, les documents et les agents IA",
+    "demoConnect": "Connectez OpenCode à votre serveur RAG local via MCP.",
+    "demoSearch": "Choisissez un paramètre. OpenCode interroge l’index.",
+    "demoResult": "RAG renvoie la ligne correspondante et un lien vers le fichier source.",
+    "interactive": "Exemple interactif",
+    "next": "Suivant",
+    "restart": "Recommencer"
   },
   "ja": {
     "name": "日本語",
@@ -421,7 +470,14 @@ const languages = {
     "files": "ファイル",
     "logs": "ログ",
     "web": "ウェブ",
-    "example": "パスワード再設定用のトークンはどこで検証されますか？"
+    "example": "パスワード再設定用のトークンはどこで検証されますか？",
+    "seo": "RAG – コード・文書・AI エージェント向けのセルフホスト検索",
+    "demoConnect": "MCP 経由で OpenCode をローカルの RAG サーバーに接続します。",
+    "demoSearch": "設定項目を選択すると、OpenCode がインデックスに検索を依頼します。",
+    "demoResult": "RAG は一致する行と元ファイルへのリンクを返します。",
+    "interactive": "操作例",
+    "next": "次へ",
+    "restart": "最初から"
   },
   "pt-BR": {
     "name": "Português (Brasil)",
@@ -474,7 +530,14 @@ const languages = {
     "files": "Arquivos",
     "logs": "Logs",
     "web": "Web",
-    "example": "Onde o token de redefinição de senha é validado?"
+    "example": "Onde o token de redefinição de senha é validado?",
+    "seo": "RAG – Busca em servidor próprio para código, documentos e agentes de IA",
+    "demoConnect": "Conecte o OpenCode ao seu servidor RAG local via MCP.",
+    "demoSearch": "Escolha um parâmetro. O OpenCode envia uma consulta ao índice.",
+    "demoResult": "O RAG retorna a linha encontrada e um link para o arquivo original.",
+    "interactive": "Exemplo interativo",
+    "next": "Avançar",
+    "restart": "Reiniciar"
   },
   "ko": {
     "name": "한국어",
@@ -527,7 +590,14 @@ const languages = {
     "files": "파일",
     "logs": "로그",
     "web": "웹",
-    "example": "비밀번호 재설정 토큰은 어디에서 검증하나요?"
+    "example": "비밀번호 재설정 토큰은 어디에서 검증하나요?",
+    "seo": "RAG – 코드, 문서, AI 에이전트를 위한 자체 호스팅 검색",
+    "demoConnect": "MCP를 통해 OpenCode를 로컬 RAG 서버에 연결하세요.",
+    "demoSearch": "설정 항목을 선택하세요. OpenCode가 색인에 검색을 요청합니다.",
+    "demoResult": "RAG가 일치하는 줄과 원본 파일 링크를 반환합니다.",
+    "interactive": "대화형 예제",
+    "next": "다음",
+    "restart": "다시 시작"
   },
   "it": {
     "name": "Italiano",
@@ -580,7 +650,14 @@ const languages = {
     "files": "File",
     "logs": "Log",
     "web": "Web",
-    "example": "Dove viene verificato il token per reimpostare la password?"
+    "example": "Dove viene verificato il token per reimpostare la password?",
+    "seo": "RAG – Ricerca su server privato per codice, documenti e agenti IA",
+    "demoConnect": "Connetti OpenCode al server RAG locale tramite MCP.",
+    "demoSearch": "Scegli un parametro. OpenCode invia una richiesta di ricerca all’indice.",
+    "demoResult": "RAG restituisce la riga trovata e un link al file originale.",
+    "interactive": "Esempio interattivo",
+    "next": "Avanti",
+    "restart": "Ricomincia"
   },
   "tr": {
     "name": "Türkçe",
@@ -633,7 +710,14 @@ const languages = {
     "files": "Dosyalar",
     "logs": "Günlükler",
     "web": "Web",
-    "example": "Parola sıfırlama belirteci nerede doğrulanıyor?"
+    "example": "Parola sıfırlama belirteci nerede doğrulanıyor?",
+    "seo": "RAG – Kod, belge ve yapay zekâ ajanları için kendi sunucunuzda arama",
+    "demoConnect": "OpenCode’u MCP üzerinden yerel RAG sunucunuza bağlayın.",
+    "demoSearch": "Bir ayar seçin. OpenCode dizine bir arama isteği gönderir.",
+    "demoResult": "RAG eşleşen satırı ve orijinal dosyanın bağlantısını döndürür.",
+    "interactive": "Etkileşimli örnek",
+    "next": "İleri",
+    "restart": "Baştan başla"
   },
   "pl": {
     "name": "Polski",
@@ -686,7 +770,14 @@ const languages = {
     "files": "Pliki",
     "logs": "Logi",
     "web": "WWW",
-    "example": "Gdzie jest sprawdzany token resetowania hasła?"
+    "example": "Gdzie jest sprawdzany token resetowania hasła?",
+    "seo": "RAG – Wyszukiwanie kodu i dokumentów na własnym serwerze dla agentów AI",
+    "demoConnect": "Połącz OpenCode z lokalnym serwerem RAG przez MCP.",
+    "demoSearch": "Wybierz parametr. OpenCode wyśle zapytanie do indeksu.",
+    "demoResult": "RAG zwraca pasujący wiersz i link do pliku źródłowego.",
+    "interactive": "Przykład interaktywny",
+    "next": "Dalej",
+    "restart": "Od początku"
   },
   "uk": {
     "name": "Українська",
@@ -739,7 +830,14 @@ const languages = {
     "files": "Файли",
     "logs": "Логи",
     "web": "Вебсторінки",
-    "example": "Де перевіряється токен скидання пароля?"
+    "example": "Де перевіряється токен скидання пароля?",
+    "seo": "RAG — пошук у коді й документах на власному сервері для ШІ-агентів",
+    "demoConnect": "Підключіть OpenCode до локального сервера RAG через MCP.",
+    "demoSearch": "Виберіть параметр. OpenCode надішле пошуковий запит до індексу.",
+    "demoResult": "RAG поверне знайдений рядок і посилання на оригінальний файл.",
+    "interactive": "Інтерактивний приклад",
+    "next": "Далі",
+    "restart": "Спочатку"
   },
   "ar": {
     "name": "العربية",
@@ -792,6 +890,13 @@ const languages = {
     "files": "ملفات",
     "logs": "سجلات",
     "web": "الويب",
-    "example": "أين يتم التحقق من رمز إعادة تعيين كلمة المرور؟"
+    "example": "أين يتم التحقق من رمز إعادة تعيين كلمة المرور؟",
+    "seo": "RAG – بحث مستضاف ذاتيًا في الشيفرة والوثائق لوكلاء الذكاء الاصطناعي",
+    "demoConnect": "اربط OpenCode بخادم RAG المحلي عبر MCP.",
+    "demoSearch": "اختر إعدادًا ليرسل OpenCode طلب بحث إلى الفهرس.",
+    "demoResult": "يعيد RAG السطر المطابق ورابط الملف الأصلي.",
+    "interactive": "مثال تفاعلي",
+    "next": "التالي",
+    "restart": "إعادة البدء"
   }
 };

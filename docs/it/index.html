@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="it" data-theme="dark" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- SEO -->
+<title>RAG – Ricerca su server privato per codice, documenti e agenti IA</title>
+<meta name="description" content="RAG cerca tra codice, documenti, ticket e test sul tuo server. Apri la fonte o condividi i passaggi pertinenti con il tuo assistente IA.">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<link rel="canonical" href="https://ascaronus.github.io/RAG/it/">
+<link rel="alternate" hreflang="en" href="https://ascaronus.github.io/RAG/">
+<link rel="alternate" hreflang="zh-CN" href="https://ascaronus.github.io/RAG/zh-CN/">
+<link rel="alternate" hreflang="zh-TW" href="https://ascaronus.github.io/RAG/zh-TW/">
+<link rel="alternate" hreflang="es" href="https://ascaronus.github.io/RAG/es/">
+<link rel="alternate" hreflang="ru" href="https://ascaronus.github.io/RAG/ru/">
+<link rel="alternate" hreflang="de" href="https://ascaronus.github.io/RAG/de/">
+<link rel="alternate" hreflang="fr" href="https://ascaronus.github.io/RAG/fr/">
+<link rel="alternate" hreflang="ja" href="https://ascaronus.github.io/RAG/ja/">
+<link rel="alternate" hreflang="pt-BR" href="https://ascaronus.github.io/RAG/pt-BR/">
+<link rel="alternate" hreflang="ko" href="https://ascaronus.github.io/RAG/ko/">
+<link rel="alternate" hreflang="it" href="https://ascaronus.github.io/RAG/it/">
+<link rel="alternate" hreflang="tr" href="https://ascaronus.github.io/RAG/tr/">
+<link rel="alternate" hreflang="pl" href="https://ascaronus.github.io/RAG/pl/">
+<link rel="alternate" hreflang="uk" href="https://ascaronus.github.io/RAG/uk/">
+<link rel="alternate" hreflang="ar" href="https://ascaronus.github.io/RAG/ar/">
+<link rel="alternate" hreflang="x-default" href="https://ascaronus.github.io/RAG/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ascaronus RAG">
+<meta property="og:locale" content="it_IT">
+<meta property="og:url" content="https://ascaronus.github.io/RAG/it/">
+<meta property="og:title" content="RAG – Ricerca su server privato per codice, documenti e agenti IA">
+<meta property="og:description" content="RAG cerca tra codice, documenti, ticket e test sul tuo server. Apri la fonte o condividi i passaggi pertinenti con il tuo assistente IA.">
+<meta property="og:image" content="https://ascaronus.github.io/RAG/rag-page/social.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="RAG – Ricerca su server privato per codice, documenti e agenti IA">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="RAG – Ricerca su server privato per codice, documenti e agenti IA">
+<meta name="twitter:description" content="RAG cerca tra codice, documenti, ticket e test sul tuo server. Apri la fonte o condividi i passaggi pertinenti con il tuo assistente IA.">
+<meta name="twitter:image" content="https://ascaronus.github.io/RAG/rag-page/social.png">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebPage","name":"RAG – Ricerca su server privato per codice, documenti e agenti IA","url":"https://ascaronus.github.io/RAG/it/","inLanguage":"it","description":"RAG cerca tra codice, documenti, ticket e test sul tuo server. Apri la fonte o condividi i passaggi pertinenti con il tuo assistente IA.","mainEntity":{"@type":"SoftwareSourceCode","name":"Ascaronus RAG","codeRepository":"https://github.com/Ascaronus/RAG","license":"https://www.apache.org/licenses/LICENSE-2.0","programmingLanguage":"Python","description":"RAG cerca tra codice, documenti, ticket e test sul tuo server. Apri la fonte o condividi i passaggi pertinenti con il tuo assistente IA.","url":"https://github.com/Ascaronus/RAG"}}</script>
+<!-- /SEO -->
+<link rel="icon" href="../rag-page/favicon.svg">
+<link rel="preload" as="font" type="font/woff" crossorigin href="../rag-page/Inter_400Regular.woff">
+<link rel="stylesheet" href="../rag-page/style.css">
+<script>try{if(localStorage.getItem('rag-theme')==='light')document.documentElement.dataset.theme='light'}catch{}</script>
+<script defer src="../rag-page/languages.js"></script>
+<script defer src="../rag-page/scene.js"></script>
+<script defer src="../rag-page/page.js"></script>
+</head>
+<body>
+<header class="glass">
+<a class="brand" href="#main" dir="ltr"><svg aria-hidden="true" width="38" height="38" xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 44 44"><path d="M 1 7 L 9 1 V 4 L 4 8 V 35 H 1 Z" fill="var(--note)"/><path d="M 5.7 8 L 14 1 V 3.5 H 21 C 27.2 3.5 31.5 8.1 31.5 14 C 31.5 17.6 29.8 20.7 27.1 22.8 L 23.15 18.85 C 24.1 17.6 24.65 16.1 24.65 14.5 C 24.65 10.45 21.45 7.25 17.5 7.25 C 13.55 7.25 10.35 10.45 10.35 14.5 C 10.35 18.55 13.55 21.75 17.5 21.75 C 18.9 21.75 20.25 21.35 21.35 20.6 L 35 35 H 25.1 L 15.9 25 H 11.4 V 35 H 5.7 Z" fill="var(--fg)"/></svg> RAG</a>
+<nav id="navigation"><a href="#features"><span data-t="features">Funzionalità</span></a><a href="#architecture"><span data-t="how">Come funziona</span></a><a href="#technologies"><span data-t="tech">Tecnologie</span></a><a href="#integrations"><span data-t="integrations">Integrazioni</span></a><a href="https://github.com/Ascaronus/RAG/blob/main/docs/README.md"><span data-t="docs">Documentazione</span></a></nav>
+<div class="tools">
+<div id="picker"><button id="language" data-label="language" aria-label="Lingua · Italiano" aria-controls="choices" aria-expanded="false"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/></svg><span dir="ltr">IT</span><svg class="chevron" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 5.75 8 10.25l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="choices" class="glass" hidden><!-- locales -->
+<a lang="en" hreflang="en" dir="auto" href="../">English</a>
+<a lang="zh-CN" hreflang="zh-CN" dir="auto" href="../zh-CN/">简体中文</a>
+<a lang="zh-TW" hreflang="zh-TW" dir="auto" href="../zh-TW/">繁體中文</a>
+<a lang="es" hreflang="es" dir="auto" href="../es/">Español</a>
+<a lang="ru" hreflang="ru" dir="auto" href="../ru/">Русский</a>
+<a lang="de" hreflang="de" dir="auto" href="../de/">Deutsch</a>
+<a lang="fr" hreflang="fr" dir="auto" href="../fr/">Français</a>
+<a lang="ja" hreflang="ja" dir="auto" href="../ja/">日本語</a>
+<a lang="pt-BR" hreflang="pt-BR" dir="auto" href="../pt-BR/">Português (Brasil)</a>
+<a lang="ko" hreflang="ko" dir="auto" href="../ko/">한국어</a>
+<a lang="it" hreflang="it" dir="auto" href="../it/" aria-current="page">Italiano</a>
+<a lang="tr" hreflang="tr" dir="auto" href="../tr/">Türkçe</a>
+<a lang="pl" hreflang="pl" dir="auto" href="../pl/">Polski</a>
+<a lang="uk" hreflang="uk" dir="auto" href="../uk/">Українська</a>
+<a lang="ar" hreflang="ar" dir="auto" href="../ar/">العربية</a>
+<!-- /locales --></div></div>
+<button id="theme" class="icon" data-label="theme" aria-label="Cambia tema"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></svg></button><a class="primary pill" href="#start"><span data-t="quick">Avvio rapido</span></a>
+<button id="menu" class="icon" aria-controls="navigation" aria-expanded="false" data-label="menu" aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8h20M2 16h20"/></svg></button>
+</div></header>
+<main id="main">
+<section class="hero">
+<div class="copy">
+<div class="eyebrow"><span data-t="kicker">Infrastruttura di ricerca indipendente per agenti IA</span></div>
+<h1><span data-t="title">Un motore di ricerca per tutte le conoscenze</span> <em><span data-t="accent">del tuo progetto.</span></em></h1>
+<p><span data-t="lead">RAG cerca tra codice, documenti, ticket e test sul tuo server. Apri la fonte o condividi i passaggi pertinenti con il tuo assistente IA.</span></p>
+<strong><span data-t="motto">I tuoi dati. Il tuo server. Scegli tu l’IA.</span></strong>
+<div class="actions"><a class="pill primary" href="#start"><span data-t="quick">Avvio rapido</span><span aria-hidden="true">→</span></a>
+<a class="pill glass" href="https://github.com/Ascaronus/RAG"><svg aria-hidden="true" viewBox="0 0 16 16" width="19" height="19" fill="currentColor"><path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.49c-2.23.48-2.7-.95-2.7-.95-.37-.92-.9-1.17-.9-1.17-.72-.49.06-.48.06-.48.8.06 1.23.83 1.23.83.71 1.22 1.87.87 2.32.67.07-.52.28-.87.51-1.07C4.76 11.35 2.9 10.66 2.9 7.6c0-.87.31-1.6.82-2.16-.08-.2-.35-1.02.08-2.13 0 0 .67-.21 2.2.82a7.7 7.7 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.43 1.11.16 1.93.08 2.13.51.56.82 1.29.82 2.16 0 3.07-1.87 3.74-3.65 3.94.29.25.55.74.55 1.5v2.17c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>GitHub</a>
+<button id="demo" class="glass pill" aria-haspopup="dialog" aria-controls="walkthrough"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4v16l13-8Z"/></svg><span data-t="demo">Demo MCP</span></button></div></div>
+<div class="scene" dir="ltr" data-label="sources" role="group" aria-label="Fonti di dati">
+<svg id="model" viewBox="0 0 640 600" aria-hidden="true"></svg>
+<a class="node glass" data-node="0" style="left:19.84%;top:14.50%" href="#integrations">GitHub</a>
+<a class="node glass" data-node="1" style="left:47.81%;top:6.50%" href="#integrations">GitLab</a>
+<a class="node glass" data-node="2" style="left:79.06%;top:14.50%" href="#integrations">Jira</a>
+<a class="node glass" data-node="3" style="left:87.97%;top:35.33%" href="#integrations">YouTrack</a>
+<a class="node glass" data-node="4" style="left:89.06%;top:60.50%" href="#integrations">Confluence</a>
+<a class="node glass" data-node="5" style="left:75.16%;top:83.50%" href="#integrations">Kiwi TCMS</a>
+<a class="node glass" data-node="6" style="left:47.50%;top:92.33%" href="#integrations"><span data-t="files">File</span></a>
+<a class="node glass" data-node="7" style="left:16.09%;top:81.00%" href="#integrations"><span data-t="logs">Log</span></a>
+<a class="node glass" data-node="8" style="left:10.63%;top:46.17%" href="#integrations"><span data-t="web">Web</span></a>
+<button id="motion" class="icon" aria-label="Pausa animazione"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5v14m8-14v14"/></svg><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4v16l13-8Z"/></svg></button></div>
+</section>
+<section id="features" data-label="features" aria-label="Funzionalità" class="glass">
+<a href="https://github.com/Ascaronus/RAG/blob/main/docs/SEARCH.md"><b><span data-t="hybrid">Ricerca ibrida</span></b><span data-t="meaning">Significato e termini esatti</span></a>
+<a href="https://github.com/Ascaronus/RAG/blob/main/docs/RESOURCES.md"><b><span data-t="local">Funziona su CPU</span></b><span data-t="gpu">Nessuna GPU richiesta</span></a>
+<a href="https://github.com/Ascaronus/RAG/blob/main/docs/INDEXING.md"><b><span data-t="fresh">Aggiornamenti automatici</span></b><span data-t="sync">Indicizza solo le modifiche</span></a>
+<a href="https://github.com/Ascaronus/RAG/blob/main/docs/API.md"><b><span data-t="links">Link alle fonti</span></b><span data-t="proof">Verifica ogni risultato</span></a>
+</section>
+<section id="architecture" class="block">
+<h2><span data-t="how">Come funziona</span></h2>
+<div id="steps" role="group" data-label="how" aria-label="Come funziona">
+<button aria-pressed="true" aria-controls="explain"><svg viewBox="0 0 32 32" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" fill="none" stroke-width="1.45" aria-hidden="true"><path d="M4 6h9v8H4zM4 18h9v8H4zM13 10h5v12h-5M18 16h5"/><circle cx="26" cy="16" r="3"/></svg><span><span data-t="connect">Collega</span><small dir="ltr">GitHub · Jira · Notion</small></span></button>
+<button aria-pressed="false" aria-controls="explain"><svg viewBox="0 0 32 32" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" fill="none" stroke-width="1.45" aria-hidden="true"><path d="m2 10 14-7 14 7-14 7zm0 6 14 7 14-7M2 22l14 7 14-7"/></svg><span><span data-t="index">Indicizza</span><small dir="ltr">FastEmbed · Qdrant</small></span></button>
+<button aria-pressed="false" aria-controls="explain"><svg viewBox="0 0 32 32" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" fill="none" stroke-width="1.45" aria-hidden="true"><circle cx="13" cy="13" r="10"/><path d="m20 20 9 9M8 11h9m-9 4h6"/></svg><span><span data-t="search">Cerca</span><small dir="ltr">BM25 · RRF</small></span></button>
+<button aria-pressed="false" aria-controls="explain"><svg viewBox="0 0 32 32" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round" fill="none" stroke-width="1.45" aria-hidden="true"><path d="M6 3h14l6 6v20H6zM19 3v7h7M11 15h10m-10 5h10m-10 5h5"/></svg><span><span data-t="retrieve">Recupera</span><small dir="ltr">MCP · REST</small></span></button></div>
+<p aria-live="polite" id="explain">Scegli repository, spazi di lavoro o file. Solo le fonti configurate vengono indicizzate.</p><p id="example" hidden></p></section>
+<div class="stack block">
+<section id="technologies"><h2><span data-t="tech">Tecnologie</span></h2>
+<ul dir="ltr"><li>Python</li><li>FastAPI</li><li>Qdrant</li><li>Docker</li><li>FastEmbed</li><li>MCP</li><li>SQLite</li><li>ONNX</li><li>BM25</li><li>REST API</li></ul></section>
+<section id="integrations"><h2><span data-t="integrations">Integrazioni</span></h2>
+<div id="sources"><a href="https://github.com/Ascaronus/RAG/blob/main/docs/SOURCES.md"><span data-t="sources">Fonti di dati</span> ↗</a>
+<p dir="ltr"><bdi>GitHub</bdi> · <bdi>GitLab</bdi> · <bdi>Jira</bdi> · <bdi>YouTrack</bdi> · <bdi>Confluence</bdi> · <bdi>Kiwi TCMS</bdi> · <bdi>Notion</bdi> · <bdi>S3 / MinIO</bdi></p><p><span data-t="other">File locali, log, pagine web e connettori personalizzati</span></p></div>
+<a href="https://github.com/Ascaronus/RAG/blob/main/docs/integrations.md"><span data-t="agents">Agenti e client IA</span> ↗</a><p dir="ltr">Claude · Cursor · OpenCode · Python SDK · TypeScript SDK</p></section>
+</div>
+<section id="start" class="block">
+<div><h2><span data-t="quick">Avvio rapido</span></h2><p><span data-t="config">In .env imposta chiavi robuste e diverse per QDRANT_API_KEY e RAG_API_KEYS. Imposta RAG_REPOS su owner/repo. Per i repository privati aggiungi GITHUB_TOKEN.</span></p><a class="guide" href="https://github.com/Ascaronus/RAG/blob/main/docs/QUICKSTART.md"><span data-t="docs">Documentazione</span> ↗</a></div>
+<div class="terminal glass">
+<div class="bar"><div id="modes"><button aria-pressed="true"><span data-t="setup">Configura</span></button><button aria-pressed="false"><span data-t="launch">Avvia</span></button><button aria-pressed="false">MCP</button><button aria-pressed="false">REST</button></div><button id="copy" aria-live="polite"><span data-t="copy">Copia</span></button></div>
+<pre dir="ltr" tabindex="0"><code id="start-code">git clone https://github.com/Ascaronus/RAG.git
+cd RAG
+cp .env.example .env
+chmod 600 .env</code></pre></div>
+</section></main>
+<footer><a class="brand" href="#main" dir="ltr"><svg aria-hidden="true" width="38" height="38" xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 44 44"><path d="M 1 7 L 9 1 V 4 L 4 8 V 35 H 1 Z" fill="var(--note)"/><path d="M 5.7 8 L 14 1 V 3.5 H 21 C 27.2 3.5 31.5 8.1 31.5 14 C 31.5 17.6 29.8 20.7 27.1 22.8 L 23.15 18.85 C 24.1 17.6 24.65 16.1 24.65 14.5 C 24.65 10.45 21.45 7.25 17.5 7.25 C 13.55 7.25 10.35 10.45 10.35 14.5 C 10.35 18.55 13.55 21.75 17.5 21.75 C 18.9 21.75 20.25 21.35 21.35 20.6 L 35 35 H 25.1 L 15.9 25 H 11.4 V 35 H 5.7 Z" fill="var(--fg)"/></svg> RAG</a><div class="foot">
+<a href="https://github.com/Ascaronus/RAG#readme"><span data-t="website">Panoramica del progetto</span></a><a id="docs" href="https://github.com/Ascaronus/RAG/blob/main/docs/README.md"><span data-t="docs">Documentazione</span></a><a href="https://github.com/Ascaronus/RAG">GitHub</a><a href="https://github.com/Ascaronus/RAG/blob/main/LICENSE"><span data-t="license">Licenza</span> · Apache 2.0</a><a href="mailto:vicommsk@gmail.com"><span data-t="contacts">Contatti</span></a><a id="privacy" href="https://github.com/Ascaronus/RAG/blob/main/PRIVACY.md"><span data-t="privacy">Privacy</span></a></div></footer>
+<dialog id="walkthrough" class="glass" aria-labelledby="demo-title" aria-describedby="demo-text"><div><span id="demo-title"><span data-t="demo">Demo MCP</span> · OpenCode</span><button id="close" class="icon" data-label="close" aria-label="Chiudi"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 14 14M19 5 5 19"/></svg></button></div>
+<section class="demo-body">
+  <small data-t="interactive">Esempio interattivo</small>
+  <div class="route" dir="ltr" aria-hidden="true">
+    <span class="endpoint"><svg viewBox="0 0 28 28"><rect x="2" y="5" width="24" height="18" rx="4"/><path d="m7 11 4 3-4 3m7 0h6"/></svg>OpenCode</span>
+    <i></i><svg id="mini-core" viewBox="0 0 640 600"></svg><i></i>
+    <span class="endpoint"><svg viewBox="0 0 28 28"><path d="M6 2h10l6 6v18H6zm10 0v7h6M10 14h8m-8 5h6"/></svg>.env.example</span>
+  </div>
+  <div id="demo-steps">
+    <button data-t="connect">Collega</button>
+    <button data-t="search">Cerca</button>
+    <button data-t="retrieve">Recupera</button>
+  </div>
+  <div aria-live="polite">
+    <p id="demo-text"></p>
+    <div id="parameters" dir="ltr" hidden><button>RAG_POLL_SECONDS</button><button>RAG_REPOS</button></div>
+    <div class="glass sample" dir="ltr"><div><span id="filename"></span><button id="sample-copy" data-t="copy">Copia</button></div><pre tabindex="0"><code id="sample"></code></pre></div>
+  </div>
+  <div class="demo-actions"><a id="demo-source" href="https://github.com/Ascaronus/RAG/blob/main/docs/MCP.md" dir="ltr">MCP.md ↗</a><button id="advance" class="pill primary" data-t="next">Avanti</button></div>
+</section></dialog>
+<dialog id="policy" aria-labelledby="policy-title">
+<div><strong id="policy-title" data-t="privacy">Privacy</strong><button class="icon" data-label="close" aria-label="Chiudi" type="button">✕</button></div>
+<div class="originals" dir="ltr"><a href="https://github.com/Ascaronus/RAG/blob/main/PRIVACY.md" lang="en">English · PRIVACY.md</a><a href="https://github.com/Ascaronus/RAG/blob/main/PRIVACY.ru.md" lang="ru">Русский · PRIVACY.ru.md</a></div>
+<article dir="ltr"></article>
+</dialog>
+</body></html>
