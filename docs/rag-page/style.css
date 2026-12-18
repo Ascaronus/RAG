@@ -51,7 +51,6 @@ html:lang(ar) .primary span[aria-hidden]{transform:scaleX(-1)}
 html:lang(ar) .stack :is(ul,p){justify-content:start;text-align:right}
 .copy p{max-width:580px;font-size:clamp(17px,1.32vw,21px);letter-spacing:-.02em}
 p,footer,li{color:var(--soft)}
-.copy strong{display:block;margin-top:21px;font-size:clamp(15px,1.12vw,18px);letter-spacing:-.018em}
 .actions{margin-top:36px;flex-wrap:wrap;gap:13px}
 .scene{position:relative;aspect-ratio:640/600;isolation:isolate}
 #model{display:block;width:100%;height:100%;cursor:grab;touch-action:pan-y}
@@ -191,13 +190,11 @@ html.still *::before{animation:none!important}
 @keyframes packet{from{left:0;opacity:.1}45%{opacity:1}to{left:100%;opacity:.1}}
 #mini-core{width:32%;max-width:178px;overflow:visible}
 #mini-core>g{pointer-events:none}
-#demo-steps,#parameters,.demo-actions,.sample>div{display:flex;align-items:center;justify-content:space-between;gap:6px}
+#demo-steps,.demo-actions,.sample>div{display:flex;align-items:center;justify-content:space-between;gap:6px}
 #demo-steps{background:var(--tint);border:1px solid var(--border);padding:5px;border-radius:24px}
-#demo-steps button,#parameters button{justify-content:center;flex:1;min-height:38px;border-radius:22px;color:var(--soft);font-size:14px;overflow-wrap:anywhere}
+#demo-steps button{justify-content:center;flex:1;min-height:38px;border-radius:22px;color:var(--soft);font-size:14px;overflow-wrap:anywhere}
 #demo-steps [aria-pressed=true]{background:var(--accent);color:var(--inv)}
-#parameters{gap:9px;margin-bottom:12px}
-#parameters button{border:1px solid var(--border);font-size:13px}
-#parameters [aria-pressed=true],#demo-steps button:hover:not([aria-pressed=true]){color:var(--note);border-color:var(--note)}
+#demo-steps button:hover:not([aria-pressed=true]){color:var(--note);border-color:var(--note)}
 #demo-text{padding:18px 0 16px;line-height:1.45;text-wrap:balance}
 .sample{text-align:left;padding:10px 18px 14px;border-radius:18px;box-shadow:var(--rim);background:var(--tint)}
 .sample>div{font-size:13px;color:var(--soft);padding-bottom:6px;border-bottom:1px solid var(--border)}
@@ -210,7 +207,7 @@ html.still *::before{animation:none!important}
  .demo-body{padding:12px}
  #walkthrough>div{padding:4px 8px 4px 14px}
  #demo-title{font-size:14px}
- #demo-steps button,#parameters button{font-size:12px}
+ #demo-steps button{font-size:12px}
  .route{margin:10px auto}
  .endpoint{font-size:11px;width:27%;gap:4px}
  .endpoint svg{width:36px;height:36px;padding:7px;border-radius:11px}
@@ -220,3 +217,28 @@ html.still *::before{animation:none!important}
  .demo-actions .pill{padding:0 17px;font-size:14px}
  #demo{padding:0 14px;font-size:14px}
 }
+#savings{margin-top:22px;max-width:510px;border-radius:19px;box-shadow:var(--rim);background:linear-gradient(110deg,var(--glow),var(--tint))}
+#savings summary{display:flex;align-items:center;gap:clamp(12px,1.4vw,23px);padding:14px 19px;line-height:1.35}
+#savings summary::-webkit-details-marker{display:none}
+#savings summary:after{content:'+';margin-inline-start:auto;font-size:24px;color:var(--note)}
+#savings[open] summary:after{content:'−'}
+#savings summary>bdi{font:italic clamp(34px,3.5vw,54px)/1 Lora,serif;letter-spacing:-.055em;color:var(--accent)}
+#savings summary span{font-size:14px;color:var(--soft)}
+#savings span bdi{display:block;font-size:20px;letter-spacing:-.03em;color:var(--fg)}
+#savings table{width:calc(100% - 32px);margin:auto;border-collapse:collapse;table-layout:fixed;font-size:14px;font-variant-numeric:tabular-nums}
+#savings :is(td,th){border-top:1px solid var(--border);padding:7px 0;text-align:end;font-weight:400;overflow-wrap:anywhere}
+#savings th:first-child{text-align:start;width:43%}
+#savings tr:last-child td,#savings td:last-child{color:var(--note);font-weight:700}
+#savings p{font-size:13px;margin:10px 16px 16px}
+#savings+.actions{margin-top:24px}
+.hero:has(details[open]) .scene{align-self:start}
+.sample pre{text-align:start}
+#sample{font:16px/1.5 Inter,sans-serif}
+@media(max-width:600px){
+ #savings summary{padding:12px;gap:10px}
+ #savings summary span,#savings table{font-size:12px}
+ #savings span bdi{font-size:17px}
+ #savings th:first-child{width:38%}
+ #sample{font-size:14px}
+}
+#lookup{font:13px monospace;color:var(--note);margin-bottom:15px}#ticket{color:var(--note);text-align:start}

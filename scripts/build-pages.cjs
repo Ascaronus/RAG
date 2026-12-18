@@ -22,7 +22,7 @@ for (const code of codes) {
   for (const key of fields) assert.ok(words[key]?.trim(), code+': '+key);
 }
 const ui = ['connectText','indexText','searchText','retrieveText','example','copy','copied',
-  'play','pause','demoConnect','demoSearch','demoResult','next','restart'];
+  'play','pause','demoConnect','demoSearch','demoResult','next','restart','ask','criteria','reply'];
 const esc = value => value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const alt = [...codes.map(code=>[code,url(code)]),['x-default',origin]];
 const template = read('index.html');
@@ -87,8 +87,7 @@ for (const code of codes) {
     .replace(/(id="explain">)[^<]*/,(_,tag)=>tag+esc(words.connectText))
     .replace(/(id="motion"[^>]*aria-label=")[^"]*/,(_,tag)=>tag+esc(words.pause))
     .replace(/(id="privacy" href="[^"]+\/)PRIVACY(?:\.ru)?\.md/,(_,tag)=>tag+(code==='ru'?'PRIVACY.ru.md':'PRIVACY.md'))
-    .replaceAll('"./rag-page/', '"'+prefix+'rag-page/')
-    .replace('One search engine for all your</span>', 'One search engine for\u00a0all\u00a0your</span>');
+    .replaceAll('"./rag-page/', '"'+prefix+'rag-page/');
   assert.equal((markup.match(/aria-current="page"/g)||[]).length,1);
   assert.ok(!markup.includes('undefined'));
   assert.ok(markup.includes('<link rel="canonical" href="'+url(code)+'">'));
