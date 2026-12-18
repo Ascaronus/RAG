@@ -4,19 +4,24 @@ const $ = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
 const save = (key,value) => { try { localStorage.setItem(key,value); } catch {} };
 // A language URL has stable content regardless of browser settings or earlier visits.
-const lang = root.lang;
-const words = languages[lang];
 const assets = new URL('.', document.currentScript.src);
 const requested = new URL(location.href);
-const legacyLang = requested.searchParams.get('lang');
-if (legacyLang !== null) {
-  const page = [...document.querySelectorAll('#choices a')].find(link => link.lang === legacyLang);
-  const target = new URL(page?.href || location.href);
-  requested.searchParams.delete('lang');
-  target.search = requested.search;
-  target.hash = requested.hash;
-  if (target.pathname !== location.pathname) location.replace(target);
-  else history.replaceState(null, '', target);
+const language = requested.searchParams.get('lang');
+const selected = all('#choices a').find(link => link.lang === language);
+const embedded = $('#ui-strings').textContent;
+let lang = root.lang;
+let words;
+if (embedded) {
+  // A Pages build includes the translated HTML and the active UI strings.
+  words = JSON.parse(embedded);
+  if (language !== null) {
+    const target = new URL(selected?.href || location.href);
+    requested.searchParams.delete('lang');
+    target.search = requested.search;
+    target.hash = requested.hash;
+    if (target.pathname !== location.pathname) location.replace(target);
+    else history.replaceState(null, '', target);
+  }
 }
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 let paused = reduced.matches || Boolean(navigator.connection?.saveData), stage = 0, mode = 0;
@@ -36,20 +41,20 @@ unset RAG_KEY`
 function showStep(index) {
   stage = index;
   all('#steps button').forEach((b,i) => b.setAttribute('aria-pressed',String(i === stage)));
-  $('#explain').textContent = languages[lang][stageNames[stage]];
+  $('#explain').textContent = words[stageNames[stage]];
   $('#example').hidden = stage !== 2;
-  $('#example').textContent = '“' + languages[lang].example + '”';
+  $('#example').textContent = '“' + words.example + '”';
 }
 function showMode(index) {
   mode = index;
   all('#modes button').forEach((b,i) => b.setAttribute('aria-pressed', String(i === mode)));
   $('#start-code').textContent = scripts[mode];
-  $('#copy').textContent = languages[lang].copy;
+  $('#copy').textContent = words.copy;
 }
 function updateMotion() {
   root.classList.toggle('still',paused);
   $('#motion').classList.toggle('paused',paused);
-  $('#motion').setAttribute('aria-label',languages[lang][paused?'play':'pause']);
+  $('#motion').setAttribute('aria-label',words[paused?'play':'pause']);
 }
 function closeMenus() {
   choices.hidden = true;
@@ -134,7 +139,7 @@ async function openPolicy() {
 $('#privacy').onclick = e => { e.preventDefault(); openPolicy(); };
 $('#policy button').onclick = () => policy.close();
 policy.addEventListener('close',schedule);
-if (location.hash === '#privacy') requestAnimationFrame(openPolicy);
+
 window.addEventListener('hashchange',()=>{ if (location.hash === '#privacy') openPolicy(); });
 // Replayable example only. Never contact a visitor's local MCP endpoint.
 const examples = [
@@ -253,7 +258,36 @@ all('.node').forEach((node,i) => {
     all('#sources bdi, #sources span[data-t=other]').forEach((el,j)=>el.classList.toggle('selected',j===(i<6?i:8)));
   };
 });
-updateMotion();
-paint();
-schedule();
-
+// When docs/ is served directly, use the same JSON files without a build.
+async function loadSourceLocale() {
+  const code = selected?.lang || 'en';
+  const response = await fetch(new URL('locales/'+code+'.json',assets));
+  if (!response.ok) throw new Error('Missing locale: '+code);
+  words = await response.json();
+  lang = root.lang = code;
+  root.dir = code === 'ar' ? 'rtl' : 'ltr';
+  document.title = words.seo;
+  $('meta[name="description"]').content = words.lead;
+  all('[data-t]').forEach(el => { el.textContent = words[el.dataset.t]; });
+  all('[data-label]').forEach(el => el.setAttribute('aria-label',words[el.dataset.label]));
+  $('#language span').textContent = code.toUpperCase();
+  $('#language').setAttribute('aria-label',words.language+' · '+words.name);
+  if (selected) {
+    $('#choices [aria-current]').removeAttribute('aria-current');
+    selected.setAttribute('aria-current','page');
+  }
+  if (code === 'ru') $('#privacy').href = $('#privacy').href.replace('PRIVACY.md','PRIVACY.ru.md');
+  if (code === 'en') $('[data-t=title]').textContent = words.title.replace('for all your','for\u00a0all\u00a0your');
+  showStep(stage);
+}
+function startPage() {
+  updateMotion();
+  if (location.hash === '#privacy') requestAnimationFrame(openPolicy);
+  paint();
+  schedule();
+}
+if (embedded) startPage();
+else loadSourceLocale().then(startPage).catch(error => {
+  console.error(error);
+  if (selected && selected.lang !== 'en') location.replace('./'+location.hash);
+});

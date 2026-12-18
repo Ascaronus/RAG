@@ -8,22 +8,6 @@
 <meta name="description" content="RAG searches your code, docs, issues and tests on your own server. Find the original source or share the relevant passages with your AI assistant.">
 <meta name="robots" content="index,follow,max-image-preview:large">
 <link rel="canonical" href="https://ascaronus.github.io/RAG/">
-<link rel="alternate" hreflang="en" href="https://ascaronus.github.io/RAG/">
-<link rel="alternate" hreflang="zh-CN" href="https://ascaronus.github.io/RAG/zh-CN/">
-<link rel="alternate" hreflang="zh-TW" href="https://ascaronus.github.io/RAG/zh-TW/">
-<link rel="alternate" hreflang="es" href="https://ascaronus.github.io/RAG/es/">
-<link rel="alternate" hreflang="ru" href="https://ascaronus.github.io/RAG/ru/">
-<link rel="alternate" hreflang="de" href="https://ascaronus.github.io/RAG/de/">
-<link rel="alternate" hreflang="fr" href="https://ascaronus.github.io/RAG/fr/">
-<link rel="alternate" hreflang="ja" href="https://ascaronus.github.io/RAG/ja/">
-<link rel="alternate" hreflang="pt-BR" href="https://ascaronus.github.io/RAG/pt-BR/">
-<link rel="alternate" hreflang="ko" href="https://ascaronus.github.io/RAG/ko/">
-<link rel="alternate" hreflang="it" href="https://ascaronus.github.io/RAG/it/">
-<link rel="alternate" hreflang="tr" href="https://ascaronus.github.io/RAG/tr/">
-<link rel="alternate" hreflang="pl" href="https://ascaronus.github.io/RAG/pl/">
-<link rel="alternate" hreflang="uk" href="https://ascaronus.github.io/RAG/uk/">
-<link rel="alternate" hreflang="ar" href="https://ascaronus.github.io/RAG/ar/">
-<link rel="alternate" hreflang="x-default" href="https://ascaronus.github.io/RAG/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Ascaronus RAG">
 <meta property="og:locale" content="en_US">
@@ -44,7 +28,7 @@
 <link rel="preload" as="font" type="font/woff" crossorigin href="./rag-page/Inter_400Regular.woff">
 <link rel="stylesheet" href="./rag-page/style.css">
 <script>try{if(localStorage.getItem('rag-theme')==='light')document.documentElement.dataset.theme='light'}catch{}</script>
-<script defer src="./rag-page/languages.js"></script>
+<script type="application/json" id="ui-strings"></script>
 <script defer src="./rag-page/scene.js"></script>
 <script defer src="./rag-page/page.js"></script>
 </head>
@@ -55,20 +39,20 @@
 <div class="tools">
 <div id="picker"><button id="language" data-label="language" aria-label="Language · English" aria-controls="choices" aria-expanded="false"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/></svg><span dir="ltr">EN</span><svg class="chevron" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 5.75 8 10.25l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="choices" class="glass" hidden><!-- locales -->
 <a lang="en" hreflang="en" dir="auto" href="./" aria-current="page">English</a>
-<a lang="zh-CN" hreflang="zh-CN" dir="auto" href="./zh-CN/">简体中文</a>
-<a lang="zh-TW" hreflang="zh-TW" dir="auto" href="./zh-TW/">繁體中文</a>
-<a lang="es" hreflang="es" dir="auto" href="./es/">Español</a>
-<a lang="ru" hreflang="ru" dir="auto" href="./ru/">Русский</a>
-<a lang="de" hreflang="de" dir="auto" href="./de/">Deutsch</a>
-<a lang="fr" hreflang="fr" dir="auto" href="./fr/">Français</a>
-<a lang="ja" hreflang="ja" dir="auto" href="./ja/">日本語</a>
-<a lang="pt-BR" hreflang="pt-BR" dir="auto" href="./pt-BR/">Português (Brasil)</a>
-<a lang="ko" hreflang="ko" dir="auto" href="./ko/">한국어</a>
-<a lang="it" hreflang="it" dir="auto" href="./it/">Italiano</a>
-<a lang="tr" hreflang="tr" dir="auto" href="./tr/">Türkçe</a>
-<a lang="pl" hreflang="pl" dir="auto" href="./pl/">Polski</a>
-<a lang="uk" hreflang="uk" dir="auto" href="./uk/">Українська</a>
-<a lang="ar" hreflang="ar" dir="auto" href="./ar/">العربية</a>
+<a lang="zh-CN" hreflang="zh-CN" dir="auto" href="?lang=zh-CN">简体中文</a>
+<a lang="zh-TW" hreflang="zh-TW" dir="auto" href="?lang=zh-TW">繁體中文</a>
+<a lang="es" hreflang="es" dir="auto" href="?lang=es">Español</a>
+<a lang="ru" hreflang="ru" dir="auto" href="?lang=ru">Русский</a>
+<a lang="de" hreflang="de" dir="auto" href="?lang=de">Deutsch</a>
+<a lang="fr" hreflang="fr" dir="auto" href="?lang=fr">Français</a>
+<a lang="ja" hreflang="ja" dir="auto" href="?lang=ja">日本語</a>
+<a lang="pt-BR" hreflang="pt-BR" dir="auto" href="?lang=pt-BR">Português (Brasil)</a>
+<a lang="ko" hreflang="ko" dir="auto" href="?lang=ko">한국어</a>
+<a lang="it" hreflang="it" dir="auto" href="?lang=it">Italiano</a>
+<a lang="tr" hreflang="tr" dir="auto" href="?lang=tr">Türkçe</a>
+<a lang="pl" hreflang="pl" dir="auto" href="?lang=pl">Polski</a>
+<a lang="uk" hreflang="uk" dir="auto" href="?lang=uk">Українська</a>
+<a lang="ar" hreflang="ar" dir="auto" href="?lang=ar">العربية</a>
 <!-- /locales --></div></div>
 <button id="theme" class="icon" data-label="theme" aria-label="Switch theme"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></svg></button><a class="primary pill" href="#start"><span data-t="quick">Quick start</span></a>
 <button id="menu" class="icon" aria-controls="navigation" aria-expanded="false" data-label="menu" aria-label="Menu"><svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8h20M2 16h20"/></svg></button>
