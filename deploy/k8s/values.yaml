@@ -103,6 +103,8 @@ secrets:
   # S3 credentials for the S3/MinIO connector; empty = boto3 default chain
   awsAccessKeyId: ""
   awsSecretAccessKey: ""
+  # Slack bot token for the channels connector (SLACK_BOT_TOKEN)
+  slackBotToken: ""
   # OCR API key for the indexer's external OCR service (RAG_OCR_API_KEY)
   ocrApiKey: ""
 
@@ -156,6 +158,24 @@ config:
   s3MaxFileKb: ""
   # RAG_S3_MAX_OBJECTS (default 5000 in code)
   s3MaxObjects: ""
+  # Slack channels connector: comma-separated channel ids, names or URLs
+  # (SLACK_CHANNELS); empty = disabled
+  slackChannels: ""
+  # SLACK_LOOKBACK_DAYS (default 30 in code)
+  slackLookbackDays: ""
+  # SLACK_MAX_MESSAGES (default 5000 in code)
+  slackMaxMessages: ""
+  # Google Drive folders connector: comma-separated folder ids or drive URLs
+  # (GDRIVE_FOLDERS); empty = disabled. NOTE: the service account key FILE is
+  # not a chart value — mount it into the indexer container and set
+  # GDRIVE_CREDENTIALS_FILE through config.extra once the mount exists.
+  gdriveFolders: ""
+  # GDRIVE_SCOPES (default read-only in code)
+  gdriveScopes: ""
+  # GDRIVE_MAX_FILE_KB (default 2048 in code)
+  gdriveMaxFileKb: ""
+  # GDRIVE_MAX_FILES (default 500 in code)
+  gdriveMaxFiles: ""
   # RAG_VECTOR_BACKEND: "qdrant" (default) or "sqlite"; api and indexer must
   # use the same backend (and the same file when sqlite)
   vectorBackend: ""

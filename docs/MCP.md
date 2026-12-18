@@ -89,7 +89,7 @@ search_code(query: str, repo: str = "", source: str = "", kb: str = "",
 
 - `query` — запрос естественным языком;
 - `repo` — точное имя репозитория из `list_repos` (для трекеров — их хост);
-- `source` — `git | gitlab | github | youtrack | jira | kiwi | confluence | logs | local | notion | s3 | web`
+- `source` — `git | gitlab | github | youtrack | jira | kiwi | confluence | logs | local | notion | s3 | slack | gdrive | web`
   (в индексе также присутствует `youtrack-att` — вложения задач YouTrack);
 - `kb` — имя базы знаний (настраивается `RAG_KB_MAP` на сервере); пустая
   строка — поиск по всем базам знаний;

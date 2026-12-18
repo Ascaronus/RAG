@@ -25,7 +25,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 
 ### Что покрывают тесты
 
-В `tests/` — **56 файла** `test_*.py` (+ `conftest.py` с фикстурами: dummy
+В `tests/` — **58 файла** `test_*.py` (+ `conftest.py` с фикстурами: dummy
 `RAG_API_KEYS`, `RAG_WEB_SESSION_SECRET`, пользователи панели для тестов
 входа). Тесты покрывают чистую логику без живого Qdrant и модели
 эмбеддингов. Группы файлов:
@@ -47,7 +47,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | журнал событий и метрики | `test_events.py` (append/read/prune, heartbeat, превью), `test_metrics.py` (count/error rate/перцентили, null без выборок) |
 | свежесть индекса | `test_freshness_api.py` (секция `sources` в `/status`), `test_freshness_state.py` (семантика attempt vs success в state) |
 | веб-панель | `test_web.py` (auth, роли, маскирование журнала, control, прокси), `test_web_overview.py` (`/overview`), `test_web_connection.py` (`/connection`: агрегация, маскирование ключей), `test_web_resources.py` (GET/POST `/resources` и re-apply при старте) |
-| источники данных | `test_sources_ext.py` (gitlab, jira, confluence, logs), `test_sources_youtrack.py` (гейты и пагинация YouTrack), `test_github.py` (issues/PR, пагинация, error-маппинг), `test_local_files.py` (локальные файлы, ветвление экстракторов), `test_notion.py` (страницы Notion, обход блоков, 429-retry), `test_s3.py` (бакеты, пагинация листинга, ветвление экстракторов) |
+| источники данных | `test_sources_ext.py` (gitlab, jira, confluence, logs), `test_sources_youtrack.py` (гейты и пагинация YouTrack), `test_github.py` (issues/PR, пагинация, error-маппинг), `test_local_files.py` (локальные файлы, ветвление экстракторов), `test_notion.py` (страницы Notion, обход блоков, 429-retry), `test_s3.py` (бакеты, пагинация листинга, ветвление экстракторов), `test_slack.py` (каналы, группировка по дням, ratelimit-retry), `test_gdrive.py` (папки, экспорт Google-native, ветвление экстракторов) |
 | распределённая индексация | `test_distributed.py` (протокол клеймов) |
 | изоляция по арендаторам | `test_tenant.py` (имена коллекций tenant_*, fan-out по principal'ам, гейт ключей на старте), `test_tenant_api.py` (слияние fan-out на границе API: дедуп по id, глобальные ранги), `test_tenant_indexer.py` (маршрутизация write path, удалений и sweep по kb) |
 | квоты и лимиты | `test_quotas.py` (RPM-бакет на principal, токенов в сутки, кап точек; 429 + Retry-After) |

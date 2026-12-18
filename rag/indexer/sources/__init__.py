@@ -7,6 +7,7 @@ also in this package) is imported directly where needed.
 """
 from . import (  # noqa: F401 — side effect: registration in the registry
     confluence,
+    gdrive,
     github,
     gitlab,
     jira,
@@ -15,6 +16,7 @@ from . import (  # noqa: F401 — side effect: registration in the registry
     logs,
     notion,
     s3,
+    slack,
     web_pages,
     youtrack,
     youtrack_att,
