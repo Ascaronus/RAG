@@ -1,0 +1,707 @@
+[
+  {
+    "tag": "p",
+    "en": "RAG — self-hosted semantic and hybrid retrieval engine for code, documents, tasks and test cases.",
+    "ru": "RAG — self-hosted движок семантического и гибридного поиска по коду, документам, задачам и тест-кейсам."
+  },
+  {
+    "tag": "p",
+    "en": "This document describes how the RAG project handles data. It applies to the RAG software (REST API, MCP server, web panel, indexer) and to the official project website.",
+    "ru": "Этот документ описывает, как проект RAG обрабатывает данные. Он распространяется на программное обеспечение RAG (REST API, MCP-сервер, веб-панель, индексатор) и на официальный сайт проекта."
+  },
+  {
+    "tag": "p",
+    "en": "Last updated: December 13, 2026",
+    "ru": "Последнее обновление: 13 декабря 2026 г."
+  },
+  {
+    "tag": "h3",
+    "en": "1. Introduction",
+    "ru": "1. Введение"
+  },
+  {
+    "tag": "h4",
+    "en": "Purpose",
+    "ru": "Назначение"
+  },
+  {
+    "tag": "p",
+    "en": "The purpose of this policy is to explain to users and administrators how the RAG project handles data: what data is processed, where it is stored, who controls it, and what mechanisms exist for its protection, retention and deletion.",
+    "ru": "Назначение политики — пояснить пользователям и администраторам, как проект RAG работает с данными: какие данные обрабатываются, где они хранятся, кто их контролирует и какие механизмы существуют для их защиты, хранения и удаления."
+  },
+  {
+    "tag": "h4",
+    "en": "Project description",
+    "ru": "Описание проекта"
+  },
+  {
+    "tag": "p",
+    "en": "RAG is a retrieval-only system. It indexes content configured by the operator (repositories, documents, tasks, test cases, web pages, log files), builds a local vector index, and serves search results over a REST API, an MCP server and a web panel. RAG does not contain a language model: it generates no text with AI services and sends no content to any AI provider. Embedding and reranking models run locally on the machine where RAG is deployed.",
+    "ru": "RAG — система только для поиска (retrieval-only). Она индексирует настроенный оператором контент (репозитории, документы, задачи, тест-кейсы, веб-страницы, лог-файлы), строит локальный векторный индекс и выдаёт результаты поиска через REST API, MCP-сервер и веб-панель. В RAG нет языковой модели: он не генерирует текст с помощью ИИ-сервисов и не отправляет контент ни одному ИИ-провайдеру. Модели эмбеддинга и реранкинга работают локально на машине, где развёрнут RAG."
+  },
+  {
+    "tag": "p",
+    "en": "RAG is distributed under the Apache License 2.0. See the LICENSE file in the repository root.",
+    "ru": "RAG распространяется на условиях лицензии Apache License 2.0. Подробности — в файле LICENSE в корне репозитория."
+  },
+  {
+    "tag": "h4",
+    "en": "Scope",
+    "ru": "Область применения"
+  },
+  {
+    "tag": "p",
+    "en": "This policy covers:",
+    "ru": "Политика распространяется на:"
+  },
+  {
+    "tag": "p",
+    "en": "• the RAG software as deployed by an operator (self-hosted instances);",
+    "ru": "• программное обеспечение RAG в развёртывании оператора (self-hosted экземпляры);"
+  },
+  {
+    "tag": "p",
+    "en": "• the official project website at https://ascaronus.github.io/RAG/.",
+    "ru": "• официальный сайт проекта по адресу https://ascaronus.github.io/RAG/."
+  },
+  {
+    "tag": "p",
+    "en": "This policy does not cover third-party systems that an operator connects to RAG (such as GitHub, GitLab, YouTrack, Jira, Confluence or Kiwi TCMS). Those systems have their own privacy practices, governed by their own operators and providers.",
+    "ru": "Политика не распространяется на сторонние системы, которые оператор подключает к RAG (такие как GitHub, GitLab, YouTrack, Jira, Confluence или Kiwi TCMS). Эти системы имеют собственные правила работы с данными, определяемые их операторами и поставщиками."
+  },
+  {
+    "tag": "h3",
+    "en": "2. Self-hosted Architecture",
+    "ru": "2. Архитектура с самостоятельным размещением"
+  },
+  {
+    "tag": "p",
+    "en": "RAG is designed for self-hosting. An operator deploys RAG on infrastructure they control, typically with Docker Compose:",
+    "ru": "RAG рассчитан на самостоятельное размещение: оператор развёртывает RAG на инфраструктуры, которую контролирует сам, обычно через Docker Compose:"
+  },
+  {
+    "tag": "p",
+    "en": "• a Qdrant vector database service (or a SQLite file backend for small deployments);",
+    "ru": "• сервис векторной базы Qdrant (или файловый бэкенд SQLite для небольших развёртываний);"
+  },
+  {
+    "tag": "p",
+    "en": "• an indexer service that pulls content from configured sources;",
+    "ru": "• сервис индексатора, который забирает контент из настроенных источников;"
+  },
+  {
+    "tag": "p",
+    "en": "• a REST API service;",
+    "ru": "• сервис REST API;"
+  },
+  {
+    "tag": "p",
+    "en": "• an MCP server service;",
+    "ru": "• сервис MCP-сервера;"
+  },
+  {
+    "tag": "p",
+    "en": "• an optional web panel service.",
+    "ru": "• опциональный сервис веб-панели."
+  },
+  {
+    "tag": "p",
+    "en": "All indexed content, vectors, metadata, journals and caches are stored on the operator's infrastructure, in Docker volumes on the machine where RAG runs. The RAG project, its developers and its maintainers do not operate any central server, do not receive copies of operator data, and have no access to deployed instances.",
+    "ru": "Весь проиндексированный контент, векторы, метаданные, журналы и кэши хранятся на инфраструктуре оператора, в Docker volumes на машине, где работает RAG. Проект RAG, его разработчики и сопровождающие не эксплуатируют центральный сервер, не получают копий данных операторов и не имеют доступа к развёрнутым экземплярам."
+  },
+  {
+    "tag": "h4",
+    "en": "Responsibility split",
+    "ru": "Разграничение ответственности"
+  },
+  {
+    "tag": "p",
+    "en": "• The developer provides the software, its documentation, and the default configuration. The developer does not process operator data and cannot access it.",
+    "ru": "• Разработчик предоставляет программное обеспечение, документацию и конфигурацию по умолчанию. Разработчик не обрабатывает данные операторов и не может к ним получить доступ."
+  },
+  {
+    "tag": "p",
+    "en": "• The operator (administrator) decides which sources to index, configures credentials, controls network exposure, manages access, performs backups and deletes data. The operator is the controller of the data they choose to index.",
+    "ru": "• Оператор (администратор) решает, какие источники индексировать, настраивает учётные данные, управляет сетевой доступностью, контролирует доступ, выполняет резервное копирование и удаляет данные. Оператор является контролёром данных, которые он решает индексировать."
+  },
+  {
+    "tag": "p",
+    "en": "If an operator indexes content that contains personal data, the operator is responsible for the legality of that indexing under applicable law. RAG provides no automated compliance tooling and makes no compliance claims.",
+    "ru": "Если оператор индексирует контент, содержащий персональные данные, оператор отвечает за законность такой индексации в соответствии с применимым законодательством. RAG не предоставляет автоматических инструментов соответствия и не заявляет о соответствии каким-либо стандартам."
+  },
+  {
+    "tag": "h3",
+    "en": "3. Data Collection",
+    "ru": "3. Сбор данных"
+  },
+  {
+    "tag": "p",
+    "en": "RAG collects no data by itself. Everything RAG processes is configured explicitly by the operator through environment variables. If a source is not configured, it is not read.",
+    "ru": "RAG не собирает данные самостоятельно. Всё, что обрабатывает RAG, настраивается оператором явно через переменные окружения. Если источник не настроен, он не читается."
+  },
+  {
+    "tag": "p",
+    "en": "The data categories RAG can process, all of them operator-configured:",
+    "ru": "Категории данных, которые может обрабатывать RAG, все — настраиваемые оператором:"
+  },
+  {
+    "tag": "p",
+    "en": "• Indexed repositories: text files (code, Markdown, configuration, documentation) of git repositories configured by the operator. Only file types and paths allowed by the indexer configuration are read; secret store files are excluded automatically.",
+    "ru": "• Индексируемые репозитории: текстовые файлы (код, Markdown, конфигурация, документация) git-репозиториев, настроенных оператором. Читаются только типы файлов и пути, разрешённые конфигурацией индексатора; файлы-хранилища секретов исключаются автоматически."
+  },
+  {
+    "tag": "p",
+    "en": "• Documents: text extracted from document attachments of configured task trackers (PDF, DOCX, XLSX, PPTX), pages of configured wiki spaces, and pages from an explicit whitelist of URLs. Arbitrary crawling is not performed; only whitelisted URLs are fetched, and robots.txt is respected.",
+    "ru": "• Документы: текст, извлечённый из вложений настроенных трекеров задач (PDF, DOCX, XLSX, PPTX), страницы настроенных wiki-пространств и страницы из явного белого списка URL. Произвольный краулинг не выполняется; загружаются только страницы из белого списка, учитывается robots.txt."
+  },
+  {
+    "tag": "p",
+    "en": "• Tasks and test cases: issues, comments and metadata from configured task trackers; test cases and test runs from configured test management systems.",
+    "ru": "• Задачи и тест-кейсы: задачи, комментарии и метаданные из настроенных трекеров задач; тест-кейсы и прогоны из настроенных систем тест-менеджмента."
+  },
+  {
+    "tag": "p",
+    "en": "• Metadata: source type, repository or host, file path, commit identifier, document title, URL, chunk number, token count. Metadata is stored together with the indexed text in the local index.",
+    "ru": "• Метаданные: тип источника, репозиторий или хост, путь файла, идентификатор коммита, заголовок документа, URL, номер чанка, количество токенов. Метаданные хранятся вместе с проиндексированным текстом в локальном индексе."
+  },
+  {
+    "tag": "p",
+    "en": "• Search queries: the full text of a search query is not stored. The event journal keeps only a sanitized preview of up to 120 characters, with secret-like values removed, plus the key name that made the request, filters and duration.",
+    "ru": "• Поисковые запросы: полный текст поискового запроса не хранится. Журнал событий сохраняет только очищенный превью длиной до 120 символов, с удалёнными значениями, похожими на секреты, плюс имя ключа, выполнившего запрос, фильтры и длительность."
+  },
+  {
+    "tag": "p",
+    "en": "• System logs: container stdout (service progress, statistics, errors) and a local JSONL event journal (search events, indexing events, errors). Secrets are scrubbed from journal entries; full documents and full query texts are never written to the journal.",
+    "ru": "• Системные журналы: stdout контейнеров (прогресс сервисов, статистика, ошибки) и локальный журнал событий JSONL (события поиска, события индексации, ошибки). Секреты вырезаются из записей журнала; полные документы и полные тексты запросов в журнал никогда не записываются."
+  },
+  {
+    "tag": "p",
+    "en": "• User data: web panel user names and password hashes (PBKDF2-HMAC-SHA256, 200000 iterations; plaintext passwords are never stored). Logins of comment authors in indexed tracker content become part of the indexed corpus, because that content is indexed as-is.",
+    "ru": "• Пользовательские данные: имена пользователей веб-панели и хэши паролей (PBKDF2-HMAC-SHA256, 200000 итераций; открытые пароли не хранятся никогда). Логины авторов комментариев в проиндексированном содержимом трекеров становятся частью проиндексированного корпуса, потому что это содержимое индексируется как есть."
+  },
+  {
+    "tag": "h3",
+    "en": "4. Data Processing",
+    "ru": "4. Обработка данных"
+  },
+  {
+    "tag": "p",
+    "en": "Data processing happens entirely on the operator's infrastructure:",
+    "ru": "Обработка данных происходит полностью на инфраструктуре оператора:"
+  },
+  {
+    "tag": "p",
+    "en": "• Indexing: the indexer pulls content from configured sources, splits it into chunks, removes secret-like values from the text before chunking, and computes embeddings.",
+    "ru": "• Индексация: индексатор забирает контент из настроенных источников, разбивает его на чанки, удаляет значения, похожие на секреты, до чанкинга, и вычисляет эмбеддинги."
+  },
+  {
+    "tag": "p",
+    "en": "• Vector representations: each chunk is converted to a 384-dimensional vector by a local embedding model (a multilingual MiniLM model run through FastEmbed/ONNX on CPU). Model weights are stored locally in a cache volume. No content is sent to any embedding service.",
+    "ru": "• Векторные представления: каждый чанк преобразуется в 384-мерный вектор локальной моделью эмбеддинга (мультиязычная модель MiniLM через FastEmbed/ONNX на CPU). Веса модели хранятся локально в кэш-томе. Контент не отправляется ни в один сервис эмбеддинга."
+  },
+  {
+    "tag": "p",
+    "en": "• Semantic search: a query vector is compared against stored vectors in the local database.",
+    "ru": "• Семантический поиск: вектор запроса сравнивается с сохранёнными векторами в локальной базе."
+  },
+  {
+    "tag": "p",
+    "en": "• Hybrid search: a lexical (BM25) channel runs in parallel with the semantic channel; results are fused. An optional reranking cross-encoder also runs locally and is disabled by default.",
+    "ru": "• Гибридный поиск: лексический канал (BM25) работает параллельно с семантическим; результаты объединяются. Опциональный реранкирующий cross-encoder также работает локально и по умолчанию выключен."
+  },
+  {
+    "tag": "p",
+    "en": "• MCP request handling: the MCP server exposes read-only tools (search_code, list_repos). A client may present its own API key; the server forwards it to the REST API, which enforces access control. By default the MCP key requirement is disabled, and keyless requests are served with the service key and marked in the journal as anonymous-channel requests.",
+    "ru": "• Обработка MCP-запросов: MCP-сервер предоставляет инструменты только для чтения (search_code, list_repos). Клиент может предъявить свой API-ключ; сервер пересылает его в REST API, который принуждает контроль доступа. По умолчанию требование ключа для MCP выключено, и запросы без ключа обслуживаются сервисным ключом и помечаются в журнале как запросы анонимного канала."
+  },
+  {
+    "tag": "p",
+    "en": "• Local and external components: embedding and reranking are local. The only network downloads are model weights from Hugging Face at image build time or first start (these downloads contain no user data and are not telemetry). There are no external AI service calls anywhere in the product.",
+    "ru": "• Локальные и внешние компоненты: эмбеддинг и реранкинг — локальные. Единственные сетевые загрузки — веса моделей с Hugging Face при сборке образа или первом запуске (эти загрузки не содержат пользовательских данных и не являются телеметрией). Внешних вызовов ИИ-сервисов в продукте нет нигде."
+  },
+  {
+    "tag": "h3",
+    "en": "5. Data Storage",
+    "ru": "5. Хранение данных"
+  },
+  {
+    "tag": "p",
+    "en": "All data is stored on the operator's infrastructure:",
+    "ru": "Все данные хранятся на инфраструктуре оператора:"
+  },
+  {
+    "tag": "p",
+    "en": "• Qdrant: the dense collection stores chunk vectors together with a payload that includes the chunk text (truncated to 8000 characters), source, repository, path, commit, title and URL. The lexical collection stores no text: only hashed terms and a mirror of key metadata. With tenant isolation enabled, each knowledge base gets its own pair of collections.",
+    "ru": "• Qdrant: dense-коллекция хранит векторы чанков вместе с payload, который включает текст чанка (обрезанный до 8000 символов), источник, репозиторий, путь, коммит, заголовок и URL. Лексическая коллекция не хранит текст: только хэшированные термы и зеркало ключевых метаданных. При включённой изоляции арендаторов каждая база знаний получает свою пару коллекций."
+  },
+  {
+    "tag": "p",
+    "en": "• SQLite backend: for small deployments, a single SQLite file (rag.sqlite) stores points, payloads and the FTS5 lexical index instead of Qdrant.",
+    "ru": "• Бэкенд SQLite: для небольших развёртываний один файл SQLite (rag.sqlite) хранит точки, payload и лексический индекс FTS5 вместо Qdrant."
+  },
+  {
+    "tag": "p",
+    "en": "• Local file storage: repository clones (cache), indexer state, file graph, and optionally the API key access-control file. All of this lives in Docker volumes on the host.",
+    "ru": "• Локальное файловое хранилище: клоны репозиториев (кэш), состояние индексатора, граф файлов и опционально файл контроля доступа API-ключей. Всё это живёт в Docker volumes на хосте."
+  },
+  {
+    "tag": "p",
+    "en": "• Caching: the search result cache is in-memory, disabled by default, and not persistent. The embedding model cache is a local volume.",
+    "ru": "• Кеширование: кэш результатов поиска — в памяти, по умолчанию выключен, не персистентный. Кэш модели эмбеддинга — локальный том."
+  },
+  {
+    "tag": "p",
+    "en": "• Query history: there is no query history. Only the event journal described in section 3 exists, with sanitized 120-character previews.",
+    "ru": "• История запросов: истории запросов нет. Существует только журнал событий, описанный в разделе 3, с очищенными превью длиной 120 символов."
+  },
+  {
+    "tag": "p",
+    "en": "• Backups: backups are manual and operator-initiated. Two mechanisms exist: a full-instance backup script (Qdrant snapshots, indexer state, and the .env file with mode 600) and a per-tenant backup tool (Qdrant snapshots plus optional side files, with checksums; its manifest contains no secrets). Backup archives are created on infrastructure chosen by the operator and are the operator's responsibility.",
+    "ru": "• Резервные копии: резервное копирование — ручное и запускается оператором. Существуют два механизма: скрипт резервного копирования всего экземпляра (снапшоты Qdrant, состояние индексатора и файл .env с режимом 600) и инструмент резервного копирования по арендатору (снапшоты Qdrant плюс опциональные боковые файлы с контрольными суммами; его манифест не содержит секретов). Архивы резервных копий создаются на инфраструктуре, выбранной оператором, и являются его ответственностью."
+  },
+  {
+    "tag": "h3",
+    "en": "6. Credentials and Secrets",
+    "ru": "6. Учётные данные и секреты"
+  },
+  {
+    "tag": "p",
+    "en": "RAG handles the following credential categories, all supplied by the operator:",
+    "ru": "RAG работает со следующими категориями учётных данных, все предоставляются оператором:"
+  },
+  {
+    "tag": "p",
+    "en": "• API keys for the search API (RAG_API_KEYS, RAG_API_KEY);",
+    "ru": "• API-ключи поискового API (RAG_API_KEYS, RAG_API_KEY);"
+  },
+  {
+    "tag": "p",
+    "en": "• the Qdrant service key (QDRANT_API_KEY);",
+    "ru": "• ключ сервиса Qdrant (QDRANT_API_KEY);"
+  },
+  {
+    "tag": "p",
+    "en": "• connector tokens and accounts for configured sources (for example GITHUB_TOKEN, YOUTRACK_TOKEN, GITLAB_TOKEN, JIRA_TOKEN, CONFLUENCE_TOKEN, KIWI_USER/KIWI_PASSWORD, web connector basic-auth credentials);",
+    "ru": "• токены и учётные записи коннекторов настроенных источников (например GITHUB_TOKEN, YOUTRACK_TOKEN, GITLAB_TOKEN, JIRA_TOKEN, CONFLUENCE_TOKEN, KIWI_USER/KIWI_PASSWORD, учётные данные basic-auth веб-коннектора);"
+  },
+  {
+    "tag": "p",
+    "en": "• web panel users (RAG_WEB_USERS, stored as PBKDF2 password hashes) and the session signing secret (RAG_WEB_SESSION_SECRET);",
+    "ru": "• пользователи веб-панели (RAG_WEB_USERS, хранятся как PBKDF2-хэши паролей) и секрет подписи сессий (RAG_WEB_SESSION_SECRET);"
+  },
+  {
+    "tag": "p",
+    "en": "• optional integration secrets: OCR endpoint key (RAG_OCR_API_KEY), webhook signing secret (RAG_WEBHOOK_SECRET), Telegram bot token (RAG_TELEGRAM_BOT_TOKEN).",
+    "ru": "• опциональные секреты интеграций: ключ OCR-эндпоинта (RAG_OCR_API_KEY), секрет подписи вебхуков (RAG_WEBHOOK_SECRET), токен Telegram-бота (RAG_TELEGRAM_BOT_TOKEN)."
+  },
+  {
+    "tag": "p",
+    "en": "How secrets are handled:",
+    "ru": "Как обрабатываются секреты:"
+  },
+  {
+    "tag": "p",
+    "en": "• Secrets live in the .env file on the host (recommended mode 600) and are passed into containers through the container environment. They are not stored in data volumes.",
+    "ru": "• Секреты живут в файле .env на хосте (рекомендуемый режим 600) и передаются в контейнеры через окружение контейнера. В тома с данными они не хранятся."
+  },
+  {
+    "tag": "p",
+    "en": "• Secret-like values are detected and removed from indexed text before chunking; files that typically store secrets are excluded from indexing by name and path.",
+    "ru": "• Значения, похожие на секреты, обнаруживаются и удаляются из индексируемого текста до чанкинга; файлы, которые обычно хранят секреты, исключаются из индексации по имени и пути."
+  },
+  {
+    "tag": "p",
+    "en": "• Known secret values are redacted from error messages and log output. Connector tokens are kept in memory only and are never written to logs or exceptions.",
+    "ru": "• Известные значения секретов вырезаются из сообщений об ошибках и вывода журналов. Токены коннекторов хранятся только в памяти и никогда не записываются в журналы или исключения."
+  },
+  {
+    "tag": "p",
+    "en": "• Web panel sessions use a signed HttpOnly cookie with SameSite=Strict; the Secure flag is enabled only when the operator turns it on.",
+    "ru": "• Сессии веб-панели используют подписанную HttpOnly cookie с SameSite=Strict; флаг Secure включается только когда оператор его включает."
+  },
+  {
+    "tag": "p",
+    "en": "• This policy never discloses actual secret values; only variable names are referenced.",
+    "ru": "• Эта политика никогда не раскрывает фактические значения секретов; упоминаются только имена переменных."
+  },
+  {
+    "tag": "h3",
+    "en": "7. Third-party Services",
+    "ru": "7. Сторонние сервисы"
+  },
+  {
+    "tag": "p",
+    "en": "RAG integrates with external systems only as configured by the operator. All integrations are read pulls from hosts the operator configures, and all outbound channels are disabled by default.",
+    "ru": "RAG интегрируется с внешними системами только так, как настроено оператором. Все интеграции — это чтение (pull) с хостов, которые настраивает оператор, и все исходящие каналы по умолчанию выключены."
+  },
+  {
+    "tag": "p",
+    "en": "• GitHub: cloning of configured repositories. Purpose: indexing repository content. Data transmitted: git clone/pull traffic to github.com, authenticated with GITHUB_TOKEN if set (without a token, only public repositories can be indexed). Optional; activated by listing repositories in the indexer configuration.",
+    "ru": "• GitHub: клонирование настроенных репозиториев. Назначение: индексация содержимого репозиториев. Передаваемые данные: git clone/pull трафик на github.com, аутентифицируемый GITHUB_TOKEN, если задан (без токена можно индексировать только публичные репозитории). Опционально; активируется перечислением репозиториев в конфигурации индексатора."
+  },
+  {
+    "tag": "p",
+    "en": "• GitLab: REST API reads of configured projects. Purpose: indexing project files. Data transmitted: API requests with a personal access token to the configured GitLab host. Optional; activated by GITLAB_TOKEN and a project list.",
+    "ru": "• GitLab: чтение REST API настроенных проектов. Назначение: индексация файлов проектов. Передаваемые данные: API-запросы с personal access token на настроенный хост GitLab. Опционально; активируется GITLAB_TOKEN и списком проектов."
+  },
+  {
+    "tag": "p",
+    "en": "• YouTrack: REST API reads of configured issues, comments and attachments. Purpose: indexing tasks and their attachments. Data transmitted: API requests with a permanent token to the configured YouTrack host. Optional; activated by YOUTRACK_TOKEN and a scope. Attachment signed URLs are deliberately not stored.",
+    "ru": "• YouTrack: чтение REST API настроенных задач, комментариев и вложений. Назначение: индексация задач и их вложений. Передаваемые данные: API-запросы с permanent-токеном на настроенный хост YouTrack. Опционально; активируется YOUTRACK_TOKEN и областью видимости. Подписанные URL вложений намеренно не сохраняются."
+  },
+  {
+    "tag": "p",
+    "en": "• Jira / Confluence: REST API reads of configured issues and pages. Purpose: indexing tasks and wiki pages. Data transmitted: API requests with bearer tokens to the configured hosts. Optional; activated by URL, token and scope.",
+    "ru": "• Jira / Confluence: чтение REST API настроенных задач и страниц. Назначение: индексация задач и wiki-страниц. Передаваемые данные: API-запросы с bearer-токенами на настроенные хосты. Опционально; активируется URL, токеном и областью видимости."
+  },
+  {
+    "tag": "p",
+    "en": "• TCMS (Kiwi TCMS): JSON-RPC reads of test cases and test runs. Purpose: indexing test management data. Data transmitted: login and requests to the configured TCMS host; the password is kept in memory only. Optional; activated by URL and credentials.",
+    "ru": "• TCMS (Kiwi TCMS): чтение JSON-RPC тест-кейсов и прогонов. Назначение: индексация данных тест-менеджмента. Передаваемые данные: логин и запросы на настроенный хост TCMS; пароль хранится только в памяти. Опционально; активируется URL и учётными данными."
+  },
+  {
+    "tag": "p",
+    "en": "• Web pages: fetching of an explicit URL whitelist. Purpose: indexing page text. Data transmitted: HTTP requests to whitelisted URLs, optional basic-auth header. Optional; activated by the URL whitelist.",
+    "ru": "• Веб-страницы: загрузка явного белого списка URL. Назначение: индексация текста страниц. Передаваемые данные: HTTP-запросы к URL из белого списка, опциональный заголовок basic-auth. Опционально; активируется белым списком URL."
+  },
+  {
+    "tag": "p",
+    "en": "• OCR services: no local OCR is bundled. If configured, scanned PDF bytes are sent to an external OCR endpoint (RAG_OCR_URL) for text extraction. Optional; disabled by default; the API key is never included in error messages.",
+    "ru": "• OCR-сервисы: локальный OCR не входит в поставку. Если настроено, байты сканированных PDF отправляются на внешний OCR-эндпоинт (RAG_OCR_URL) для извлечения текста. Опционально; по умолчанию выключено; ключ API никогда не включается в сообщения об ошибках."
+  },
+  {
+    "tag": "p",
+    "en": "• Webhooks (outbound only): one POST per indexing cycle with cycle statistics or an error text, optionally signed with HMAC-SHA256. Purpose: operator notifications. Optional; disabled by default; no inbound webhook receivers exist.",
+    "ru": "• Webhooks (только исходящие): один POST на цикл индексации со статистикой цикла или текстом ошибки, опционально подписанный HMAC-SHA256. Назначение: уведомления оператора. Опционально; по умолчанию выключено; приёмников вебхуков не существует."
+  },
+  {
+    "tag": "p",
+    "en": "• Telegram: one plain-text message per indexing cycle with counters or an error summary. Purpose: operator notifications. Optional; disabled by default; document contents are never included.",
+    "ru": "• Telegram: одно текстовое сообщение на цикл индексации со счётчиками или сводкой ошибки. Назначение: уведомления оператора. Опционально; по умолчанию выключено; содержимое документов не включается никогда."
+  },
+  {
+    "tag": "p",
+    "en": "• Hugging Face: model weight downloads at image build time and first start. Purpose: providing the local embedding model. No user data is involved.",
+    "ru": "• Hugging Face: загрузки весов моделей при сборке образа и первом запуске. Назначение: предоставление локальной модели эмбеддинга. Пользовательские данные не задействованы."
+  },
+  {
+    "tag": "p",
+    "en": "No other external services are used. The project contains no analytics SDKs and performs no phone-home requests.",
+    "ru": "Других внешних сервисов не используется. Проект не содержит аналитических SDK и не выполняет phone-home запросов."
+  },
+  {
+    "tag": "h3",
+    "en": "8. Telemetry and Analytics",
+    "ru": "8. Телеметрия и аналитика"
+  },
+  {
+    "tag": "p",
+    "en": "RAG has no telemetry and no analytics:",
+    "ru": "В RAG нет телеметрии и аналитики:"
+  },
+  {
+    "tag": "p",
+    "en": "• The product sends no usage data, no diagnostics and no content to the developer or to any third party.",
+    "ru": "• Продукт не отправляет данные об использовании, диагностику или контент разработчику или какой-либо третьей стороне."
+  },
+  {
+    "tag": "p",
+    "en": "• There are no analytics SDKs in the dependencies, no tracking scripts, and no crash reporters.",
+    "ru": "• В зависимостях нет аналитических SDK, скриптов отслеживания и отчётов о сбоях."
+  },
+  {
+    "tag": "p",
+    "en": "• The only outbound network activity is: reads from operator-configured sources, the optional outbound channels described in section 7, and model weight downloads.",
+    "ru": "• Единственная исходящая сетевая активность: чтение из настроенных оператором источников, опциональные исходящие каналы, описанные в разделе 7, и загрузки весов моделей."
+  },
+  {
+    "tag": "p",
+    "en": "Built-in diagnostics stay local:",
+    "ru": "Встроенная диагностика остаётся локальной:"
+  },
+  {
+    "tag": "p",
+    "en": "• the /metrics endpoint serves aggregate counters derived from the local event journal (request counts, error rates, durations, token counts) and indexer heartbeat state. It requires an API key and contains no query texts.",
+    "ru": "• эндпоинт /metrics предоставляет агрегированные счётчики из локального журнала событий (число запросов, частоты ошибок, длительности, счётчики токенов) и состояние heartbeat индексатора. Он требует API-ключ и не содержит текстов запросов."
+  },
+  {
+    "tag": "p",
+    "en": "• The event journal itself is stored locally and is not transmitted anywhere by the product.",
+    "ru": "• Сам журнал событий хранится локально и не передаётся никуда продуктом."
+  },
+  {
+    "tag": "p",
+    "en": "The official website is a static page. It contains no analytics scripts and no third-party tracking services. It is hosted on GitHub Pages; the hosting provider's own practices are governed by the provider's privacy policy.",
+    "ru": "Официальный сайт — статическая страница. Он не содержит аналитических скриптов и сторонних сервисов отслеживания. Он размещён на GitHub Pages; практика самого хостинг-провайдера регулируется политикой конфиденциальности провайдера."
+  },
+  {
+    "tag": "h3",
+    "en": "9. Data Retention",
+    "ru": "9. Хранение и сроки"
+  },
+  {
+    "tag": "p",
+    "en": "The project defines fixed retention only where automation exists; elsewhere retention is controlled by the operator:",
+    "ru": "Проект определяет фиксированные сроки только там, где есть автоматизация; в остальном сроки контролируются оператором:"
+  },
+  {
+    "tag": "p",
+    "en": "• Event journal: daily files are removed automatically after RAG_EVENTS_RETENTION_DAYS (default 7 days).",
+    "ru": "• Журнал событий: дневные файлы удаляются автоматически по истечении RAG_EVENTS_RETENTION_DAYS (по умолчанию 7 дней)."
+  },
+  {
+    "tag": "p",
+    "en": "• Git history points (only when history indexing is enabled): at most RAG_HISTORY_KEEP versions per branch/path pair (default 20); age-based cleanup is disabled by default (RAG_HISTORY_MAX_AGE_DAYS = 0).",
+    "ru": "• Точки git-истории (только когда включена индексация истории): не более RAG_HISTORY_KEEP версий на пару ветка/путь (по умолчанию 20); очистка по возрасту по умолчанию выключена (RAG_HISTORY_MAX_AGE_DAYS = 0)."
+  },
+  {
+    "tag": "p",
+    "en": "• Current index points: no TTL and no automatic expiry. Points live until their source is removed or the affected files disappear from a source (orphan sweep).",
+    "ru": "• Текущие точки индекса: нет TTL и автоматического истечения. Точки живут, пока источник не удалён или пока затронутые файлы не исчезнут из источника (sweep сирот)."
+  },
+  {
+    "tag": "p",
+    "en": "• Qdrant snapshots created on the server: not deleted automatically.",
+    "ru": "• Снапшоты Qdrant, созданные на сервере: автоматически не удаляются."
+  },
+  {
+    "tag": "p",
+    "en": "• Control-plane audit log and backup archives: not cleaned automatically; the operator decides how long to keep them.",
+    "ru": "• Аудит control-plane и архивы резервных копий: автоматически не очищаются; оператор решает, как долго их хранить."
+  },
+  {
+    "tag": "p",
+    "en": "No other fixed retention periods exist. Operators should define their own retention and cleanup routines for snapshots, backups and audit logs.",
+    "ru": "Других фиксированных сроков хранения нет. Операторы должны определять собственные процедуры хранения и очистки для снапшотов, резервных копий и аудит-журналов."
+  },
+  {
+    "tag": "h3",
+    "en": "10. Data Deletion",
+    "ru": "10. Удаление данных"
+  },
+  {
+    "tag": "p",
+    "en": "Deletion mechanisms that exist in the product:",
+    "ru": "Механизмы удаления, существующие в продукте:"
+  },
+  {
+    "tag": "p",
+    "en": "• Removing a source: when a repository or external source is removed from the configuration, the indexer deletes all of its points from the index, including its history points for git sources.",
+    "ru": "• Удаление источника: когда репозиторий или внешний источник удаляется из конфигурации, индексатор удаляет все его точки из индекса, включая точки его истории для git-источников."
+  },
+  {
+    "tag": "p",
+    "en": "• Removed or changed files: the orphan sweep runs every indexing cycle and deletes points whose files no longer exist in the source state.",
+    "ru": "• Удалённые или изменённые файлы: sweep сирот запускается каждый цикл индексации и удаляет точки, файлы которых больше не существуют в состоянии источника."
+  },
+  {
+    "tag": "p",
+    "en": "• Full reindex: a control-plane trigger can reset indexer state and rebuild the index; stale points are then removed by the sweep.",
+    "ru": "• Полная переиндексация: триггер control-plane может сбросить состояние индексатора и перестроить индекс; устаревшие точки затем удаляются sweep'ом."
+  },
+  {
+    "tag": "p",
+    "en": "• Complete instance removal: there is no dedicated purge script. The standard path is Docker tooling: stop the services and remove the data volumes (Qdrant data, repository cache, event journal, control plane, model cache) and the .env file on the host. For the SQLite backend, removing the database file achieves the same.",
+    "ru": "• Полное удаление экземпляра: специального скрипта очистки нет. Стандартный путь — средства Docker: остановка сервисов и удаление томов с данными (данные Qdrant, кэш репозиториев, журнал событий, control plane, кэш модели) и файл .env на хосте. Для бэкенда SQLite удаление файла базы достигает того же."
+  },
+  {
+    "tag": "p",
+    "en": "• Backups: backup archives are deleted manually by the operator.",
+    "ru": "• Резервные копии: архивы резервных копий удаляются вручную оператором."
+  },
+  {
+    "tag": "p",
+    "en": "Because backups and snapshots are operator-managed, deleting indexed data from the live instance does not automatically delete existing backups. Operators must remove backup copies separately when required.",
+    "ru": "Поскольку резервные копии и снапшоты управляются оператором, удаление проиндексированных данных из работающего экземпляра не удаляет автоматически существующие резервные копии. Операторы должны отдельно удалять резервные копии, когда это требуется."
+  },
+  {
+    "tag": "h3",
+    "en": "11. Data Security",
+    "ru": "11. Безопасность данных"
+  },
+  {
+    "tag": "p",
+    "en": "Mechanisms that are implemented and active by default:",
+    "ru": "Механизмы, которые реализованы и активны по умолчанию:"
+  },
+  {
+    "tag": "p",
+    "en": "• API authentication: an API key is required for search, status and metrics endpoints; unknown or missing keys are rejected. The service refuses to start without any configured key, and placeholder keys are rejected.",
+    "ru": "• Аутентификация API: API-ключ требуется для эндпоинтов поиска, статуса и метрик; неизвестные или отсутствующие ключи отклоняются. Сервис отказывается запускаться без единого настроенного ключа, и ключи-заполнители отклоняются."
+  },
+  {
+    "tag": "p",
+    "en": "• Web panel authentication: user names with PBKDF2 password hashes, a mandatory session signing secret (the panel refuses to start without it), signed HttpOnly SameSite=Strict session cookies, login throttling (10 failed attempts per 5 minutes per IP), and server-side role checks (view/manage plus a separate sensitive permission).",
+    "ru": "• Аутентификация веб-панели: имена пользователей с PBKDF2-хэшами паролей, обязательный секрет подписи сессий (панель отказывается запускаться без него), подписанные HttpOnly cookie с SameSite=Strict, троттлинг входа (10 неудачных попыток за 5 минут на IP) и серверные проверки ролей (view/manage плюс отдельное право sensitive)."
+  },
+  {
+    "tag": "p",
+    "en": "• Network exposure: by default the API, MCP and panel bind to loopback only; Qdrant is not published to the host network at all and requires its API key.",
+    "ru": "• Сетевая доступность: по умолчанию API, MCP и панель привязаны только к loopback; Qdrant вообще не публикуется в\thost-сеть и требует свой API-ключ."
+  },
+  {
+    "tag": "p",
+    "en": "• Secret protection: secret scrubbing before indexing, redaction in logs and error messages, exclusion of secret store files, and connector tokens kept in memory only.",
+    "ru": "• Защита секретов: очистка секретов перед индексацией, вырезание секретов в журналах и сообщениях об ошибках, исключение файлов-хранилищ секретов и хранение токенов коннекторов только в памяти."
+  },
+  {
+    "tag": "p",
+    "en": "• Journal privacy: the event journal stores sanitized 120-character query previews, never full queries or documents; entries older than the retention window are deleted automatically.",
+    "ru": "• Приватность журнала: журнал событий хранит очищенные превью запросов длиной 120 символов, никогда полные запросы или документы; записи старше окна хранения удаляются автоматически."
+  },
+  {
+    "tag": "p",
+    "en": "Mechanisms that exist but are optional (disabled by default):",
+    "ru": "Механизмы, которые существуют, но опциональны (по умолчанию выключены):"
+  },
+  {
+    "tag": "p",
+    "en": "• requiring an API key for MCP requests (RAG_MCP_REQUIRE_KEY);",
+    "ru": "• требование API-ключа для MCP-запросов (RAG_MCP_REQUIRE_KEY);"
+  },
+  {
+    "tag": "p",
+    "en": "• scoped API keys with knowledge base, source and repository restrictions (RAG_ACL_FILE);",
+    "ru": "• API-ключи со скоупами с ограничениями по базе знаний, источнику и репозиторию (RAG_ACL_FILE);"
+  },
+  {
+    "tag": "p",
+    "en": "• tenant isolation with separate collection pairs per knowledge base (RAG_TENANT_ISOLATION);",
+    "ru": "• изоляция арендаторов с отдельными парами коллекций на базу знаний (RAG_TENANT_ISOLATION);"
+  },
+  {
+    "tag": "p",
+    "en": "• rate limiting and daily token quotas (RAG_RATE_LIMIT_RPM, RAG_QUOTA_TOKENS_PER_DAY);",
+    "ru": "• ограничение частоты запросов и дневные квоты токенов (RAG_RATE_LIMIT_RPM, RAG_QUOTA_TOKENS_PER_DAY);"
+  },
+  {
+    "tag": "p",
+    "en": "• the Secure flag on panel session cookies (RAG_WEB_COOKIE_SECURE).",
+    "ru": "• флаг Secure на cookie сессий панели (RAG_WEB_COOKIE_SECURE)."
+  },
+  {
+    "tag": "p",
+    "en": "Known limitations, stated honestly:",
+    "ru": "Известные ограничения, о которых сказано честно:"
+  },
+  {
+    "tag": "p",
+    "en": "• The application does not terminate TLS itself. Transport protection is the operator's responsibility: place RAG behind a reverse proxy with TLS, or use a private network or tunnel.",
+    "ru": "• Приложение само не завершает TLS. Защита транспорта — ответственность оператора: поместите RAG за обратный прокси с TLS или используйте частную сеть или туннель."
+  },
+  {
+    "tag": "p",
+    "en": "• The application does not set additional security headers (for example X-Frame-Options) and has no CORS configuration.",
+    "ru": "• Приложение не устанавливает дополнительные заголовки безопасности (например X-Frame-Options) и не имеет конфигурации CORS."
+  },
+  {
+    "tag": "p",
+    "en": "• The web panel can control the local Docker daemon through a mounted socket, which is a root-equivalent capability. It is mitigated by an operation allow-list and by keeping the panel off the public internet, but operators must treat panel access as highly privileged.",
+    "ru": "• Веб-панель может управлять локальным Docker-демоном через смонтированный сокет, что является возможностью, эквивалентной root. Это компенсируется списком разрешённых операций и тем, что панель держат вне публичного интернета, но операторы должны обращаться с доступом к панели как с высокопривилегированным."
+  },
+  {
+    "tag": "p",
+    "en": "• No security mechanism can guarantee absolute protection. RAG is designed with defense in depth, but the security of a deployed instance depends on the operator's configuration, infrastructure and updates.",
+    "ru": "• Ни один механизм безопасности не может гарантировать абсолютную защиту. RAG спроектирован с многоуровневой защитой, но безопасность развёрнутого экземпляра зависит от конфигурации, инфраструктуры и обновлений оператора."
+  },
+  {
+    "tag": "h3",
+    "en": "12. User and Administrator Responsibilities",
+    "ru": "12. Ответственности пользователя и администратора"
+  },
+  {
+    "tag": "p",
+    "en": "The operator of a self-hosted RAG instance is responsible for:",
+    "ru": "Оператор self-hosted экземпляра RAG отвечает за:"
+  },
+  {
+    "tag": "p",
+    "en": "• Infrastructure: deploying RAG on trusted infrastructure, keeping the system and its base images updated, and controlling network exposure.",
+    "ru": "• Инфраструктуру: развёртывание RAG на доверенной инфраструктуре, поддержание системы и базовых образов в обновлённом состоянии и контроль сетевой доступности."
+  },
+  {
+    "tag": "p",
+    "en": "• Access management: creating and rotating API keys, panel users and connector credentials; restricting who can reach the API, MCP and panel; enabling optional mechanisms (scoped keys, tenant isolation, rate limits, MCP key requirement) as needed.",
+    "ru": "• Управление доступом: создание и ротацию API-ключей, пользователей панели и учётных данных коннекторов; ограничение круга лиц, имеющих доступ к API, MCP и панели; включение опциональных механизмов (скоупованные ключи, изоляция арендаторов, лимиты частоты, требование ключа MCP) по мере необходимости."
+  },
+  {
+    "tag": "p",
+    "en": "• Credential protection: storing .env with restrictive permissions, not committing it to version control, and rotating secrets if exposure is suspected. Note that full-instance backup archives include the .env file and must be protected accordingly.",
+    "ru": "• Защиту учётных данных: .env должен храниться с ограниченными правами и не должен попадать в систему контроля версий; секреты следует ротировать при подозрении на компрометацию. Заметьте: архивы полного резервного копирования включают файл .env и должны защищаться соответствующим образом."
+  },
+  {
+    "tag": "p",
+    "en": "• External integrations: deciding which sources and outbound channels to enable, and reviewing what data each configured integration transmits.",
+    "ru": "• Внешние интеграции: решение о том, какие источники и исходящие каналы включать, и проверку того, какие данные передаёт каждая настроенная интеграция."
+  },
+  {
+    "tag": "p",
+    "en": "• Backups: creating, storing (ideally encrypted) and deleting backup copies in line with their own policies.",
+    "ru": "• Резервное копирование: создание, хранение (в идеале в зашифрованном виде) и удаление резервных копий в соответствии со своими политиками."
+  },
+  {
+    "tag": "p",
+    "en": "• Data deletion: removing indexed data, snapshots and backups when required, including backups of data deleted from the live instance.",
+    "ru": "• Удаление данных: удаление проиндексированных данных, снапшотов и резервных копий, когда это требуется, включая резервные копии данных, удалённых из работающего экземпляра."
+  },
+  {
+    "tag": "p",
+    "en": "• Legal compliance: ensuring that indexing the chosen content complies with applicable law, including data protection law for any personal data present in the indexed corpus.",
+    "ru": "• Соблюдение законодательства: обеспечение того, что индексация выбранного содержимого соответствует применимому законодательству, включая законодательство о защите данных для любых персональных данных, присутствующих в проиндексированном корпусе."
+  },
+  {
+    "tag": "p",
+    "en": "The developer provides the software under the Apache License 2.0 \"as is\", without warranties, and is not responsible for the configuration, operation or data of instances deployed by operators.",
+    "ru": "Разработчик предоставляет программное обеспечение на условиях лицензии Apache License 2.0 «как есть», без гарантий, и не отвечает за конфигурацию, эксплуатацию или данные экземпляров, развёрнутых операторами."
+  },
+  {
+    "tag": "h3",
+    "en": "13. Changes to This Privacy Policy",
+    "ru": "13. Изменения этой политики"
+  },
+  {
+    "tag": "p",
+    "en": "This policy is versioned together with the software in the repository (PRIVACY.md for English, PRIVACY.ru.md for Russian). Changes are published through repository commits and releases; the \"Last updated\" date at the top of the document reflects the latest revision. The website section reproduces the current policy text and is updated together with the repository files. Material changes to data handling behavior will be reflected here in the same release that introduces them.",
+    "ru": "Эта политика версионируется вместе с программным обеспечением в репозитории (PRIVACY.md для английской версии, PRIVACY.ru.md для русской). Изменения публикуются через коммиты и релизы репозитория; дата «Последнее обновление» вверху документа отражает последнюю ревизию. Раздел на сайте воспроизводит текст актуальной политики и обновляется вместе с файлами репозитория. Существенные изменения в поведении обработки данных будут отражены здесь в том же релизе, который их вносит."
+  },
+  {
+    "tag": "h3",
+    "en": "14. Contact",
+    "ru": "14. Контакты"
+  },
+  {
+    "tag": "p",
+    "en": "Public channels to reach the project maintainer:",
+    "ru": "Публичные каналы связи с разработчиком проекта:"
+  },
+  {
+    "tag": "p",
+    "en": "• Igor Demin — project maintainer.",
+    "ru": "• Igor Demin — разработчик проекта."
+  },
+  {
+    "tag": "p",
+    "en": "• GitHub: github.com/Ascaronus/RAG (public issues and discussions)",
+    "ru": "• GitHub: github.com/Ascaronus/RAG (публичные задачи и обсуждения)"
+  },
+  {
+    "tag": "p",
+    "en": "• Email: vicommsk@gmail.com",
+    "ru": "• Email: vicommsk@gmail.com"
+  },
+  {
+    "tag": "p",
+    "en": "• Discord: @giper_kh",
+    "ru": "• Discord: @giper_kh"
+  },
+  {
+    "tag": "p",
+    "en": "• Phone: +381638854907",
+    "ru": "• Телефон: +381638854907"
+  },
+  {
+    "tag": "p",
+    "en": "For security vulnerability reports, please see the SECURITY.md file in the repository.",
+    "ru": "Для сообщений об уязвимостях безопасности см. файл SECURITY.md в репозитории."
+  }
+]
