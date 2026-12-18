@@ -62,11 +62,46 @@ function closeMenus() {
   $('#language').setAttribute('aria-expanded','false');
   $('#menu').setAttribute('aria-expanded','false');
 }
-function linkToSection() {
-  all('#choices a').forEach(link => { link.hash = location.hash; });
+// A fragment records the last link clicked, not the current reading position.
+const landmarks = () => all('.hero, #savings, .actions, .scene, #features, #architecture, #technologies, #integrations, #start, footer');
+choices.addEventListener('click', event => {
+  const link = event.target.closest('a');
+  if (!link || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  closeMenus();
+  if (link.lang === lang) {
+    event.preventDefault();
+    $('#language').focus({preventScroll:true});
+    return;
+  }
+  const blocks = landmarks();
+  const index = scrollY === 0 ? -1 : blocks.findLastIndex(node => node.getBoundingClientRect().top <= 125);
+  const position = {
+    url: link.href, time: Date.now(), index,
+    top: index < 0 ? scrollY : blocks[index].getBoundingClientRect().top,
+    bottom: scrollY + innerHeight >= root.scrollHeight - 2,
+    expanded: $('#savings').open, stage, mode
+  };
+  try { sessionStorage.setItem('rag-position',JSON.stringify(position)); } catch {}
+});
+function restorePosition() {
+  let pos;
+  try {
+    pos = JSON.parse(sessionStorage.getItem('rag-position'));
+    sessionStorage.removeItem('rag-position');
+  } catch { return; }
+  if (!pos || pos.url !== location.href || Date.now()-pos.time > 15000) return;
+  $('#savings').open = pos.expanded;
+  showStep(pos.stage);
+  showMode(pos.mode);
+  const move = () => {
+    const block = landmarks()[pos.index];
+    const y = block ? scrollY + block.getBoundingClientRect().top - pos.top : pos.top;
+    scrollTo({top: pos.bottom ? root.scrollHeight : y, behavior:'instant'});
+  };
+  move();
+  const initial = scrollY;
+  document.fonts.ready.then(() => { if (scrollY === initial) move(); });
 }
-linkToSection();
-window.addEventListener('hashchange',linkToSection);
 $('#language').onclick = () => {
   const open = choices.hidden;
   closeMenus();
@@ -142,39 +177,26 @@ policy.addEventListener('close',schedule);
 
 window.addEventListener('hashchange',()=>{ if (location.hash === '#privacy') openPolicy(); });
 // Replayable example only. Never contact a visitor's local MCP endpoint.
-const examples = [
-  { key: 'RAG_POLL_SECONDS', value: '300', line: 61 },
-  { key: 'RAG_REPOS', value: 'example-org/example-repo:main,example-org/another-repo:main', line: 60 }
-];
-let step = 0, param = 0;
+let step = 0;
 function showDemo(n) {
   step = n;
-  const item = examples[param];
   dialog.dataset.step = String(n);
+  $('#lookup').hidden = n !== 1;
+  $('#ticket').hidden = n !== 2;
+  $('#demo-source').hidden = n === 2;
   $('#demo-text').textContent = [words.demoConnect,words.demoSearch,words.demoResult][n];
-  $('#parameters').hidden = n !== 1;
-  all('#parameters button').forEach((button,i) => button.setAttribute('aria-pressed',String(i === param)));
   all('#demo-steps button').forEach((button,i) => button.setAttribute('aria-pressed',String(i === n)));
-  $('#filename').textContent = ['opencode.json','MCP · search_code','Ascaronus/RAG · .env.example'][n];
-  $('#sample').textContent = [
-    JSON.stringify(JSON.parse(scripts[2])),
-    'search_code(query="' + item.key + '", limit=1)',
-    item.key + '=' + item.value
-  ][n];
+  $('#filename').textContent = ['OpenCode · MCP', 'YouTrack · AUTH-218', 'OpenCode · YouTrack / AUTH-218'][n];
+  $('#sample').textContent = [words.ask,words.criteria,words.reply][n];
   $('#sample-copy').textContent = words.copy;
-  const source = $('#demo-source');
-  source.textContent = n === 2 ? '.env.example ↗' : 'MCP.md ↗';
-  source.href = 'https://github.com/Ascaronus/RAG/blob/' + (n === 2 ?
-    '740645f3186786828bb8830c611cd50b4fbeeb34/.env.example#L' + item.line : 'main/docs/MCP.md');
   $('#advance').textContent = n === 2 ? words.restart : words.next;
   $('#mini-core').innerHTML = sculpture(.66 + .36*n,.35,n === 1 ? .8 : .15,0,root.dataset.theme==='light')
     .replaceAll('id="','id="demo-').replaceAll('url(#','url(#demo-');
 }
 all('#demo-steps button').forEach((button,i) => button.onclick = () => showDemo(i));
-all('#parameters button').forEach((button,i) => button.onclick = () => {param = i; showDemo(1);});
+$('#ticket').onclick = () => showDemo(1);
 $('#advance').onclick = () => showDemo((step + 1) % 3);
 $('#demo').onclick = () => {
-  param = 0;
   showDemo(0);
   dialog.showModal();
   dialog.scrollTop = 0;
@@ -277,10 +299,10 @@ async function loadSourceLocale() {
     selected.setAttribute('aria-current','page');
   }
   if (code === 'ru') $('#privacy').href = $('#privacy').href.replace('PRIVACY.md','PRIVACY.ru.md');
-  if (code === 'en') $('[data-t=title]').textContent = words.title.replace('for all your','for\u00a0all\u00a0your');
   showStep(stage);
 }
 function startPage() {
+  restorePosition();
   updateMotion();
   if (location.hash === '#privacy') requestAnimationFrame(openPolicy);
   paint();
