@@ -25,7 +25,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 
 ### Что покрывают тесты
 
-В `tests/` — **58 файла** `test_*.py` (+ `conftest.py` с фикстурами: dummy
+В `tests/` — **67 файлов** `test_*.py` (+ `conftest.py` с фикстурами: dummy
 `RAG_API_KEYS`, `RAG_WEB_SESSION_SECRET`, пользователи панели для тестов
 входа). Тесты покрывают чистую логику без живого Qdrant и модели
 эмбеддингов. Группы файлов:
@@ -60,6 +60,8 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | уведомления | `test_notify.py` (webhook-доставка, ретраи) |
 | MCP-сервер | `test_mcp_auth.py` (извлечение ключа клиента, ClientKeyMiddleware, канальность без импорта SDK), `test_mcp_server.py` (проводка ключа клиента и канала в заголовки API, stdio fail-fast) |
 | OCR | `test_ocr.py` (клиент внешнего OCR-эндпоинта) |
+| экстракторы | `test_extractors_odf.py`, `test_extractors_rtf.py`, `test_extractors_epub.py` (фикстуры ODF/RTF/EPUB собираются в памяти, чистая stdlib), `test_extractors_office.py` (реальные python-docx/openpyxl/python-pptx — входят в dev extras), `test_extractors_images.py` (маршрутизация в OCR, детерминированный пропуск без эндпоинта) |
+| провайдеры | `test_providers_registry.py` (реестр и иерархия ошибок), `test_providers_embeddings.py` (фейковый транспорт: payload, батчи, размерность, отсутствие утечки ключа), `test_providers_rerank.py` (адаптер и ленивый импорт), `test_providers_processors.py` (кастомные хуки в диспетче `extract()`) |
 | тюнинг и бенчмарки | `test_tuning.py` (`rag.tuning`: grid, evaluation, selection, report, CLI), `test_bench.py` (смоук-тесты логики `bench/`) |
 | версионирование | `test_version.py` (согласованность `VERSION` и `rag.__version__`) |
 

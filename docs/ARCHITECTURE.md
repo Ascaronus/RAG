@@ -134,9 +134,12 @@ Kiwi TCMS (JSON-RPC), Confluence, лог-файлы, веб-страницы б�
 и источник не участвует в цикле. Git — встроенный источник: цикл ведёт
 `sync.py` по списку `RAG_REPOS` (клон/pull через git), а его git-механика
 (`gitops.py`) лежит в `rag/indexer/sources/` рядом с остальными коннекторами.
-Документы (PDF/Office/сканы) проходят через экстракторы
-(`rag/indexer/extractors/`: `pdf.py`, `office.py`, опциональный внешний OCR —
-`ocr.py` при заданном `RAG_OCR_URL`).
+Документы (PDF/Office/ODF/RTF/EPUB/сканы и изображения) проходят через
+экстракторы (`rag/indexer/extractors/`: `pdf.py`, `office.py`, stdlib-экстракторы
+`odf.py`/`rtf.py`/`epub.py`, `images.py` и опциональный внешний OCR —
+`ocr.py` при заданном `RAG_OCR_URL`). Бэкенды заменяемых компонентов поиска
+(эмбеддинги, реранкер, обработчики документов) создаются через реестр
+провайдеров (`rag/providers/`): см. [PROVIDERS.md](PROVIDERS.md).
 
 Порядок записи намеренный (`rag/indexer/indexing.py`): источник истины — sha256
 содержимого; id чанка content-addressed (`uuid5(sha256(text))`) — повтор не
@@ -157,10 +160,10 @@ Kiwi TCMS (JSON-RPC), Confluence, лог-файлы, веб-страницы б�
 ```mermaid
 flowchart LR
     src["источники<br/>(git, трекеры, TCMS, логи, web)"] --> conn["коннекторы<br/>rag/indexer/sources/"]
-    conn --> extract["извлечение текста<br/>pdf / office / OCR (опционально)"]
+    conn --> extract["извлечение текста<br/>pdf / office / odf / rtf / epub / OCR (опционально)"]
     extract --> scrub["вырезание секретов<br/>rag/secrets.py"]
     scrub --> chunk["чанкинг (96 токенов)<br/>rag/chunking.py"]
-    chunk --> embed["эмбеддинги FastEmbed/ONNX<br/>CPU"]
+    chunk --> embed["эмбеддинги<br/>FastEmbed/ONNX или внешний API (провайдер)"]
     embed --> store["запись в хранилище<br/>Qdrant: code + code_lex<br/>или SQLite: points + FTS5"]
     store --> state["state.json / claims<br/>graph.json, kb-теги"]
     state --> journal["события в rag-events<br/>(поток indexing)"]

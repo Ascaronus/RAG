@@ -105,6 +105,8 @@ secrets:
   awsSecretAccessKey: ""
   # Slack bot token for the channels connector (SLACK_BOT_TOKEN)
   slackBotToken: ""
+  # Bearer token for the external embedding endpoint (RAG_EMBED_API_KEY)
+  embedApiKey: ""
   # OCR API key for the indexer's external OCR service (RAG_OCR_API_KEY)
   ocrApiKey: ""
 
@@ -176,6 +178,20 @@ config:
   gdriveMaxFileKb: ""
   # GDRIVE_MAX_FILES (default 500 in code)
   gdriveMaxFiles: ""
+  # Embedding provider: "fastembed" (default — local ONNX model) or "openai"
+  # (external OpenAI-compatible embedding endpoint). With "openai" set
+  # embedApiUrl/embedApiModel too; the endpoint's vector dimension must equal
+  # EMBED_DIM.
+  embedProvider: ""
+  # Full endpoint URL (OpenAI-compatible POST /embeddings), e.g.
+  # http://127.0.0.1:11434/v1/embeddings
+  embedApiUrl: ""
+  # Model name sent in the request payload
+  embedApiModel: ""
+  # RAG_EMBED_API_BATCH (default 32 in code)
+  embedApiBatch: ""
+  # RAG_EMBED_API_TIMEOUT in seconds (default 60 in code)
+  embedApiTimeout: ""
   # RAG_VECTOR_BACKEND: "qdrant" (default) or "sqlite"; api and indexer must
   # use the same backend (and the same file when sqlite)
   vectorBackend: ""

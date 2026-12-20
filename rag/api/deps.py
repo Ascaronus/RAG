@@ -160,12 +160,12 @@ _model = None
 
 
 def get_model():
-    """Lazy FastEmbed session (the model download/load happens on first search)."""
+    """Lazy embedding session (the model download/load happens on first search)."""
     global _model
     if _model is None:
-        from fastembed import TextEmbedding
+        from rag.providers import get_embedding_provider
 
-        _model = TextEmbedding(model_name=config.EMBED_MODEL)
+        _model = get_embedding_provider()
     return _model
 
 

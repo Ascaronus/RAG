@@ -1728,3 +1728,44 @@ Google Drive (файлы папок). С этого инкремента все 
   api/indexer/mcp/web (теги 0.8.3a3 и latest) в GHCR. CI PR #60: все 6 проверок
   зелёные (pytest + сборка четырёх docker-образов, включая слой google-auth
   индексатора).
+
+## TB-66 (фаза 1, инкремент 4): универсальный пайплайн документов и провайдеры компонентов поиска
+
+- **Слой извлечения документов** (`rag/indexer/extractors/`): новые форматы на
+  чистой stdlib — ODT/ODS/ODP (`odf.py`, zipfile + ElementTree: заголовки с
+  `#`-префиксами, списки, таблицы, листы с `office:value`, кап повторов ячеек
+  64; заметки ODP не индексируются), RTF (`rtf.py`, токенизатор с
+  destination-группами и escape-последовательностями `\uN`/`\'hh`), EPUB
+  (`epub.py`, container.xml → OPF → spine, заголовки h1–h6, script/style
+  пропускаются); изображения (`.png/.jpg/.jpeg/.tif/.tiff/.webp`)
+  маршрутизируются во внешний OCR (`images.py`), без `RAG_OCR_URL` —
+  детерминированный пропуск (`NoTextLayer`). Апгрейды офисного слоя: таблицы
+  внутри слайдов PPTX (GraphicFrame) и структура заголовков DOCX
+  (Heading 1–6/Title → markdown-префиксы). Новых runtime-зависимостей ноль.
+- **Провайдеры поисковых компонентов** (`rag/providers/`): реестр
+  `kind -> name -> фабрика` (паттерн `sources/registry.py`, известному имени с
+  битой конфигурацией — `ProviderConfigError` fail-fast); протокол
+  `EmbeddingProvider` и бэкенды `FastEmbedProvider` (локальная модель,
+  поведение старта не меняется) и `OpenAICompatProvider` (внешний
+  OpenAI-совместимый эндпоинт: батчи, сортировка по `index`, сверка
+  размерности с `EMBED_DIM`, инъектируемый транспорт, ключ и тело ответа не
+  попадают в сообщения об ошибках); `RerankerProvider` с адаптером
+  cross-encoder; `DocumentProcessor` с подключаемыми хуками
+  `register_processor`/`processor_for` — кастомный обработчик имеет приоритет
+  над встроенной диспетчеризацией `extract()` и его расширения попадают в
+  `available_exts()`. Wiring: `indexer/main.py` и `api/deps.py` создают модель
+  через `get_embedding_provider()`; выбор бэкенда — `RAG_EMBED_PROVIDER`
+  (`fastembed` по умолчанию) и `RAG_EMBED_API_*`. `VectorStore`
+  (`rag/store.py`) уже является search provider interface — задокументирован,
+  без дублирования.
+- k8s-чарт (configmap/secret/values): опциональные блоки `RAG_EMBED_PROVIDER`,
+  `RAG_EMBED_API_URL/MODEL/BATCH/TIMEOUT` и секрет `RAG_EMBED_API_KEY`.
+- Документация: PROVIDERS.md (новый), INDEXING.md, CONFIGURATION.md,
+  ARCHITECTURE.md, README.md/README.ru.md, TESTING.md, DEVELOPMENT.md,
+  docs/README.md.
+- Тесты: `tests/test_extractors_{odf,rtf,epub,images,office}.py` (46 тестов) и
+  `tests/test_providers_{registry,embeddings,rerank,processors}.py` (42 теста)
+  — офлайн: фикстуры в памяти и инъекция транспорта; библиотеки экстракторов
+  (pypdf, python-docx, openpyxl, python-pptx) добавлены в dev extras — реальные
+  пути извлечения Office/PDF тестируются в CI. Полный набор: 1244 passed.
+- Бамп версии 0.8.3a3 -> 0.8.3a4 (VERSION, `__version__`, appVersion чарта).
