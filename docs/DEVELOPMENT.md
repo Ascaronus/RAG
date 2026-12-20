@@ -34,6 +34,11 @@ RAG/
 │   ├── quotas.py            # квоты и лимиты: RPM на principal, токенов в сутки, кап точек
 │   ├── tenant.py            # изоляция индекса по арендаторам: имена коллекций, fan-out, гейт ключей
 │   ├── backup.py            # снапшот/восстановление коллекций (python -m rag.backup snapshot|restore)
+│   ├── providers/           # сменяемые компоненты поиска (реестр + протоколы)
+│   │   ├── registry.py      # kind -> name -> фабрика (register_provider/create_provider)
+│   │   ├── embeddings.py    # EmbeddingProvider: fastembed и OpenAI-совместимый API
+│   │   ├── rerank.py        # RerankerProvider: адаптер cross-encoder
+│   │   └── processors.py    # DocumentProcessor: встроенные экстракторы + кастомные хуки
 │   ├── api/                 # REST API (FastAPI, :8080)
 │   │   ├── main.py          # сборка приложения (routes: health, status, search, metrics)
 │   │   ├── settings.py      # настройки поиска, реранкера, API-ключи
@@ -61,7 +66,7 @@ RAG/
 │   │   │                    #   youtrack, youtrack_att, jira, kiwi, confluence,
 │   │   │                    #   logs, local_files, notion, s3, slack, gdrive,
 │   │   │                    #   web_pages
-│   │   └── extractors/      # извлечение текста: pdf, office, ocr (внешний эндпоинт)
+│   │   └── extractors/      # извлечение текста: pdf, office, odf, rtf, epub, изображения (внешний OCR)
 │   ├── mcp/                 # MCP-сервер (тонкий прокси к API, python -m rag.mcp)
 │   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
 │   │   ├── server.py        # FastMCP: tools search_code, list_repos

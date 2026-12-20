@@ -52,8 +52,6 @@ import sys
 import time
 from datetime import datetime
 
-from fastembed import TextEmbedding
-
 from rag import control, events, notify
 from rag.indexer import models as embed_models
 from rag.indexer import schedule
@@ -63,6 +61,7 @@ from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
 from rag.indexer.store import ensure_collection, ensure_tenant_collections
 from rag.indexer.sync import sync_all
+from rag.providers import get_embedding_provider
 
 # while window-paused the loop wakes this often: the heartbeat (the liveness
 # signal) must not go stale during a sleep that can last hours
@@ -134,7 +133,7 @@ def main():
             time.sleep(5)
     else:
         sys.exit("Qdrant unavailable")
-    model = TextEmbedding(default["model"])
+    model = get_embedding_provider(default["model"])
     print("model loaded", flush=True)
     events.prune_old()
     state = load_state()

@@ -112,6 +112,21 @@ data:
   {{- with .Values.config.gdriveMaxFiles }}
   GDRIVE_MAX_FILES: {{ . | quote }}
   {{- end }}
+  {{- with .Values.config.embedProvider }}
+  RAG_EMBED_PROVIDER: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.embedApiUrl }}
+  RAG_EMBED_API_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.embedApiModel }}
+  RAG_EMBED_API_MODEL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.embedApiBatch }}
+  RAG_EMBED_API_BATCH: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.embedApiTimeout }}
+  RAG_EMBED_API_TIMEOUT: {{ . | quote }}
+  {{- end }}
   {{- with .Values.config.vectorBackend }}
   RAG_VECTOR_BACKEND: {{ . | quote }}
   {{- end }}

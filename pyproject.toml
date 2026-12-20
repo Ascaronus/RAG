@@ -24,6 +24,13 @@ dev = [
     # MCP server tests: the streamable-http client/server chain. Pinned to the
     # 1.x line — v2 restructures the modules (the Dockerfiles pin mcp==1.13.1).
     "mcp>=1.13,<2",
+    # Extractor libraries (docker/indexer-extractors-requirements.txt is the
+    # deployment source of truth; this list lets the test suite exercise the
+    # real extraction paths from a source checkout — CI and local dev).
+    "pypdf>=4",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "python-pptx>=0.6",
 ]
 
 [tool.setuptools.dynamic]
