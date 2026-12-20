@@ -102,7 +102,9 @@ ONNX cross-encoder (`rag/api/services/rerank.py`, ленивый импорт �
 bool`, `extract(body, filename) -> str`. Встроенный процессор `extractors`
 делегирует слою экстракторов (`rag/indexer/extractors/` — см.
 [INDEXING.md](INDEXING.md), раздел «Извлечение текста»): форматы, ленивые
-библиотеки, внешний OCR.
+библиотеки, блок метаданных документа (`=== Document metadata ===`), маркеры
+страниц PDF (`=== Page N ===`), постраничный OCR сканированных страниц и OCR
+встроенных изображений DOCX.
 
 ### Подключаемые пользовательские обработчики
 
@@ -144,8 +146,9 @@ register_processor(WikiProcessor())
 
 | Система | Как подключается |
 |---|---|
-| Tesseract OCR / PaddleOCR | sidecar-контейнер, отдающий multipart-контракт `RAG_OCR_URL` (поле `file`, ответ `text/plain` или JSON `{"text": ...}`) |
-| Docling / Apache Tika | отдельный сервис + собственный `DocumentProcessor` через `register_processor` (или внешний OCR-контракт, если нужен только текст) |
+| Tesseract OCR / PaddleOCR | sidecar-контейнер, отдающий multipart-контракт `RAG_OCR_URL` (поле `file`, ответ `text/plain` или JSON `{"text": ...}`); контракт уже обслуживает постраничный OCR PDF и встроенные изображения DOCX |
+| Docling / Apache Tika | отдельный сервис + собственный `DocumentProcessor` через `register_processor` (или внешний OCR-контракт, если нужен только текст); через эту же точку подключаются многоколоночная вёрстка, таблицы внутри PDF и математические формулы |
+| Данные диаграмм и графиков (PPTX/XLSX) | собственный `DocumentProcessor` через `register_processor`: chart-API python-pptx/openpyxl уже есть в образе индексатора, стратегия извлечения (series/categories/values) — на стороне подключаемого процессора |
 | Внешние embedding-API | `RAG_EMBED_PROVIDER=openai` (OpenAI-совместимый протокол) |
 
 Критерии выбора конкретной библиотеки (качество, лицензия, производительность,

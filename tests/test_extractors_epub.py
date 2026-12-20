@@ -2,7 +2,8 @@
 
 Fixtures are minimal EPUB packages built in memory (zipfile + string XML):
 META-INF/container.xml -> OPS/package.opf -> XHTML chapters. No network, no
-external files. Coverage: document title as the first line, ``#`` heading
+external files. Coverage: the ``=== Document metadata ===`` block (full
+dc:* mapping, backward compatibility without metadata), ``#`` heading
 prefixes, chapter order, script/style/head dropped, entities decoded, path
 resolution with ``../``, missing chapter files skipped silently, non-XHTML
 spine items skipped, corrupt/empty EPUBs -> ``ExtractorError``, and the
@@ -88,7 +89,7 @@ CH2 = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def test_epub_title_headings_order_and_entities():
+def test_epub_metadata_block_headings_order_and_entities():
     epub = _build_epub(
         _opf(
             manifest=[
@@ -106,7 +107,10 @@ def test_epub_title_headings_order_and_entities():
     )
     result = extract_epub(epub)
     assert result == (
-        "Test Book\n\n"
+        "=== Document metadata ===\n"
+        "Title: Test Book\n"
+        "Author: Test Author"
+        "\n\n"
         "# Chapter One\n\n"
         "First paragraph with & entity and <tag>.\n\n"
         "item one\n\n"
@@ -148,7 +152,13 @@ def test_epub_path_resolution_with_dotdot():
         ),
         {"text/ch0.xhtml": "<html><body><p>resolved via dotdot</p></body></html>"},
     )
-    assert extract_epub(epub) == "Test Book\n\nresolved via dotdot"
+    assert extract_epub(epub) == (
+        "=== Document metadata ===\n"
+        "Title: Test Book\n"
+        "Author: Test Author"
+        "\n\n"
+        "resolved via dotdot"
+    )
 
 
 def test_epub_non_xhtml_spine_items_skipped():
@@ -172,17 +182,58 @@ def test_epub_non_xhtml_spine_items_skipped():
     assert "First paragraph" in result
 
 
-def test_epub_without_title_starts_with_chapter():
+def test_epub_without_metadata_starts_with_chapter():
     epub = _build_epub(
         _opf(
             title="",
+            creator="",
             manifest=['<item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>'],
             spine=['<itemref idref="ch1"/>'],
         ),
         {"OPS/text/ch1.xhtml": CH1},
     )
     result = extract_epub(epub)
+    # no metadata at all: no block, the chapters start the document
+    assert "Document metadata" not in result
     assert result.startswith("# Chapter One")
+
+
+FULL_META_OPF = """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:test-epub</dc:identifier>
+    <dc:title>Full Book</dc:title>
+    <dc:creator>Full Author</dc:creator>
+    <dc:subject>Fiction</dc:subject>
+    <dc:description>Blurb text</dc:description>
+    <dc:date>2021-03-04T05:06:07Z</dc:date>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>
+"""
+
+
+def test_epub_metadata_full_mapping():
+    epub = _build_epub(
+        FULL_META_OPF,
+        {"OPS/text/ch1.xhtml": "<html><body><p>body text</p></body></html>"},
+    )
+    result = extract_epub(epub)
+    assert result == (
+        "=== Document metadata ===\n"
+        "Title: Full Book\n"
+        "Author: Full Author\n"
+        "Subject: Fiction\n"
+        "Description: Blurb text\n"
+        "Created: 2021-03-04"  # dc:date normalized to YYYY-MM-DD
+        "\n\n"
+        "body text"
+    )
 
 
 def test_epub_corrupt_or_empty_raises():
@@ -222,7 +273,13 @@ def test_extract_dispatch_epub():
         ),
         {"OPS/text/ch1.xhtml": "<html><body><p>dispatched epub</p></body></html>"},
     )
-    assert extract(epub, "doc.EPUB") == "Test Book\n\ndispatched epub"
+    assert extract(epub, "doc.EPUB") == (
+        "=== Document metadata ===\n"
+        "Title: Test Book\n"
+        "Author: Test Author"
+        "\n\n"
+        "dispatched epub"
+    )
 
 
 def test_epub_ext_always_available():

@@ -3,17 +3,20 @@ html.parser).
 
 Structure followed: the ZIP package holds ``META-INF/container.xml`` whose
 ``rootfile@full-path`` points at the OPF package document; the OPF lists the
-metadata (``dc:title``, ``dc:creator``), the manifest (id -> href/media-type)
-and the spine (reading order). Chapter files are XHTML documents resolved
-relative to the OPF directory (``../`` and percent-escapes handled).
+metadata (``dc:title``, ``dc:creator``, ``dc:subject``, ``dc:description``,
+``dc:date``), the manifest (id -> href/media-type) and the spine (reading
+order). Chapter files are XHTML documents resolved relative to the OPF
+directory (``../`` and percent-escapes handled).
 
 Each XHTML chapter is flattened with ``html.parser``: block-level tags
 (p, div, h1-h6, li, tr, br, section, article, header, footer, blockquote,
 pre) become line breaks, ``h1``-``h6`` become ``#``-prefixed markdown
 headings, ``script``/``style``/``head`` content is dropped, character
 entities are decoded (``convert_charrefs``), whitespace inside a line is
-collapsed. Chapters are joined with blank lines; ``dc:title`` (when present)
-is the first line of the result.
+collapsed. Chapters are joined with blank lines; the OPF metadata (when
+present) is prepended as a ``=== Document metadata ===`` block (see
+``.metadata``), so a document without metadata extracts as the chapters
+alone.
 
 Limitations (deliberate):
 - images, CSS and fonts are ignored (no OCR in this module);
@@ -34,6 +37,7 @@ import zipfile
 from html.parser import HTMLParser
 
 from . import ExtractorError
+from .metadata import format_metadata
 
 _OPF_NS = "http://www.idpf.org/2007/opf"
 _DC_NS = "http://purl.org/dc/elements/1.1/"
@@ -121,22 +125,38 @@ def _read_opf_path(zf: zipfile.ZipFile) -> str:
     raise ExtractorError("EPUB unreadable: container.xml has no rootfile")
 
 
-def _parse_opf(zf: zipfile.ZipFile, opf_path: str):
-    """OPF package document -> (title, creator, manifest, spine idrefs).
+def _dc_fields(metadata_el) -> dict:
+    """Canonical metadata fields from the OPF ``<metadata>`` element.
 
-    manifest: {id: (media-type, href)}; spine: ordered list of idrefs.
+    Maps ``dc:title``/``dc:creator``/``dc:subject``/``dc:description``/
+    ``dc:date`` onto the canonical keys (see ``.metadata``); missing or
+    empty elements are skipped.
+    """
+    fields: dict[str, str] = {}
+    for local, canonical in (
+        ("title", "Title"),
+        ("creator", "Author"),
+        ("subject", "Subject"),
+        ("description", "Description"),
+        ("date", "Created"),
+    ):
+        elem = metadata_el.find(f"{{{_DC_NS}}}{local}")
+        if elem is not None and elem.text and elem.text.strip():
+            fields[canonical] = elem.text.strip()
+    return fields
+
+
+def _parse_opf(zf: zipfile.ZipFile, opf_path: str):
+    """OPF package document -> (metadata fields, manifest, spine idrefs).
+
+    fields: canonical-key mapping of the dc:* metadata elements (see
+    ``_dc_fields``); manifest: {id: (media-type, href)}; spine: ordered list
+    of idrefs.
     """
     raw = zf.read(opf_path)  # KeyError -> ExtractorError outside
     root = ET.fromstring(raw)
-    title = creator = ""
     metadata = root.find(f"{{{_OPF_NS}}}metadata")
-    if metadata is not None:
-        title_el = metadata.find(f"{{{_DC_NS}}}title")
-        if title_el is not None and title_el.text:
-            title = title_el.text.strip()
-        creator_el = metadata.find(f"{{{_DC_NS}}}creator")
-        if creator_el is not None and creator_el.text:
-            creator = creator_el.text.strip()
+    fields = _dc_fields(metadata) if metadata is not None else {}
     manifest: dict[str, tuple[str, str]] = {}
     manifest_el = root.find(f"{{{_OPF_NS}}}manifest")
     if manifest_el is not None:
@@ -156,7 +176,7 @@ def _parse_opf(zf: zipfile.ZipFile, opf_path: str):
                 idref = itemref.get("idref")
                 if idref:
                     spine.append(idref)
-    return title, creator, manifest, spine
+    return fields, manifest, spine
 
 
 def _is_chapter(media_type: str, href: str) -> bool:
@@ -174,18 +194,22 @@ def _resolve(opf_path: str, href: str) -> str:
 
 
 def extract_epub(body: bytes) -> str:
-    """EPUB bytes -> text: ``dc:title`` first (when present), then the chapters.
+    """EPUB bytes -> text: the metadata block (when present), then the chapters.
+
+    The OPF dc:* metadata (title/creator/subject/description/date) is
+    prepended as a ``=== Document metadata ===`` block (see ``.metadata``);
+    a document without metadata extracts as the chapters alone.
 
     Exceptions:
         ExtractorError : not a ZIP / no container.xml / no rootfile / OPF
                          unreadable / no readable chapter in the spine.
     """
-    title = ""
+    fields: dict[str, str] = {}
     chapters: list[str] = []
     try:
         with zipfile.ZipFile(io.BytesIO(body)) as zf:
             opf_path = _read_opf_path(zf)
-            title, _creator, manifest, spine = _parse_opf(zf, opf_path)
+            fields, manifest, spine = _parse_opf(zf, opf_path)
             for idref in spine:
                 item = manifest.get(idref)
                 if item is None:
@@ -207,6 +231,9 @@ def extract_epub(body: bytes) -> str:
         raise ExtractorError(f"EPUB unreadable: {e}") from None
     if not chapters:
         raise ExtractorError("EPUB contains no readable chapters")
-    if title:
-        chapters.insert(0, title)
-    return "\n\n".join(chapters)
+    parts: list[str] = []
+    block = format_metadata(fields)
+    if block:
+        parts.append(block)
+    parts.extend(chapters)
+    return "\n\n".join(parts)
