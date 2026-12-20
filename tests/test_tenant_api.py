@@ -206,7 +206,10 @@ def test_status_tenant_off_keeps_the_historical_shape(client, store):
     assert "tenant" not in body  # the section exists only when the flag is on
     assert body["collection"] == config.COLLECTION
     assert body["points"] == 42
-    assert store.calls_to("collection_info") == [(config.COLLECTION,)]
+    # every collection_info call targets the shared collection: the main
+    # block plus the additive embed_models section, whose default plan
+    # entry is the same collection -- no foreign collection is touched
+    assert store.calls_to("collection_info") == [(config.COLLECTION,)] * 2
 
 
 def test_health_tenant_off_checks_the_shared_collection(client, store):

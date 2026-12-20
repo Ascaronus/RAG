@@ -106,7 +106,8 @@ def _fmt_hit(h: dict) -> str:
     openWorldHint=False,
 ))
 def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
-                limit: int = 3, max_tokens: int = 2048, hybrid: bool = False) -> str:
+                limit: int = 3, max_tokens: int = 2048, hybrid: bool = False,
+                model: str = "", models: str = "") -> str:
     """Search over indexed sources (ru/en/sr) — returns fragments.
 
     retrieval-only: the response is only relevant fragments with source attribution,
@@ -120,7 +121,11 @@ def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
                  empty = search across all knowledge bases;
     limit      — how many documents to return (Top-K, default 3);
     max_tokens — context budget;
-    hybrid     — true adds a lexical (BM25) channel on top of the vector one.
+    hybrid     — true adds a lexical (BM25) channel on top of the vector one;
+    model      — name of a planned embedding model (list_repos shows the plan);
+                 routes the search to that model's collection;
+    models     — comma-separated list of planned model names: the query fans
+                 out over all of them and the fragments are merged.
     """
     payload = {"query": query, "top_k": max(1, min(limit, 20)), "max_tokens": max_tokens}
     # The API expects filters in a nested `filters` object (see SearchRequest in
@@ -137,6 +142,19 @@ def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
         payload["filters"] = filters
     if hybrid:
         payload["hybrid"] = True
+    # Multi-model selection (plan item 34): forwarded only when set, so the
+    # payload stays byte-for-byte the historical one otherwise. Empty list
+    # items are dropped, duplicates collapse keeping the first occurrence.
+    selected_model = model.strip()
+    if selected_model:
+        payload["model"] = selected_model
+    selected_names: list[str] = []
+    for part in (models or "").split(","):
+        name = part.strip()
+        if name and name not in selected_names:
+            selected_names.append(name)
+    if selected_names:
+        payload["models"] = selected_names
     res = _api("/search", payload)
     hits = [_fmt_hit(h) for h in res.get("results", []) if (h.get("text") or "").strip()]
     if not hits:
@@ -162,6 +180,15 @@ def list_repos() -> str:
     lines = [f"Collection: {res.get('collection')}, chunks: {res.get('points')}",
              f"Model: {res.get('embed_model')} ({res.get('embed_dim')}d), "
              f"context budget: {res.get('max_context_tokens')} tokens"]
+    # Multi-model plan (plan item 34): extra lines only when the plan has
+    # more than one entry -- a single-entry plan is the historical output.
+    plan = res.get("embed_models") or {}
+    entries = plan.get("entries") or []
+    if len(entries) > 1:
+        lines.append("Embed models:")
+        for entry in entries:
+            mark = " (default)" if entry.get("default") else ""
+            lines.append(f"  {entry.get('name')} -> {entry.get('collection')}{mark}")
     by_source = res.get("by_source") or {}
     if by_source:
         lines.append("By sources: " + ", ".join(f"{k}={v}" for k, v in sorted(by_source.items())))

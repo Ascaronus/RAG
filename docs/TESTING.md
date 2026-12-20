@@ -54,7 +54,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | история коммитов | `test_history.py` (инкрементальный добор коммитов и веток через фейковый git, retention, force-push) |
 | дедупликация | `test_dedup.py` (отпечаток, поиск оригинала, интеграция с sync) |
 | расписание | `test_schedule.py` (арифметика окна, разрешение интервала) |
-| embedding-модели | `test_embed_models.py` (парсинг `RAG_EMBED_MODELS`, дефолты) |
+| embedding-модели | `test_embed_models.py` (парсинг `RAG_EMBED_MODELS`, дефолты, `ModelPlan`), `test_multi_model_indexing.py` (мультизапись по коллекциям плана, проверка размерности на запись, порядок «все эмбеддинги до записи», fan-out удалений и sweep, история в коллекции дефолтной записи, байт-совместимость дефолта), `test_multi_model_search.py` (маршрутизация `model`/`models`, слияние fan-out, валидация 400, кэш по моделям, секция `/status` `embed_models`) |
 | базы знаний, граф, расширение запросов | `test_kb.py` (`RAG_KB_MAP`, разрешение kb), `test_graph.py` (граф связей файлов), `test_query_expansion.py` (словарное расширение) |
 | кэш запросов | `test_search_cache.py` (`RAG_SEARCH_CACHE_TTL`, поля журнала токен-экономии) |
 | уведомления | `test_notify.py` (webhook-доставка, ретраи) |

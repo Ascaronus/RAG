@@ -20,11 +20,23 @@ off -- the default -- every helper keeps the historical single-pair behaviour
 (``COLLECTION`` / ``LEX_COLLECTION``) byte-for-byte; the legacy ``code``
 collection is NOT migrated automatically (a full re-index is required, the
 documented behaviour of the phase).
+
+Multi-model write (plan item 34, ``RAG_EMBED_MODELS``): every chunk is written
+into EVERY planned collection. :func:`upsert_points` takes the target dense
+collection per call and the lexical mirror is shared by all entries, so each
+call mirrors the batch once (idempotent: the same ids and sparse vectors).
+:func:`delete_ids` fans out over all planned collections -- chunk ids are
+content-addressed and model-independent, so a stale id is stale everywhere and
+deleting an id a collection never held is a no-op. The two features are
+mutually exclusive: the indexer fails fast at startup on a multi-entry plan
+with tenant isolation on, so ``upsert_points`` ignores its ``collection``
+argument in tenant mode.
 """
 import os
 import sys
 
 from rag import lexical
+from rag.indexer import models as embed_models
 from rag.indexer.settings import (
     ALLOW_RECREATE, COLLECTION, DIM, LEX_COLLECTION, LEX_ENABLED,
     QDRANT_API_KEY, QDRANT_URL,
@@ -373,16 +385,25 @@ def lex_upsert(points: list[dict], name: str | None = None):
         qdrant(f"/collections/{name}/points", "PUT", {"points": mirror})
 
 
-def upsert_points(points: list[dict]):
+def upsert_points(points: list[dict], collection: str | None = None):
     """The dense channel is the source of truth: its failure stops writing the file.
+
+    ``collection`` selects the dense collection for the multi-model write
+    (plan item 34): ``rag.indexer.indexing`` calls once per planned entry with
+    that entry's collection; ``None`` keeps the configured ``COLLECTION`` (the
+    historical single-model path, byte-for-byte). The lexical mirror is shared
+    by every entry, so each call mirrors the batch once -- with N entries that
+    is N idempotent writes of the same sparse points into the one mirror.
 
     A lexical-channel failure is not counted: without it search remains fully working,
     just without the second channel, and it will be rebuilt during reconciliation.
 
     Tenant isolation (ADR-0001): with the flag on the points are grouped by
     ``payload["kb"]`` and every group goes to its tenant pair (dense + lex);
-    with the flag off the whole batch goes to the single configured pair,
-    byte-for-byte the historical path.
+    the ``collection`` argument is IGNORED in that mode -- a multi-entry plan
+    with tenant isolation on is refused at startup, so the combination never
+    reaches this function. With the flag off the whole batch goes to
+    ``collection or COLLECTION``.
 
     Per-tenant point cap (TB-64 item 4): with the flag on and
     ``RAG_TENANT_MAX_POINTS`` set, a kb group whose tenant collection already
@@ -390,7 +411,7 @@ def upsert_points(points: list[dict]):
     see :func:`tenant_write_allowed`. With the flag off the hook is a no-op.
     """
     if not tenant_enabled():
-        STORE.upsert_points(COLLECTION, points)
+        STORE.upsert_points(collection or COLLECTION, points)
         try:
             lex_upsert(points)
         except Exception as e:
@@ -527,22 +548,33 @@ def lex_reconcile():
 
 
 def delete_ids(ids: list[str], kb: str | None = None):
-    """Delete ids from the dense collection and their lexical mirrors.
+    """Delete ids from the dense collections and their lexical mirrors.
 
     ``kb`` routes the tenant pair (ADR-0001) and is only consulted when the
-    feature is on -- with it off the ids go to ``COLLECTION``/``LEX_COLLECTION``
-    exactly as before. Tenant-mode callers MUST pass the kb that owns the
-    points (the write path stamped it); a missing kb falls back to the hashed
-    name of the empty string and is a bug, not a mode.
+    feature is on. With it off the ids go to EVERY collection the model plan
+    (:func:`rag.indexer.models.active_models`, read live) schedules: chunk ids
+    are content-addressed and model-independent, so a content change stale-ids
+    the same point in all model collections at once, and deleting an id a
+    collection never held is a no-op (the history points live only in the
+    default collection). The lexical mirror is shared by all entries, so
+    ``lex_delete_ids`` runs once per batch, not once per collection. With the
+    single default entry this is exactly the historical
+    ``COLLECTION``/``LEX_COLLECTION`` path, byte-for-byte.
+
+    Tenant-mode callers MUST pass the kb that owns the points (the write path
+    stamped it); a missing kb falls back to the hashed name of the empty
+    string and is a bug, not a mode.
     """
-    dense = COLLECTION
-    lex = LEX_COLLECTION
     if tenant_enabled():
-        dense = dense_collection_for(kb)
+        dense_collections = [dense_collection_for(kb)]
         lex = lex_collection_for(kb)
+    else:
+        dense_collections = [e["collection"] for e in embed_models.active_models()]
+        lex = LEX_COLLECTION
     for start in range(0, len(ids), 256):
         batch = ids[start:start + 256]
-        STORE.delete_ids(dense, batch)
+        for name in dense_collections:
+            STORE.delete_ids(name, batch)
         # the same ids in the lexical channel: otherwise dead points remain in the sparse collection
         lex_delete_ids(batch, lex)
 

@@ -8,12 +8,16 @@ key. When the variable is empty or absent the behaviour is exactly the
 historical one: a single default entry built from ``EMBED_MODEL``/``EMBED_DIM``
 on the ``RAG_COLLECTION`` collection.
 
-Scope of this batch (the data layer only — see the report): the sync loop keeps
-indexing with the default model into the default collection; ``main`` ensures
-every planned collection at startup and prints the model->collection map, and
-the entry list is the data the API ``/status`` section and the per-collection
-search parameter will read in the follow-up batch. Multi-collection fusion is
-explicitly NOT implemented here.
+Scope: the config layer plus the write-side plan object (:class:`ModelPlan`)
+that binds every entry to its embedding provider. The write path
+(``rag.indexer.indexing``) chunks a document once and writes it into EVERY
+planned collection; multi-collection fusion is a search-side concern and is
+deliberately NOT implemented here. The entry list is also the data the API
+``/status`` section reads.
+
+Changing the plan (an entry added or removed) requires a full re-index (the
+``full: true`` control trigger): state.json carries no model dimension, so
+the per-entry collections are only consistent after a complete rebuild.
 
 Validation is strict and fails fast (``EmbedModelsError``, a ``ValueError``):
 a broken model config must stop the indexer at startup, not silently index
@@ -117,3 +121,53 @@ def active_models() -> list[dict]:
     a broken model plan.
     """
     return parse_embed_models(os.environ.get("RAG_EMBED_MODELS", "")) or [default_entry()]
+
+
+class ModelPlan:
+    """The resolved write-side plan: entries bound to their providers.
+
+    ``parse_embed_models``/``active_models`` resolve the configuration into
+    normalized entries; the indexer startup (``rag.indexer.main``) builds one
+    embedding provider per entry and hands both to this class, so the sync and
+    write paths never touch the environment again and tests can inject fakes.
+    Construction is fail-fast: every entry must have a provider.
+
+    The single-default-entry configuration (empty ``RAG_EMBED_MODELS``) makes
+    this a one-element plan on the configured collection — the historical
+    single-model path expressed in the same shape.
+    """
+
+    def __init__(self, entries: list[dict], providers: dict):
+        if not entries:
+            raise ValueError("model plan must have at least one entry")
+        missing = [e["name"] for e in entries if e["name"] not in providers]
+        if missing:
+            raise ValueError(
+                "model plan has no provider for entries: " + ", ".join(missing))
+        self.entries = entries
+        self.providers = providers
+
+    @property
+    def default(self) -> dict:
+        """The entry marked ``default`` (parsing guarantees exactly one).
+
+        History indexing (TB-63) and every "the plan's own collection"
+        decision read through this entry; its collection may differ from the
+        configured ``RAG_COLLECTION`` when the entry carries an explicit one.
+        """
+        for entry in self.entries:
+            if entry["default"]:
+                return entry
+        raise ValueError("model plan has no default entry")  # parsing guarantees one
+
+    @property
+    def default_provider(self):
+        """The provider of the default entry (the history job's only backend)."""
+        return self.provider(self.default["name"])
+
+    def provider(self, name: str):
+        """The provider registered for the entry named ``name``."""
+        try:
+            return self.providers[name]
+        except KeyError:
+            raise ValueError(f"no embedding provider for model {name!r}") from None

@@ -16,7 +16,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "RAG_REPOS", [])
     calls = {"repo": [], "external": 0, "lex": 0}
 
-    def fake_repo(model, state, slug):
+    def fake_repo(plan, state, slug):
         calls["repo"].append(slug)
 
     monkeypatch.setattr(sync, "sync_repo_index", fake_repo)

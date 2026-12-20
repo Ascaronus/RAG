@@ -6,6 +6,7 @@ import pytest
 
 from rag.api.services.filters import build_filter
 from rag.indexer import settings
+from rag.indexer.models import ModelPlan, default_entry
 from rag.kb import kb_for, parse_kb_map
 from rag.store import QdrantStore
 
@@ -125,8 +126,14 @@ class FakeModel:
     """Embedding stub: deterministic vectors of the configured dimension."""
 
     def embed(self, batch):
-        from rag.indexer import indexing
-        return [[0.01] * indexing.DIM for _ in batch]
+        return [[0.01] * settings.DIM for _ in batch]
+
+
+@pytest.fixture
+def plan():
+    """The default single-entry plan around a FakeModel provider (the
+    historical shape: one model, the configured collection)."""
+    return ModelPlan([default_entry()], {"default": FakeModel()})
 
 
 class FakeSource:
@@ -141,7 +148,7 @@ def no_journal(tmp_path, monkeypatch):
     monkeypatch.setattr(events, "EVENTS_DIR", tmp_path / "events")
 
 
-def test_index_file_stamps_kb_exact_match(tmp_path, monkeypatch, no_journal):
+def test_index_file_stamps_kb_exact_match(tmp_path, monkeypatch, no_journal, plan):
     from rag.indexer import indexing
     monkeypatch.setattr(settings, "KB_MAP", [("git", "org/repo", "team-a"), ("git", None, "team-g")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
@@ -149,8 +156,9 @@ def test_index_file_stamps_kb_exact_match(tmp_path, monkeypatch, no_journal):
     repo_dir.mkdir()
     (repo_dir / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
     captured: list[dict] = []
-    monkeypatch.setattr(indexing, "upsert_points", lambda pts: captured.extend(pts))
-    ids = indexing.index_file(FakeModel(), "org/repo", "abc123", "a.py", repo_dir)
+    monkeypatch.setattr(indexing, "upsert_points",
+                        lambda pts, collection=None: captured.extend(pts))
+    ids = indexing.index_file(plan, "org/repo", "abc123", "a.py", repo_dir)
     assert ids
     assert captured
     for p in captured:
@@ -159,7 +167,7 @@ def test_index_file_stamps_kb_exact_match(tmp_path, monkeypatch, no_journal):
         assert p["payload"]["repo"] == "org/repo"
 
 
-def test_index_file_stamps_kb_source_only(tmp_path, monkeypatch, no_journal):
+def test_index_file_stamps_kb_source_only(tmp_path, monkeypatch, no_journal, plan):
     from rag.indexer import indexing
     monkeypatch.setattr(settings, "KB_MAP", [("git", None, "team-g")])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
@@ -167,13 +175,14 @@ def test_index_file_stamps_kb_source_only(tmp_path, monkeypatch, no_journal):
     repo_dir.mkdir()
     (repo_dir / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
     captured: list[dict] = []
-    monkeypatch.setattr(indexing, "upsert_points", lambda pts: captured.extend(pts))
-    indexing.index_file(FakeModel(), "org/other", "abc123", "a.py", repo_dir)
+    monkeypatch.setattr(indexing, "upsert_points",
+                        lambda pts, collection=None: captured.extend(pts))
+    indexing.index_file(plan, "org/other", "abc123", "a.py", repo_dir)
     assert captured
     assert all(p["payload"]["kb"] == "team-g" for p in captured)
 
 
-def test_index_file_kb_default_when_map_empty(tmp_path, monkeypatch, no_journal):
+def test_index_file_kb_default_when_map_empty(tmp_path, monkeypatch, no_journal, plan):
     from rag.indexer import indexing
     monkeypatch.setattr(settings, "KB_MAP", [])
     monkeypatch.setattr(settings, "KB_DEFAULT", "default")
@@ -181,13 +190,14 @@ def test_index_file_kb_default_when_map_empty(tmp_path, monkeypatch, no_journal)
     repo_dir.mkdir()
     (repo_dir / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
     captured: list[dict] = []
-    monkeypatch.setattr(indexing, "upsert_points", lambda pts: captured.extend(pts))
-    indexing.index_file(FakeModel(), "org/repo", "abc123", "a.py", repo_dir)
+    monkeypatch.setattr(indexing, "upsert_points",
+                        lambda pts, collection=None: captured.extend(pts))
+    indexing.index_file(plan, "org/repo", "abc123", "a.py", repo_dir)
     assert captured
     assert all(p["payload"]["kb"] == "default" for p in captured)
 
 
-def test_index_document_stamps_kb(tmp_path, monkeypatch, no_journal):
+def test_index_document_stamps_kb(tmp_path, monkeypatch, no_journal, plan):
     from rag.indexer import indexing
     from rag.indexer.sources.base import Doc
     monkeypatch.setattr(settings, "KB_MAP", [("youtrack", None, "team-tickets")])
@@ -196,8 +206,9 @@ def test_index_document_stamps_kb(tmp_path, monkeypatch, no_journal):
               text="The login button does not work. Steps: open the page, press login.",
               space="Storefront", kind="issue")
     captured: list[dict] = []
-    monkeypatch.setattr(indexing, "upsert_points", lambda pts: captured.extend(pts))
-    ids = indexing.index_document(FakeModel(), FakeSource(), doc)
+    monkeypatch.setattr(indexing, "upsert_points",
+                        lambda pts, collection=None: captured.extend(pts))
+    ids = indexing.index_document(plan, FakeSource(), doc)
     assert ids
     assert captured
     for p in captured:
@@ -206,7 +217,7 @@ def test_index_document_stamps_kb(tmp_path, monkeypatch, no_journal):
         assert p["payload"]["repo"] == "youtrack.example.com"
 
 
-def test_index_document_kb_default_when_map_empty(tmp_path, monkeypatch, no_journal):
+def test_index_document_kb_default_when_map_empty(tmp_path, monkeypatch, no_journal, plan):
     from rag.indexer import indexing
     from rag.indexer.sources.base import Doc
     monkeypatch.setattr(settings, "KB_MAP", [])
@@ -215,8 +226,9 @@ def test_index_document_kb_default_when_map_empty(tmp_path, monkeypatch, no_jour
               text="Completely unrelated failure in the checkout flow, see logs.",
               space="Storefront", kind="issue")
     captured: list[dict] = []
-    monkeypatch.setattr(indexing, "upsert_points", lambda pts: captured.extend(pts))
-    indexing.index_document(FakeModel(), FakeSource(), doc)
+    monkeypatch.setattr(indexing, "upsert_points",
+                        lambda pts, collection=None: captured.extend(pts))
+    indexing.index_document(plan, FakeSource(), doc)
     assert captured
     assert all(p["payload"]["kb"] == "fallback-kb" for p in captured)
 

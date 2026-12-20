@@ -5,6 +5,10 @@ repository, sync every enabled external source, drop the state of repositories
 removed from the config, reconcile the lexical channels. Every step is wrapped
 so that one failing source never stops the others; the state is saved after
 each step batch.
+
+Every entry point receives the resolved ``ModelPlan`` (plan item 34: one
+entry per planned collection) and hands it to the write path, the sweeps and
+the history job; the plan is built once at startup (``rag.indexer.main``).
 """
 from __future__ import annotations
 
@@ -58,7 +62,7 @@ def _ensure_lex_collections():
         ensure_lex_collection()
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from fastembed import TextEmbedding
+    from rag.indexer.models import ModelPlan
 
     from rag.indexer.sources.base import Source
 
@@ -162,7 +166,7 @@ def _distrib_claim(key: str) -> bool:
     return False
 
 
-def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
+def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
     # control plane (TB-55): pause is checked between files, not only between
     # cycles: a paused cycle stops at a saved batch boundary
     from rag import control
@@ -291,7 +295,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
                 print(f"[{slug}] {p}: duplicate of {dup_of} — not indexed", flush=True)
                 continue
         try:
-            new_ids = index_file(model, slug, commit, p, repo_dir,
+            new_ids = index_file(plan, slug, commit, p, repo_dir,
                                  branch=branch, commit_ts=commit_ts)
         except Exception as e:
             cycle_failures += 1
@@ -351,7 +355,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
         indexed_links[p] = set()
 
     expected = {i for f in st["files"].values() for i in f.get("ids", [])}
-    sweep_orphans(slug, expected)
+    sweep_orphans(slug, expected, plan=plan)
 
     st["commit"] = commit  # informational: a file failure does not affect correctness
     st["stats"] = {
@@ -374,7 +378,7 @@ def sync_repo_index(model: "TextEmbedding", state: dict, slug: str):
     save_state(state)
 
 
-def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
+def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
     """One external source per cycle: sync -> documents -> embed/upsert -> prune.
 
     The scheme is the same as git: sha256 of the document content, embed -> upsert -> delete;
@@ -442,7 +446,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
                     print(f"[{key}] {doc.id}: duplicate of {dup_of} — not indexed", flush=True)
                     continue
             try:
-                new_ids = index_document(model, src, doc)
+                new_ids = index_document(plan, src, doc)
             except Exception as e:
                 cycle_failures += 1
                 failed = st.setdefault("failed", {})
@@ -487,7 +491,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
             _delete_ids_routed(prev_files[p].get("ids", []), src.name, src.slug)
             st["files"].pop(p, None)
         expected = {i for f in st["files"].values() for i in f.get("ids", [])}
-        sweep_orphans(src.slug, expected, src.name)
+        sweep_orphans(src.slug, expected, src.name, plan=plan)
 
     st["stats"] = {
         "documents": len(st["files"]),
@@ -513,7 +517,7 @@ def sync_source_index(model: "TextEmbedding", state: dict, src: "Source"):
     save_state(state)
 
 
-def sync_external(model: "TextEmbedding", state: dict):
+def sync_external(plan: "ModelPlan", state: dict):
     """External sources from the registry; without env creds create_source returns None."""
     from rag import control
     enabled = []
@@ -540,7 +544,7 @@ def sync_external(model: "TextEmbedding", state: dict):
             claimed.append(key)
         enabled.append(src)
         try:
-            sync_source_index(model, state, src)
+            sync_source_index(plan, state, src)
         except Exception as e:
             mark_result(state, f"{src.name}:{src.slug}", "error", str(e))
             save_state(state)
@@ -554,7 +558,7 @@ def sync_external(model: "TextEmbedding", state: dict):
                 if ":" in k and k not in active and k not in claim_skipped]:
         try:
             name, slug = key.split(":", 1)
-            sweep_orphans(slug, set(), name)
+            sweep_orphans(slug, set(), name, plan=plan)
             state.pop(key, None)
             save_state(state)
             if settings.DISTRIBUTED_ENABLED:
@@ -563,7 +567,7 @@ def sync_external(model: "TextEmbedding", state: dict):
             print(f"[{key}] drop error: {e}", flush=True)
 
 
-def sync_all(model: "TextEmbedding", state: dict):
+def sync_all(plan: "ModelPlan", state: dict):
     _ensure_lex_collections()
     # control plane (TB-55): pause is checked before the cycle and re-checked
     # between sources; the indexer is a poll loop, so there is no HTTP endpoint.
@@ -574,7 +578,7 @@ def sync_all(model: "TextEmbedding", state: dict):
         print("[control] indexing paused: cycle skipped", flush=True)
         events.write_heartbeat({"phase": "paused", "run_id": events.current_run()})
         return
-    handled = _consume_trigger(model, state)
+    handled = _consume_trigger(plan, state)
     if not handled:
         claimed: list[str] = []
         for slug in RAG_REPOS:
@@ -586,7 +590,7 @@ def sync_all(model: "TextEmbedding", state: dict):
             if settings.DISTRIBUTED_ENABLED:
                 claimed.append(slug)
             try:
-                sync_repo_index(model, state, slug)
+                sync_repo_index(plan, state, slug)
             except Exception as e:
                 mark_result(state, slug, "error", str(e))
                 save_state(state)
@@ -600,23 +604,23 @@ def sync_all(model: "TextEmbedding", state: dict):
                     if settings.DISTRIBUTED_ENABLED:
                         claimed.append(hkey)
                     try:
-                        history.sync_repo_history(model, state, slug)
+                        history.sync_repo_history(plan, state, slug)
                     except Exception as e:
                         _journal_error("history_sync", e, source=slug)
                         print(f"[{slug}] history: {e}", flush=True)
         if settings.DISTRIBUTED_ENABLED and claimed:
             # keep the claims of the sources processed this cycle alive
             claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
-        sync_external(model, state)
+        sync_external(plan, state)
     # repos removed from RAG_REPOS: we clean their points from the index
     for slug in [s for s in list(state) if ":" not in s and s not in RAG_REPOS]:
         try:
-            sweep_orphans(slug, set())
+            sweep_orphans(slug, set(), plan=plan)
             # history points (TB-63) survive the sweep by design: they go here,
             # and only when the state says this repo ever had history
             st = state.get(slug) or {}
             if (st.get("history") or {}).get("branches"):
-                history.delete_repo_history(slug)
+                history.delete_repo_history(slug, plan=plan)
                 if settings.DISTRIBUTED_ENABLED:
                     claims.release(history.HISTORY_CLAIM_PREFIX + slug,
                                    settings.WORKER_ID)
@@ -633,7 +637,7 @@ def sync_all(model: "TextEmbedding", state: dict):
         print(f"[lex] channel reconciliation failed (dense channel intact): {str(e)[:200]}", flush=True)
 
 
-def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
+def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
     """Process one pending sync command from the control volume, if any.
 
     Duplicate-safe: a command whose id was already acked never runs again
@@ -668,17 +672,17 @@ def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
                 if full:
                     state.pop(source, None)
                     save_state(state)
-                sync_source_index(model, state, src)
+                sync_source_index(plan, state, src)
             else:
                 if full:
                     state.pop(source, None)
                     save_state(state)
-                sync_repo_index(model, state, source)
+                sync_repo_index(plan, state, source)
                 # history job (TB-63) follows the current-state sync; the
                 # control path bypasses claims, as every other step here does
                 if settings.HISTORY_ENABLED:
                     try:
-                        history.sync_repo_history(model, state, source)
+                        history.sync_repo_history(plan, state, source)
                     except Exception as e:
                         _journal_error("history_sync", e, source=source)
             # the command may have run into a pause: the work stopped at a safe
@@ -694,13 +698,13 @@ def _consume_trigger(model: "TextEmbedding", state: dict) -> bool:
             state.clear()
             save_state(state)
         for slug in RAG_REPOS:
-            sync_repo_index(model, state, slug)
+            sync_repo_index(plan, state, slug)
             if settings.HISTORY_ENABLED:
                 try:
-                    history.sync_repo_history(model, state, slug)
+                    history.sync_repo_history(plan, state, slug)
                 except Exception as e:
                     _journal_error("history_sync", e, source=slug)
-        sync_external(model, state)
+        sync_external(plan, state)
         if control.is_paused():
             control.write_ack(trigger, "partial",
                               "paused mid-command; issue a new trigger after resume")

@@ -22,7 +22,9 @@ Backends:
   the API key NEVER appears in an error message.
 
 Selection: ``get_embedding_provider()`` reads ``RAG_EMBED_PROVIDER``
-("fastembed" default, or "openai") and caches the process-wide instance; a
+("fastembed" default, or "openai") and caches one instance per model name
+(the multi-model plan ``RAG_EMBED_MODELS`` resolves one provider per entry;
+the single-model default keeps the historical one-instance behaviour); a
 bad environment fails fast with ``ProviderConfigError`` (the
 ``rag.indexer.models`` / ``rag.config`` pattern).
 """
@@ -213,7 +215,7 @@ def _create_openai(url: str, model: str, api_key: str = "", batch: int = 32,
                                 timeout=timeout, dim=dim, transport=transport)
 
 
-_provider: EmbeddingProvider | None = None
+_provider_cache: dict[str, EmbeddingProvider] = {}
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -234,48 +236,60 @@ def _env_positive_int(name: str, default: int) -> int:
     return value
 
 
-def get_embedding_provider(model_name: str | None = None) -> EmbeddingProvider:
-    """The cached process-wide embedding provider, selected by the environment.
+def get_embedding_provider(model_name: str | None = None,
+                           dim: int | None = None) -> EmbeddingProvider:
+    """The cached embedding provider for one model, selected by the environment.
+
+    One instance per model name (the multi-model plan ``RAG_EMBED_MODELS``
+    resolves a provider per entry); the same name always returns the same
+    cached instance, and the first call keeps the historical eager load.
 
     ``RAG_EMBED_PROVIDER`` picks the backend:
 
     - "fastembed" (the default): ``FastEmbedProvider`` built from
-      ``model_name`` (falling back to ``config.EMBED_MODEL``) and
-      ``config.EMBED_DIM`` — the eager model load keeps the historical
-      indexer startup behaviour;
+      ``model_name`` (falling back to ``config.EMBED_MODEL``) and ``dim``
+      (falling back to ``config.EMBED_DIM``) — the eager model load keeps the
+      historical indexer startup behaviour;
     - "openai": ``OpenAICompatProvider`` from ``RAG_EMBED_API_URL``,
       ``RAG_EMBED_API_MODEL``, ``RAG_EMBED_API_KEY``, ``RAG_EMBED_API_BATCH``
-      (default 32) and ``RAG_EMBED_API_TIMEOUT`` (default 60). A missing URL
-      or model fails fast with ``ProviderConfigError`` — the service must not
-      start against a silently wrong endpoint.
+      (default 32) and ``RAG_EMBED_API_TIMEOUT`` (default 60); ``dim`` (or
+      ``config.EMBED_DIM``) guards the response vector length. ``model_name``
+      does NOT replace ``RAG_EMBED_API_MODEL``: the openai backend serves one
+      configured model, and a multi-entry plan requires the fastembed backend
+      (the indexer fails fast on that combination). A missing URL or model
+      fails fast with ``ProviderConfigError`` — the service must not start
+      against a silently wrong endpoint.
 
     Any other value raises ``ProviderConfigError`` listing the known names.
     """
-    global _provider
-    if _provider is None:
+    key = (model_name or config.EMBED_MODEL).strip()
+    provider = _provider_cache.get(key)
+    if provider is None:
         kind = os.environ.get("RAG_EMBED_PROVIDER", "fastembed").strip().lower()
+        resolved_dim = dim or config.EMBED_DIM
         if kind == "fastembed":
-            _provider = create_provider(
+            provider = create_provider(
                 "embedding", "fastembed",
-                model_name=model_name or config.EMBED_MODEL,
-                dim=config.EMBED_DIM)
+                model_name=key,
+                dim=resolved_dim)
         elif kind == "openai":
-            _provider = create_provider(
+            provider = create_provider(
                 "embedding", "openai",
                 url=os.environ.get("RAG_EMBED_API_URL", "").strip(),
                 model=os.environ.get("RAG_EMBED_API_MODEL", "").strip(),
                 api_key=os.environ.get("RAG_EMBED_API_KEY", ""),
                 batch=_env_positive_int("RAG_EMBED_API_BATCH", 32),
-                timeout=_env_positive_int("RAG_EMBED_API_TIMEOUT", 60))
+                timeout=_env_positive_int("RAG_EMBED_API_TIMEOUT", 60),
+                dim=resolved_dim)
         else:
             known = ", ".join(provider_names("embedding"))
             raise ProviderConfigError(
                 f"RAG_EMBED_PROVIDER={kind!r}: unknown embedding provider "
                 f"(known: {known})")
-    return _provider
+        _provider_cache[key] = provider
+    return provider
 
 
 def reset_embedding_provider() -> None:
-    """Drop the cached singleton (tests: change the environment, then reset)."""
-    global _provider
-    _provider = None
+    """Drop the cached providers (tests: change the environment, then reset)."""
+    _provider_cache.clear()

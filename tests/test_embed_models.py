@@ -1,4 +1,5 @@
-"""Multiple embedding models (plan item 34): RAG_EMBED_MODELS parsing and defaults.
+"""Multiple embedding models (plan item 34): RAG_EMBED_MODELS parsing, defaults
+and the write-side ModelPlan (entries bound to their providers).
 
 The empty-config path must stay byte-for-byte the historical behaviour: one
 model (EMBED_MODEL/EMBED_DIM) on the RAG_COLLECTION collection.
@@ -8,6 +9,7 @@ import pytest
 from rag import config
 from rag.indexer.models import (
     EmbedModelsError,
+    ModelPlan,
     active_models,
     default_entry,
     parse_embed_models,
@@ -107,3 +109,65 @@ def test_active_models_invalid_config_raises(monkeypatch):
     monkeypatch.setenv("RAG_EMBED_MODELS", "[broken")
     with pytest.raises(EmbedModelsError):
         active_models()
+
+
+# --- ModelPlan (the write-side resolution) ----------------------------------------
+
+class FakeProvider:
+    """Provider stand-in: identity only, the plan never calls into it here."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+
+def test_model_plan_binds_providers_to_entries():
+    entries = parse_embed_models(VALID)
+    providers = {e["name"]: FakeProvider(e["name"]) for e in entries}
+    plan = ModelPlan(entries, providers)
+    assert plan.entries == entries
+    assert plan.providers is providers
+    # per-entry lookup returns the registered provider instance
+    assert plan.provider("minilm") is providers["minilm"]
+    assert plan.provider("bge") is providers["bge"]
+    # the default entry and its provider resolve through the same mapping
+    assert plan.default["name"] == "minilm"
+    assert plan.default_provider is providers["minilm"]
+
+
+def test_model_plan_default_entry_may_carry_an_explicit_collection():
+    # the default entry's collection drives the history writes; an explicit
+    # "collection" key wins over the code_<name> default
+    entries = parse_embed_models(
+        '[{"name":"legacy","model":"m","dim":8,"default":true,"collection":"old_code"}]')
+    plan = ModelPlan(entries, {"legacy": FakeProvider("legacy")})
+    assert plan.default["collection"] == "old_code"
+
+
+def test_model_plan_unknown_provider_name_raises():
+    entries = parse_embed_models(VALID)
+    plan = ModelPlan(entries, {e["name"]: FakeProvider(e["name"]) for e in entries})
+    with pytest.raises(ValueError):
+        plan.provider("nope")
+
+
+def test_model_plan_missing_provider_fails_at_construction():
+    # fail-fast: a half-bound plan must not reach the sync loop
+    entries = parse_embed_models(VALID)
+    with pytest.raises(ValueError):
+        ModelPlan(entries, {"minilm": FakeProvider("minilm")})  # "bge" missing
+
+
+def test_model_plan_empty_entries_rejected():
+    # the write path indexes at least one entry; an empty plan is a bug
+    with pytest.raises(ValueError):
+        ModelPlan([], {})
+
+
+def test_model_plan_over_the_single_model_fallback(monkeypatch):
+    # empty RAG_EMBED_MODELS: the plan is the historical one-element shape
+    monkeypatch.delenv("RAG_EMBED_MODELS", raising=False)
+    entries = active_models()
+    plan = ModelPlan(entries, {e["name"]: FakeProvider(e["name"]) for e in entries})
+    assert plan.default["collection"] == config.COLLECTION
+    assert plan.default["dim"] == config.EMBED_DIM
+    assert plan.default["model"] == config.EMBED_MODEL

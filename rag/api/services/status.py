@@ -21,6 +21,44 @@ from rag.api.services import freshness, lexical_channel, rerank as rerank_svc
 from rag.qdrant import QdrantError
 
 
+def _embed_models_section() -> dict:
+    """The additive ``embed_models`` section (plan item 34); never raises.
+
+    The planned ``RAG_EMBED_MODELS`` entries with their best-effort point
+    counts: ``points`` is ``None`` when a collection cannot be counted (a
+    missing measurement is not zero, and the section must never fail the
+    status). ``default`` is the name of the entry the plan marks as default
+    (``None`` when the plan is unreadable). The plan read goes through
+    ``rag.indexer.models.active_models()`` inside the guard, so a broken
+    plan or a dead collection degrades to nulls instead of breaking
+    /status.
+    """
+    section: dict = {"default": None, "entries": []}
+    try:
+        from rag.indexer.models import active_models
+
+        entries = active_models()
+    except Exception:
+        return section
+    for entry in entries:
+        try:
+            info = deps.STORE.collection_info(entry["collection"])["result"]
+            points = info.get("points_count")
+        except Exception:
+            points = None  # a dead collection is a null count, never a failure
+        section["entries"].append({
+            "name": entry["name"],
+            "model": entry["model"],
+            "dim": entry["dim"],
+            "collection": entry["collection"],
+            "default": entry["default"],
+            "points": points,
+        })
+        if entry["default"]:
+            section["default"] = entry["name"]
+    return section
+
+
 def build_status(principal=None) -> dict:
     """Assemble the status for the authenticated principal.
 
@@ -172,6 +210,10 @@ def build_status(principal=None) -> dict:
             out["history"]["points"] = result.get("result", {}).get("count")
     except Exception:
         pass  # points are not critical: the section keeps null on any error
+    # Multi-model plan (plan item 34): the planned entries with best-effort
+    # point counts. Additive: existing keys keep their meaning, and the
+    # section never fails the status (a counting error leaves points null).
+    out["embed_models"] = _embed_models_section()
     # TB-59 phase 1: the key configuration. Names only -- secrets never leave
     # the store; unscoped (full-access) keys are listed per the key lifecycle.
     # TB-62 phase 3: a ``scoped`` list of the scoped key names mirrors it, so

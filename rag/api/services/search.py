@@ -26,15 +26,18 @@ Stage order (each stage is optional and degrades softly):
 4. junk-path filter + context budget in real BPE tokens (``services.budget``).
 
 Journaling (TB-55): every call produces one ``search`` event (including
-zero-result and error cases) and one ``embed_search`` event for the MiniLM
-call; errors additionally produce an ``error`` event. The journal stores a
-scrubbed, truncated query PREVIEW and never the full text, keys or tokens.
+zero-result and error cases) and one ``embed_search`` event per embedding
+call (the historical single MiniLM call, or one per planned model when the
+request selects models via ``model``/``models``, plan item 34); errors
+additionally produce an ``error`` event. The journal stores a scrubbed,
+truncated query PREVIEW and never the full text, keys or tokens.
 The ``request_id`` ties the response, the events and the server log together.
 TB-62 phase 3: search and error events also carry the ``principal`` key NAME
 (secret-free), so a ``request_id`` can be traced back to the API key.
 """
 import copy
 import json
+import os
 import threading
 import time
 import uuid
@@ -51,6 +54,7 @@ from rag.api.services import lexical_channel, rerank as rerank_svc
 from rag.api.services.results import build_hit, hydrate_texts
 from rag.graph import graph_bonus
 from rag.indexer import graph_store
+from rag.indexer.models import EmbedModelsError, active_models
 from rag.query_expansion import expand_query, expansions_configured, expansion_enabled
 from rag.qdrant import QdrantError
 
@@ -70,6 +74,111 @@ def _ms(started: float) -> float:
 
 _cache: "OrderedDict[tuple, tuple[float, dict]]" = OrderedDict()
 _cache_lock = threading.Lock()
+
+
+# ---------------- multi-model selection (plan item 34) ----------------
+#
+# ``RAG_EMBED_MODELS`` plans several embedding models, each with its own
+# collection; a request may route the dense channel to one entry (``model``)
+# or fan it out over several (``models``). Chunk ids are content-addressed
+# from the text, so the same chunk lives in every planned collection and the
+# dedup-by-id merge is natural (the tenant fan-out pattern). The lexical
+# mirror is shared, so the lexical channel never changes.
+
+
+def _requested_models(req) -> tuple[str, list[str]]:
+    """The normalized ``(model, models)`` selection of a request.
+
+    Returns the stripped single name ("" when absent) and the stripped,
+    deduplicated (first occurrence wins, order kept) list of ``models``
+    names (empty when absent). ``getattr`` keeps the SimpleNamespace request
+    stand-ins of the unit tests (which predate the fields) working.
+    """
+    raw_model = getattr(req, "model", None)
+    model = raw_model.strip() if isinstance(raw_model, str) else ""
+    raw_models = getattr(req, "models", None)
+    names: list[str] = []
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            if not isinstance(item, str):
+                continue
+            name = item.strip()
+            if name and name not in names:
+                names.append(name)
+    return model, names
+
+
+def _model_cache_tail(req) -> tuple | None:
+    """The cache-key tail of the multi-model selection, or None (default path).
+
+    The target collection set goes in for the same reason the tenant branch
+    carries its collection pairs: a cached result must never be served for a
+    different selection. Best-effort and never raises: a name the plan does
+    not know (or a plan that fails to parse) contributes its raw value,
+    which keeps distinct selections distinct; such a request is rejected
+    with 400 by the validation inside ``_run_search`` anyway, and a failed
+    request is never cached.
+    """
+    model, names = _requested_models(req)
+    if not model and not names:
+        return None
+    try:
+        by_name = {entry["name"]: entry for entry in active_models()}
+    except Exception:
+        by_name = {}
+    selected = [model] if model else names
+    return tuple(by_name.get(name, {}).get("collection", name) for name in selected)
+
+
+def _model_selection(req) -> tuple[list[dict] | None, str]:
+    """Validate the request's selection and resolve it to plan entries.
+
+    Returns ``(entries, model_name)``: the resolved ``RAG_EMBED_MODELS``
+    entries in fan-out order ("" single name when ``model`` was used), or
+    ``(None, "")`` on the default path — the historical single-collection
+    search, which never reads the plan. Raises ``HTTPException(400)`` for
+    every invalid selection BEFORE any embedding happens:
+
+    - both parameters set at once (mutually exclusive);
+    - tenant isolation on (the selection has no tenant meaning in this
+      release);
+    - ``RAG_EMBED_PROVIDER=openai`` with a multi-entry plan (the openai
+      backend serves one configured model);
+    - a name the plan does not know (the message lists the known names).
+    """
+    model, names = _requested_models(req)
+    if model and names:
+        raise HTTPException(
+            status_code=400,
+            detail="model and models are mutually exclusive: set one")
+    if not model and not names:
+        return None, ""
+    if config.TENANT_ISOLATION:
+        raise HTTPException(
+            status_code=400,
+            detail="model selection is not available with tenant isolation "
+                   "in this release")
+    try:
+        entries = active_models()
+    except EmbedModelsError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"embedding model plan is invalid: {e}") from None
+    if (os.environ.get("RAG_EMBED_PROVIDER", "fastembed").strip().lower() == "openai"
+            and len(entries) > 1):
+        raise HTTPException(
+            status_code=400,
+            detail="multi-model plan requires RAG_EMBED_PROVIDER=fastembed")
+    by_name = {entry["name"]: entry for entry in entries}
+    requested = [model] if model else names
+    unknown = [name for name in requested if name not in by_name]
+    if unknown:
+        known = ", ".join(entry["name"] for entry in entries)
+        raise HTTPException(
+            status_code=400,
+            detail=f"unknown embedding model: {', '.join(unknown)} "
+                   f"(known: {known})")
+    return [by_name[name] for name in requested], model
 
 
 def _cache_key(req, principal=None) -> tuple:
@@ -100,6 +209,12 @@ def _cache_key(req, principal=None) -> tuple:
             # fails later anyway, the key must not be poisoned by the error
             collections = ()
         key = key + (collections,)
+    # Multi-model selection (plan item 34): the target collection set of the
+    # selection, same reason as the tenant pairs above. None on the default
+    # path: the historical key shape, byte-for-byte.
+    tail = _model_cache_tail(req)
+    if tail is not None:
+        key = key + (tail,)
     return key
 
 
@@ -320,6 +435,9 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
                 int(flt_req[name])
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail=f"filters.{name} must be an integer unix timestamp")
+    # Multi-model selection (plan item 34): validate and resolve BEFORE any
+    # embedding; None keeps the historical single-collection path.
+    selection, model_name = _model_selection(req)
     # 0) deterministic query expansion (TB-58 item 42, off by default): a
     # dictionary term matching the query pulls the entry's other variants into
     # the text searched by both channels. The response keeps the original
@@ -335,26 +453,31 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
     flt = filters_svc.build_filter(req.filters, settings.RAG_REPOS, principal)
 
     # 1) dense channel: cosine over MiniLM (model window 128 tokens, see probes/)
-    embed_started = time.monotonic()
-    try:
-        vector = list(deps.get_model().embed([search_text]))[0]
-        embed_error = None
-    except Exception as e:
-        vector, embed_error = None, str(e)[:300]
-    events.append_event("api", {
-        "type": "embed_search",
-        "request_id": request_id,
-        "channel": channel,
-        "query_preview": events.preview(req.query),
-        "model": config.EMBED_MODEL,
-        "duration_ms": _ms(embed_started),
-        "ok": embed_error is None,
-        "error": embed_error,
-    })
-    if embed_error is not None:
-        _journal_error("api", "embed", embed_error, request_id=request_id,
-                       principal=principal)
-        raise HTTPException(status_code=500, detail="embedding failed")
+    # Multi-model selection (plan item 34): each selected entry gets its own
+    # embedding -- one ``embed_search`` journal event per entry, carrying the
+    # entry's actual model string -- and its own dense query below. ``None``
+    # keeps the historical single-embedding path byte-for-byte.
+    if selection is None:
+        embed_started = time.monotonic()
+        try:
+            vector = list(deps.get_model().embed([search_text]))[0]
+            embed_error = None
+        except Exception as e:
+            vector, embed_error = None, str(e)[:300]
+        events.append_event("api", {
+            "type": "embed_search",
+            "request_id": request_id,
+            "channel": channel,
+            "query_preview": events.preview(req.query),
+            "model": config.EMBED_MODEL,
+            "duration_ms": _ms(embed_started),
+            "ok": embed_error is None,
+            "error": embed_error,
+        })
+        if embed_error is not None:
+            _journal_error("api", "embed", embed_error, request_id=request_id,
+                           principal=principal)
+            raise HTTPException(status_code=500, detail="embedding failed")
     # The selection is taken with a margin: below Top-K it collapses into "one chunk
     # per document" (dedup by repo+path), and a narrow selection after dedup gives
     # fewer documents than Top-K. Golden-set measurement: 3x -> 8x raises
@@ -370,7 +493,59 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
     pairs = tenant.principal_collections(principal) if tenant_on else []
     dense_ids: list[str] = []
     by_id: dict[str, dict] = {}
-    if tenant_on:
+    if selection is not None:
+        # Multi-model fan-out (plan item 34): one embedding + one dense
+        # query per planned entry; a Qdrant failure on any of them is a
+        # failed request, exactly like the single-collection path.
+        raw_hits: list[dict] = []
+        for entry in selection:
+            embed_started = time.monotonic()
+            try:
+                vector = list(deps.get_model(entry["name"]).embed([search_text]))[0]
+                embed_error = None
+            except Exception as e:
+                vector, embed_error = None, str(e)[:300]
+            events.append_event("api", {
+                "type": "embed_search",
+                "request_id": request_id,
+                "channel": channel,
+                "query_preview": events.preview(req.query),
+                # the entry's actual model string, not config.EMBED_MODEL
+                "model": entry["model"],
+                "duration_ms": _ms(embed_started),
+                "ok": embed_error is None,
+                "error": embed_error,
+            })
+            if embed_error is not None:
+                _journal_error("api", "embed", embed_error, request_id=request_id,
+                               principal=principal)
+                raise HTTPException(status_code=500, detail="embedding failed")
+            try:
+                res = deps.STORE.dense_search(entry["collection"],
+                                              [float(x) for x in vector],
+                                              flt, fetch)
+            except QdrantError as e:
+                message = deps.qdrant_error(e)
+                _journal_error("api", "qdrant_search", message, request_id=request_id,
+                               principal=principal)
+                raise HTTPException(status_code=502, detail=message)
+            raw_hits.extend(res.get("result", []))
+        # global dense list: concatenate, sort by score desc (stable: ties
+        # keep entry order), dedup by point id keeping the first/best,
+        # dense_rank = the final position. The tenant fan-out pattern: chunk
+        # ids are content-addressed from the text, so the same chunk in
+        # several planned collections dedups naturally.
+        raw_hits.sort(key=lambda h: -h.get("score", 0.0))
+        for h in raw_hits:
+            pid = str(h.get("id"))
+            if pid in by_id:
+                continue  # dedup: the first (best-scored) occurrence wins
+            item = build_hit(pid, h.get("payload"))
+            item["score"] = h.get("score", 0.0)
+            item["dense_rank"] = len(dense_ids) + 1
+            dense_ids.append(pid)
+            by_id[pid] = item
+    elif tenant_on:
         # one dense query per tenant collection; a Qdrant failure on any of
         # them is a failed request, exactly like the single-collection path
         raw_hits: list[dict] = []
@@ -495,7 +670,17 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
     # empty fragments sit in Top-K, which the budget does not even count.
     # TB-64: in tenant mode a lexical-only find may live in any of the
     # principal's tenant dense collections, so the backfill walks them.
-    hydrated = hydrate_texts(by_id, [d for d, _ in pairs] if tenant_on else None)
+    # Multi-model selection (plan item 34): the backfill walks the selected
+    # entries' collections (a lexical-only find may live in any of them);
+    # None keeps the historical single-collection target.
+    if selection is not None:
+        hydrate_collections: list[str] | None = [entry["collection"]
+                                                 for entry in selection]
+    elif tenant_on:
+        hydrate_collections = [d for d, _ in pairs]
+    else:
+        hydrate_collections = None
+    hydrated = hydrate_texts(by_id, hydrate_collections)
 
     # 3d) link-graph bonus (plan item 41, TB-58): graph.json on the repos
     # volume holds the per-repo file links the indexer extracted during
@@ -539,7 +724,7 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
         junk_dropped = 0
     out, used = budget_svc.apply_budget(merged, top_k, budget)
 
-    return {
+    result = {
         "query": req.query,
         **({"expanded": expanded_applied} if expanded_applied else {}),
         "results": [
@@ -579,3 +764,12 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
         "hydrated": hydrated,
         "rerank": rerank_stats,
     }
+    # Additive response field: the selection this search ran with (plan
+    # item 34). Absent on the default path, so the historical response
+    # shape is unchanged.
+    if selection is not None:
+        if model_name:
+            result["model"] = model_name
+        else:
+            result["models"] = [entry["name"] for entry in selection]
+    return result

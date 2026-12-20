@@ -56,10 +56,10 @@ RAG/
 │   │   ├── claims.py        # файловые клеймы distributed-режима (RAG_DISTRIBUTED)
 │   │   ├── schedule.py      # расписание: интервал, активное окно (чистая логика)
 │   │   ├── dedup.py         # дедупликация по отпечатку нормализованного текста
-│   │   ├── models.py        # RAG_EMBED_MODELS: план коллекций model → collection
+│   │   ├── models.py        # RAG_EMBED_MODELS: план коллекций model → collection + ModelPlan (entries × providers)
 │   │   ├── store.py         # Qdrant-слой индексатора (ensure_collection, lex-зеркало)
 │   │   ├── graph_store.py   # graph.json на томе репозиториев
-│   │   ├── history.py       # индексация истории: коммиты и ветки в ту же коллекцию
+│   │   ├── history.py       # индексация истории: коммиты и ветки в коллекцию дефолтной записи плана
 │   │   ├── files.py         # чтение файлов и чанков
 │   │   ├── backfill.py      # одноразовый backfill kb-тегов (python -m rag.indexer.backfill)
 │   │   ├── sources/         # коннекторы: base, registry, gitops, gitlab, github,

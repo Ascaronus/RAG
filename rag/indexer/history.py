@@ -27,6 +27,13 @@ ones, so with ``RAG_TENANT_ISOLATION`` on the job scrolls and deletes run
 over the tenant dense collection of the repo's kb (upserts are routed by the
 payload field in ``store.upsert_points``); with the feature off the historical
 single collection is used byte-for-byte.
+
+Multi-model write (plan item 34): history is embedded and written with the
+DEFAULT plan entry only -- the default provider's vectors, the default
+entry's dimension and the default entry's collection (which may differ from
+the configured ``RAG_COLLECTION`` when the entry carries an explicit one).
+The other entries' collections never carry history points; the fan-out
+deletes in ``store.delete_ids`` are a harmless no-op there.
 """
 from __future__ import annotations
 
@@ -51,8 +58,8 @@ from rag.indexer.state import save_state
 from rag.kb import kb_for
 from rag.secrets import scrub_secrets
 
-if TYPE_CHECKING:  # pragma: no cover - typing only, fastembed is an image dependency
-    from fastembed import TextEmbedding
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from rag.indexer.models import ModelPlan
 
 # Claim key prefix of the per-repo history job (distributed mode, TB-63).
 HISTORY_CLAIM_PREFIX = "history:"
@@ -140,17 +147,23 @@ def commit_files(repo_dir, sha: str) -> list[str]:
     return [line for line in out.splitlines() if line]
 
 
-def backfill_commit(model: "TextEmbedding", slug: str, repo_dir, branch: str,
+def backfill_commit(plan: "ModelPlan", slug: str, repo_dir, branch: str,
                     sha: str, ts: int) -> int:
     """One commit: its changed files become history points. Returns the count.
 
     Same write order as the current path: ALL the embeddings first, then the
     upsert; a file whose content cannot be read at this commit (added later,
     deleted here, too large) is skipped without touching anything else.
+
+    Multi-model write (plan item 34): history stays on the DEFAULT plan entry
+    -- the default provider's vectors, the default entry's dimension check and
+    the default entry's collection (the other entries never carry history).
     """
     made = 0
     enc = get_encoding()
     kb = kb_for(settings.KB_MAP, settings.KB_DEFAULT, "git", slug)
+    entry = plan.default
+    provider = plan.default_provider
     for rel in commit_files(repo_dir, sha):
         if not indexable(rel):
             continue
@@ -171,13 +184,13 @@ def backfill_commit(model: "TextEmbedding", slug: str, repo_dir, branch: str,
         prepared = []  # (id, text, vector)
         for start in range(0, len(chunks), 8):
             batch = chunks[start:start + 8]
-            vectors = list(model.embed(batch))
+            vectors = list(provider.embed(batch))
             for vec, txt in zip(vectors, batch):
                 vec = [float(x) for x in vec]
-                if len(vec) != settings.DIM:
+                if len(vec) != entry["dim"]:
                     raise RuntimeError(
-                        f"vector {len(vec)} != EMBED_DIM {settings.DIM} "
-                        f"— model and config diverged")
+                        f"vector {len(vec)} != dim {entry['dim']} of default "
+                        f"entry {entry['name']!r} — model and plan diverged")
                 prepared.append((history_point_id(branch, sha, txt), txt, vec))
         for start in range(0, len(prepared), 8):
             points = []
@@ -207,7 +220,7 @@ def backfill_commit(model: "TextEmbedding", slug: str, repo_dir, branch: str,
                         "commit_ts": ts,
                     },
                 })
-            idx_store.upsert_points(points)
+            idx_store.upsert_points(points, collection=entry["collection"])
             made += len(points)
     return made
 
@@ -218,24 +231,29 @@ def _repo_kb(slug: str) -> str:
     return kb_for(settings.KB_MAP, settings.KB_DEFAULT, "git", slug)
 
 
-def _history_collection(slug: str) -> str:
+def _history_collection(slug: str, plan: "ModelPlan | None" = None) -> str:
     """The dense collection the repo's history points live in.
 
     Tenant isolation (ADR-0001): the tenant pair of the repo's kb -- history
-    points carry the same kb field as current ones. Feature off: the
-    historical single ``COLLECTION``.
+    points carry the same kb field as current ones. Feature off: the DEFAULT
+    plan entry's collection when the caller holds the plan (history is written
+    with the default entry only), otherwise the configured ``COLLECTION`` --
+    the historical single collection.
     """
     if tenant_enabled():
         from rag import tenant
         return tenant.tenant_collection(_repo_kb(slug))
+    if plan is not None:
+        return plan.default["collection"]
     return settings.COLLECTION
 
 
 def _delete_history_ids(ids: list[str], slug: str):
     """Delete history point ids, routed to the repo's tenant pair when on.
 
-    Feature off: the plain single-argument call (the historical path, and the
-    shape every fake store in the test suite implements).
+    Feature off: the plain single-argument call -- ``store.delete_ids`` fans
+    the removal out to every planned collection (the history ids live only in
+    the default one; the other collections are a harmless no-op).
     """
     if not ids:
         return
@@ -245,7 +263,8 @@ def _delete_history_ids(ids: list[str], slug: str):
         idx_store.delete_ids(ids)
 
 
-def _scroll_history(slug: str, extra_must: list[dict] | None = None,
+def _scroll_history(slug: str, plan: "ModelPlan | None" = None,
+                    extra_must: list[dict] | None = None,
                     with_payload: bool = False) -> list[dict]:
     """All history points of a repo (paginated scroll over the dense collection)."""
     flt = {
@@ -260,7 +279,7 @@ def _scroll_history(slug: str, extra_must: list[dict] | None = None,
     try:
         while True:
             res = idx_store.STORE.scroll(
-                _history_collection(slug), flt=flt, limit=256,
+                _history_collection(slug, plan), flt=flt, limit=256,
                 with_payload=with_payload, offset=offset,
             ).get("result", {})
             points.extend(res.get("points", []))
@@ -275,9 +294,9 @@ def _scroll_history(slug: str, extra_must: list[dict] | None = None,
         return points
 
 
-def delete_branch_points(slug: str, branch: str) -> int:
+def delete_branch_points(slug: str, branch: str, plan: "ModelPlan | None" = None) -> int:
     """Removes every history point of one branch (force-push, branch deleted)."""
-    points = _scroll_history(slug, extra_must=[
+    points = _scroll_history(slug, plan=plan, extra_must=[
         {"key": "branch", "match": {"value": branch}},
     ])
     ids = [p["id"] for p in points]
@@ -285,19 +304,19 @@ def delete_branch_points(slug: str, branch: str) -> int:
     return len(ids)
 
 
-def delete_repo_history(slug: str) -> int:
+def delete_repo_history(slug: str, plan: "ModelPlan | None" = None) -> int:
     """Removes every history point of a repo dropped from RAG_REPOS.
 
     ``sweep_orphans`` never touches history points (they are not orphans of the
     current state), so the removal path in sync_all calls this explicitly.
     """
-    points = _scroll_history(slug)
+    points = _scroll_history(slug, plan=plan)
     ids = [p["id"] for p in points]
     _delete_history_ids(ids, slug)
     return len(ids)
 
 
-def apply_retention(slug: str) -> dict | None:
+def apply_retention(slug: str, plan: "ModelPlan | None" = None) -> dict | None:
     """Prunes the history of a repo down to the retention policy.
 
     Computed from the index (not state.json): a scroll over the repo's history
@@ -307,7 +326,7 @@ def apply_retention(slug: str) -> dict | None:
     older than ``RAG_HISTORY_MAX_AGE_DAYS`` go as well when the cap is set.
     Returns ``{"removed", "kept"}`` or None when there was nothing to do.
     """
-    points = _scroll_history(slug, with_payload=True)
+    points = _scroll_history(slug, plan=plan, with_payload=True)
     if not points:
         return None
     keep_n = settings.HISTORY_KEEP
@@ -335,13 +354,16 @@ def apply_retention(slug: str) -> dict | None:
     return {"removed": len(doomed), "kept": kept}
 
 
-def sync_repo_history(model: "TextEmbedding", state: dict, slug: str) -> dict | None:
+def sync_repo_history(plan: "ModelPlan", state: dict, slug: str) -> dict | None:
     """One history job for a repo: branch tips, backfill, cleanup, retention.
 
     Returns per-cycle stats ``{"branches", "commits", "points", "removed"}``
     (None when the feature is off or nothing happened). A paused cycle stops at
     a saved batch boundary: a branch whose backfill was interrupted does NOT
     record its new tip, so the next cycle redoes it (the upsert is idempotent).
+
+    The plan drives the DEFAULT entry only (vectors, dimension, collection);
+    see the module docstring.
     """
     if not settings.HISTORY_ENABLED:
         return None
@@ -357,7 +379,7 @@ def sync_repo_history(model: "TextEmbedding", state: dict, slug: str) -> dict | 
 
     # branches deleted on origin: their history points are stale
     for b in [b for b in branches if b not in available]:
-        removed = delete_branch_points(slug, b)
+        removed = delete_branch_points(slug, b, plan=plan)
         branches.pop(b, None)
         stats["removed"] += removed
         _journal("history_retention", {"repo": slug, "branch": b,
@@ -377,7 +399,7 @@ def sync_repo_history(model: "TextEmbedding", state: dict, slug: str) -> dict | 
             # first backfill over the branch, or a force-push: the points of the
             # old window (if any) describe commits that no longer exist
             if old_tip:
-                stats["removed"] += delete_branch_points(slug, branch)
+                stats["removed"] += delete_branch_points(slug, branch, plan=plan)
             commits = branch_commits(repo_dir, tip, depth=settings.HISTORY_DEPTH)
         started = time.monotonic()
         made = 0
@@ -387,7 +409,7 @@ def sync_repo_history(model: "TextEmbedding", state: dict, slug: str) -> dict | 
                 paused = True
                 break
             try:
-                made += backfill_commit(model, slug, repo_dir, branch, sha, ts)
+                made += backfill_commit(plan, slug, repo_dir, branch, sha, ts)
             except Exception as e:
                 # a failing commit does not stop the branch: it is journalled
                 # and the branch tip is still recorded (the next advance window
@@ -411,7 +433,7 @@ def sync_repo_history(model: "TextEmbedding", state: dict, slug: str) -> dict | 
                                           (time.monotonic() - started) * 1000, 1)})
         save_state(state)
 
-    retention = apply_retention(slug)
+    retention = apply_retention(slug, plan=plan)
     if retention and retention.get("removed"):
         stats["removed"] += retention["removed"]
         _journal("history_retention", {"repo": slug,
