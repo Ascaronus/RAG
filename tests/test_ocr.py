@@ -15,31 +15,51 @@ from rag.indexer import settings
 from rag.indexer.extractors import NoTextLayer
 from rag.indexer.extractors import ocr as ocr_module
 from rag.indexer.extractors.ocr import OcrError, ocr_available, ocr_extract
-from rag.indexer.extractors.pdf import OCR_MIN_CHARS, extract_pdf
+from rag.indexer.extractors.pdf import OCR_MAX_PAGES, OCR_MIN_CHARS, extract_pdf
 
 OCR_URL = "http://ocr.local/ocr"
 
 
-def install_fake_pypdf(monkeypatch, text: str = ""):
+def install_fake_pypdf(monkeypatch, pages=("",), metadata=None):
     """Inject a fake ``pypdf`` module so the fallback tests do not need the
     real library (CI runs without it; it lives in the indexer image layer).
 
-    The fake ``PdfReader`` reports one page whose ``extract_text()`` returns
-    ``text``; the PDF bytes passed to ``extract_pdf`` are irrelevant to it.
+    The fake ``PdfReader`` reports one page per entry of ``pages`` (its
+    ``extract_text()`` returns the entry); ``metadata`` (a dict) backs
+    ``reader.metadata`` when given. The fake ``PdfWriter`` serves the
+    per-page OCR path: it re-emits a single-page PDF as deterministic
+    sentinel bytes. The PDF bytes passed to ``extract_pdf`` are irrelevant
+    to the fake.
     """
     module = types.ModuleType("pypdf")
 
     class FakePage:
+        def __init__(self, text):
+            self._text = text
+
         def extract_text(self):
-            return text
+            return self._text
 
     class FakeReader:
         is_encrypted = False
 
         def __init__(self, stream):
-            self.pages = [FakePage()]
+            self.pages = [FakePage(t) for t in pages]
+            if metadata is not None:
+                self.metadata = metadata
+
+    class FakeWriter:
+        def __init__(self):
+            self.pages: list = []
+
+        def add_page(self, page):
+            self.pages.append(page)
+
+        def write(self, buf):
+            buf.write(b"%PDF-1.4 fake-single-page")
 
     module.PdfReader = FakeReader
+    module.PdfWriter = FakeWriter
     monkeypatch.setitem(sys.modules, "pypdf", module)
 
 
@@ -212,24 +232,32 @@ def test_ocr_extract_api_key_sent_as_header_and_never_leaked(monkeypatch):
     assert "Authorization" not in transport2.calls[0]["headers"]
 
 
-# --- pdf.py fallback branch ---------------------------------------------------
+# --- pdf.py per-page OCR fallback ------------------------------------------------
 #
 # These tests inject a fake pypdf (install_fake_pypdf): the real library is
-# optional in this repo (CI runs without it), and the fallback logic under
-# test does not depend on how the text layer was parsed.
+# optional in this repo (CI runs without it), and the per-page OCR logic under
+# test does not depend on how the text layer was parsed. The fake PdfWriter
+# re-emits a scanned page as single-page PDF bytes (the deterministic
+# sentinel below); the OCR transport is a local fake, no network is used.
+
+SINGLE_PAGE = b"%PDF-1.4 fake-single-page"
 
 
-def test_pdf_fallback_uses_ocr_when_configured(monkeypatch):
+def test_pdf_fallback_uses_ocr_per_page(monkeypatch):
     install_fake_pypdf(monkeypatch)  # one page, empty text layer
     monkeypatch.setattr(settings, "OCR_URL", OCR_URL)
-    transport = FakeTransport(body=b"text recovered by ocr")
+    # the recovered text has to clear MIN_CHARS=200 on its own (the total
+    # final text is checked at the end, OCR result included)
+    recovered = "text recovered by ocr. " * 10
+    transport = FakeTransport(body=recovered.encode())
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
-    body = b"%PDF-1.4 fake scan bytes"
-    assert extract_pdf(body, "scan.pdf") == "text recovered by ocr"
-    # the original bytes were posted, multipart-wrapped
+    result = extract_pdf(b"%PDF-1.4 fake scan bytes", "scan.pdf")
+    assert result == f"=== Page 1 ===\n\n{recovered.strip()}"
+    # the single-page re-emission was posted (not the original document),
+    # under a per-page part name
     call = transport.calls[0]
-    assert body in call["body"]
-    assert b'filename="scan.pdf"' in call["body"]
+    assert SINGLE_PAGE in call["body"]
+    assert b'filename="page-1.pdf"' in call["body"]
 
 
 def test_pdf_fallback_not_called_without_ocr_url(monkeypatch):
@@ -247,7 +275,8 @@ def test_pdf_fallback_ocr_error_does_not_crash(monkeypatch):
     monkeypatch.setattr(settings, "OCR_URL", OCR_URL)
     transport = FakeTransport(exc=urllib.error.URLError("connection refused"))
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
-    # the OcrError is logged inside; the historical NoTextLayer branch applies
+    # the OcrError is logged inside; the page keeps its raw text and the
+    # historical NoTextLayer branch applies (nothing was recovered)
     with pytest.raises(NoTextLayer):
         extract_pdf(b"%PDF-1.4 fake")
 
@@ -262,18 +291,24 @@ def test_pdf_fallback_empty_ocr_result_keeps_history(monkeypatch):
 
 
 def test_pdf_fallback_threshold_is_fixed(monkeypatch):
-    # the fallback fires only below OCR_MIN_CHARS (16): a 15-char text layer
-    # counts as "no usable text" and goes to OCR...
+    # per-page OCR fires only below OCR_MIN_CHARS (16): a 15-char text layer
+    # counts as "no usable text" and its page goes to OCR...
     assert OCR_MIN_CHARS == 16
+    assert OCR_MAX_PAGES == 200  # the per-file safety cap on OCR calls
     monkeypatch.setattr(settings, "OCR_URL", OCR_URL)
-    transport = FakeTransport(body=b"ocr text")
+    install_fake_pypdf(monkeypatch, pages=("x" * (OCR_MIN_CHARS - 1),))
+    # the OCR result has to clear MIN_CHARS=200 on its own (the total final
+    # text is checked at the end, OCR result included)
+    recovered = "ocr text. " * 20
+    transport = FakeTransport(body=recovered.encode())
     monkeypatch.setattr(ocr_module, "_default_transport", transport)
-    install_fake_pypdf(monkeypatch, "x" * (OCR_MIN_CHARS - 1))
-    assert extract_pdf(b"%PDF-1.4 fake", "short.pdf") == "ocr text"
+    assert extract_pdf(b"%PDF-1.4 fake", "short.pdf") == (
+        f"=== Page 1 ===\n\n{recovered.strip()}"
+    )
     assert len(transport.calls) == 1
-    # ... while an 18-char text layer is kept as-is (NoTextLayer below
-    # MIN_CHARS=200, no OCR call)
-    install_fake_pypdf(monkeypatch, "y" * (OCR_MIN_CHARS + 2))
+    # ... while an 18-char text layer is kept as-is (the total stays below
+    # MIN_CHARS=200 -> NoTextLayer, and no second OCR call happens)
+    install_fake_pypdf(monkeypatch, pages=("y" * (OCR_MIN_CHARS + 2),))
     with pytest.raises(NoTextLayer):
         extract_pdf(b"%PDF-1.4 fake", "long.pdf")
     assert len(transport.calls) == 1  # no second call for the text-layered PDF

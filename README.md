@@ -112,6 +112,7 @@ The search combines meaning-based matching with keyword matching, including file
 | REST, MCP and SDKs | Connect AI agents and custom applications with Python and TypeScript clients and ready-to-use configuration snippets from the management API. |
 | Qdrant or SQLite | Use Qdrant as the default vector store or choose SQLite for smaller installations, subject to its limitations. |
 | Swappable search components | Embedding backends (the local model or an external OpenAI-compatible API), the reranker and document processors sit behind provider interfaces and a registry, so a component can be replaced without touching the search core. Document formats (ODF, RTF, EPUB, images through an external OCR endpoint) plug in the same way. Details: [docs/PROVIDERS.md](docs/PROVIDERS.md). |
+| Unified document pipeline | PDF, Office (DOCX/XLSX/PPTX), ODF, RTF and EPUB feed one text pipeline: document metadata (title, author, dates) becomes searchable, PDF pages carry markers, and Excel formulas are extracted together with cached values; scanned pages and embedded Word images are recognized through an optional external OCR endpoint. Details: [docs/INDEXING.md](docs/INDEXING.md). |
 | Distributed indexing | Multiple indexing workers can share source processing when needed. |
 | Management and observability | Service and resource management APIs, audit logs, metrics, notifications, backups and restore. See the management section below. |
 

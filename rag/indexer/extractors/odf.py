@@ -19,6 +19,12 @@ body (``office:body`` -> ``office:text`` / ``office:spreadsheet`` /
 All blocks are joined with a blank line (``"\\n\\n"``); list items are
 individual blocks too (``- ...``).
 
+The package's ``meta.xml`` (document properties) is mapped onto the
+canonical metadata keys (``dc:title``/``dc:creator``/``dc:subject``/
+``dc:description``/``dc:date``/``meta:generator``) and prepended as a
+``=== Document metadata ===`` block (see ``.metadata``). It is best-effort:
+a missing or broken ``meta.xml`` never affects the content extraction.
+
 Limitations (deliberate):
 - speaker notes are NOT indexed: ``presentation:notes`` subtrees inside a
   slide and ``draw:page`` elements marked ``presentation:class="notes"``
@@ -39,6 +45,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from . import ExtractorError
+from .metadata import format_metadata
 
 # ODF namespaces (OASIS OpenDocument)
 _OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
@@ -46,6 +53,8 @@ _TEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 _TABLE = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
 _DRAW = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
 _PRESENTATION = "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+_DC = "http://purl.org/dc/elements/1.1/"
+_META_NS = "urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
 
 # Cap for table:number-columns-repeated / table:number-rows-repeated expansion.
 REPEAT_CAP = 64
@@ -56,22 +65,58 @@ def _q(namespace: str, local: str) -> str:
     return f"{{{namespace}}}{local}"
 
 
-def _open_content_xml(body: bytes, kind: str) -> ET.Element:
-    """Open the ODF ZIP package and parse ``content.xml``.
+def _read_meta_fields(zf: zipfile.ZipFile) -> dict:
+    """Canonical metadata fields from the package's ``meta.xml`` (best-effort).
+
+    Maps ``dc:title``/``dc:creator``/``dc:subject``/``dc:description``/
+    ``dc:date`` and ``meta:generator`` onto the canonical keys. Any problem
+    (missing entry, unreadable XML) yields ``{}``: metadata never breaks
+    content extraction — only ``content.xml`` failures raise.
+    """
+    try:
+        raw = zf.read("meta.xml")
+        root = ET.fromstring(raw)
+    except Exception:
+        return {}
+    fields: dict[str, str] = {}
+    for tag, canonical in (
+        (_q(_DC, "title"), "Title"),
+        (_q(_DC, "creator"), "Author"),
+        (_q(_DC, "subject"), "Subject"),
+        (_q(_DC, "description"), "Description"),
+        (_q(_DC, "date"), "Created"),
+        (_q(_META_NS, "generator"), "Creator"),
+    ):
+        elem = root.find(tag)
+        if elem is not None and elem.text and elem.text.strip():
+            fields[canonical] = elem.text.strip()
+    return fields
+
+
+def _open_package(body: bytes, kind: str):
+    """Open the ODF ZIP package once -> (``content.xml`` root, meta.xml fields).
 
     ``kind`` is the human-readable format name used in the error message
-    ("ODT"/"ODS"/"ODP"). Any failure (not a ZIP, missing entry, bad XML)
-    raises ``ExtractorError``.
+    ("ODT"/"ODS"/"ODP"). Any ``content.xml`` failure (not a ZIP, missing
+    entry, bad XML) raises ``ExtractorError``; ``meta.xml`` is best-effort
+    (:func:`_read_meta_fields` never raises).
     """
     try:
         with zipfile.ZipFile(io.BytesIO(body)) as zf:
             raw = zf.read("content.xml")
+            meta_fields = _read_meta_fields(zf)
     except Exception as e:
         raise ExtractorError(f"{kind} unreadable: {e}") from None
     try:
-        return ET.fromstring(raw)
+        return ET.fromstring(raw), meta_fields
     except ET.ParseError as e:
         raise ExtractorError(f"{kind} unreadable: {e}") from None
+
+
+def _metadata_parts(fields: dict) -> list[str]:
+    """The ``=== Document metadata ===`` block as the first part (or none)."""
+    block = format_metadata(fields)
+    return [block] if block else []
 
 
 def _repeat_count(elem, attr: str) -> int:
@@ -194,11 +239,14 @@ def _walk_odt_text(container, parts: list[str]) -> None:
 def extract_odt(body: bytes) -> str:
     """ODT bytes -> text: headings, paragraphs, lists and tables in order.
 
+    The ``meta.xml`` metadata (when present) is prepended as a
+    ``=== Document metadata ===`` block (best-effort).
+
     Exceptions:
         ExtractorError : not a ZIP / no ``content.xml`` / XML parse error.
     """
-    root = _open_content_xml(body, "ODT")
-    parts: list[str] = []
+    root, meta_fields = _open_package(body, "ODT")
+    parts: list[str] = _metadata_parts(meta_fields)
     office_body = root.find(_q(_OFFICE, "body"))
     text_body = office_body.find(_q(_OFFICE, "text")) if office_body is not None else None
     if text_body is None:
@@ -212,13 +260,15 @@ def extract_ods(body: bytes) -> str:
 
     Cell value = ``office:value`` attribute when present (numbers), otherwise
     the cell's ``text:p`` text. Repeated columns/rows are expanded up to
-    ``REPEAT_CAP``; fully empty rows are skipped.
+    ``REPEAT_CAP``; fully empty rows are skipped. The ``meta.xml`` metadata
+    (when present) is prepended as a ``=== Document metadata ===`` block
+    (best-effort).
 
     Exceptions:
         ExtractorError : not a ZIP / no ``content.xml`` / XML parse error.
     """
-    root = _open_content_xml(body, "ODS")
-    parts: list[str] = []
+    root, meta_fields = _open_package(body, "ODS")
+    parts: list[str] = _metadata_parts(meta_fields)
     office_body = root.find(_q(_OFFICE, "body"))
     spreadsheet = (
         office_body.find(_q(_OFFICE, "spreadsheet")) if office_body is not None else None
@@ -264,13 +314,15 @@ def extract_odp(body: bytes) -> str:
 
     Speaker notes are NOT indexed: ``presentation:notes`` subtrees and
     ``draw:page`` elements with ``presentation:class="notes"`` are skipped,
-    and slide numbering counts visible slides only.
+    and slide numbering counts visible slides only. The ``meta.xml`` metadata
+    (when present) is prepended as a ``=== Document metadata ===`` block
+    (best-effort).
 
     Exceptions:
         ExtractorError : not a ZIP / no ``content.xml`` / XML parse error.
     """
-    root = _open_content_xml(body, "ODP")
-    parts: list[str] = []
+    root, meta_fields = _open_package(body, "ODP")
+    parts: list[str] = _metadata_parts(meta_fields)
     office_body = root.find(_q(_OFFICE, "body"))
     presentation = (
         office_body.find(_q(_OFFICE, "presentation")) if office_body is not None else None

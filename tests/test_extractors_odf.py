@@ -4,8 +4,10 @@ Fixtures are minimal ODF packages built in memory (zipfile + ElementTree):
 no network, no external files. Coverage: heading ``#`` prefixes (default and
 clamped outline levels), lists, tables with ``" | "`` cells, sheet/slide
 markers, ODP notes skipping (both mechanisms), repeat expansion with the
-``REPEAT_CAP``, empty bodies, corrupt input -> ``ExtractorError``, and the
-package-level dispatch/availability.
+``REPEAT_CAP``, empty bodies, ``meta.xml`` metadata blocks (full mapping,
+all three kinds, backward compatibility without meta.xml, broken meta.xml
+is best-effort), corrupt input -> ``ExtractorError``, and the package-level
+dispatch/availability.
 """
 import io
 import xml.etree.ElementTree as ET
@@ -37,13 +39,36 @@ def _q(kind: str, local: str) -> str:
     return f"{{{NS[kind]}}}{local}"
 
 
-def _odf_package(content_xml: str, mimetype: str = MIME_ODT) -> bytes:
-    """A minimal ODF package: a ZIP with a mimetype entry + content.xml."""
+def _odf_package(content_xml: str, mimetype: str = MIME_ODT,
+                 meta_xml: str | None = None) -> bytes:
+    """A minimal ODF package: a ZIP with a mimetype entry + content.xml
+    (+ an optional meta.xml entry)."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("mimetype", mimetype)
         zf.writestr("content.xml", content_xml)
+        if meta_xml is not None:
+            zf.writestr("meta.xml", meta_xml)
     return buf.getvalue()
+
+
+def _meta_xml(title="Meta Title", creator="Meta Author", subject="Meta Subject",
+              description="Meta Description", date="2023-05-06T07:08:09",
+              generator="TestGen 1.0") -> str:
+    """A minimal ODF meta.xml (document properties) with the given fields."""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta
+    xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
+    xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:title>{title}</dc:title>
+  <dc:creator>{creator}</dc:creator>
+  <dc:subject>{subject}</dc:subject>
+  <dc:description>{description}</dc:description>
+  <dc:date>{date}</dc:date>
+  <meta:generator>{generator}</meta:generator>
+</office:document-meta>
+"""
 
 
 def _serialize(root) -> str:
@@ -229,6 +254,86 @@ def test_odp_slides_and_notes_skipped():
 def test_odp_empty_body_is_empty_string():
     root, _presentation = _odp_root()
     assert extract_odp(_odf_package(_serialize(root), MIME_ODP)) == ""
+
+
+# --- metadata (meta.xml) ------------------------------------------------------------
+
+
+def _make_kind(kind: str):
+    """(content_xml, mimetype, extractor) for one of odt/ods/odp, one block."""
+    if kind == "odt":
+        root, text = _odt_root()
+        ET.SubElement(text, _q("text", "p")).text = "body"
+        return _serialize(root), MIME_ODT, extract_odt
+    if kind == "ods":
+        root, spreadsheet = _ods_root()
+        sheet = ET.SubElement(spreadsheet, _q("table", "table"))
+        _cell(ET.SubElement(sheet, _q("table", "row")), "body")
+        return _serialize(root), MIME_ODS, extract_ods
+    root, presentation = _odp_root()
+    _add_text_frame(ET.SubElement(presentation, _q("draw", "page")), [("p", "body")])
+    return _serialize(root), MIME_ODP, extract_odp
+
+
+def test_odt_metadata_block_full_mapping():
+    root, text = _odt_root()
+    ET.SubElement(text, _q("text", "p")).text = "body"
+    result = extract_odt(_odf_package(_serialize(root), meta_xml=_meta_xml()))
+    assert result == (
+        "=== Document metadata ===\n"
+        "Title: Meta Title\n"
+        "Author: Meta Author\n"
+        "Subject: Meta Subject\n"
+        "Description: Meta Description\n"
+        "Creator: TestGen 1.0\n"  # meta:generator -> Creator
+        "Created: 2023-05-06"  # dc:date normalized to YYYY-MM-DD
+        "\n\n"
+        "body"
+    )
+
+
+@pytest.mark.parametrize("kind", ["odt", "ods", "odp"])
+def test_odf_metadata_all_kinds(kind):
+    content, mimetype, fn = _make_kind(kind)
+    result = fn(_odf_package(content, mimetype, meta_xml=_meta_xml()))
+    assert result.startswith("=== Document metadata ===\n")
+    for line in ("Title: Meta Title", "Author: Meta Author",
+                 "Subject: Meta Subject", "Description: Meta Description",
+                 "Creator: TestGen 1.0", "Created: 2023-05-06"):
+        assert line in result
+    assert result.endswith("\n\nbody")  # the content follows the block
+
+
+def test_odf_without_meta_xml_unchanged():
+    root, text = _odt_root()
+    ET.SubElement(text, _q("text", "p")).text = "body"
+    # no meta.xml entry at all: the extraction is byte-for-byte the old one
+    assert extract_odt(_odf_package(_serialize(root))) == "body"
+
+
+def test_odf_broken_meta_xml_does_not_break_extraction():
+    root, text = _odt_root()
+    ET.SubElement(text, _q("text", "p")).text = "body"
+    # meta.xml is best-effort: a broken entry must not affect the content
+    result = extract_odt(
+        _odf_package(_serialize(root), meta_xml="<office:document-meta><unclosed>")
+    )
+    assert result == "body"
+
+
+def test_odf_meta_xml_empty_fields_are_skipped():
+    root, text = _odt_root()
+    ET.SubElement(text, _q("text", "p")).text = "body"
+    meta = _meta_xml(title="", subject="   ", date="")
+    result = extract_odt(_odf_package(_serialize(root), meta_xml=meta))
+    assert result == (
+        "=== Document metadata ===\n"
+        "Author: Meta Author\n"
+        "Description: Meta Description\n"
+        "Creator: TestGen 1.0"
+        "\n\n"
+        "body"
+    )
 
 
 # --- corrupt input -----------------------------------------------------------------
