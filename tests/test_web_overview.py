@@ -47,6 +47,31 @@ def test_overview_sections(client, monkeypatch):
     assert data["indexer"]["heartbeat"] is None  # no heartbeat file yet
     assert data["model"]["embed_model"] == "m"
     assert data["model"]["rerank_model_available"] is True
+    # additive plan keys (plan item 34): empty when the API reports no plan
+    assert data["model"]["embed_models"] == []
+    assert data["model"]["embed_models_default"] is None
+
+
+def test_overview_model_block_shows_planned_models(client, monkeypatch):
+    # plan item 34: the planned model->collection entries mirror from /status
+    monkeypatch.setattr(proxy, "api_post", lambda path, body=None: {
+        "embed_model": "m", "embed_model_loaded": True,
+        "embed_models": {"default": "minilm", "entries": [
+            {"name": "minilm", "model": "m-mini", "dim": 384,
+             "collection": "code_minilm", "default": True, "points": 7},
+            {"name": "bge", "model": "m-bge", "dim": 768,
+             "collection": "code_bge", "default": False, "points": None},
+        ]},
+        "search": {"rerank_requested": None, "rerank_effective": "none",
+                   "rerank_model_available": True, "rerank_model_loaded": False,
+                   "rerank_last_error": None}})
+    login(client, "viewer", "viewer-test-pass")
+    data = client.get("/overview").json()
+    model = data["model"]
+    assert model["embed_models_default"] == "minilm"
+    assert [e["name"] for e in model["embed_models"]] == ["minilm", "bge"]
+    assert [e["collection"] for e in model["embed_models"]] == [
+        "code_minilm", "code_bge"]
 
 
 def test_overview_model_null_when_api_down(client, monkeypatch):

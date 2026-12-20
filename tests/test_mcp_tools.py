@@ -139,7 +139,8 @@ def test_search_code_input_schema():
     schema = tools["search_code"].inputSchema
     assert schema["type"] == "object"
     assert set(schema["properties"]) == {
-        "query", "repo", "source", "kb", "limit", "max_tokens", "hybrid"}
+        "query", "repo", "source", "kb", "limit", "max_tokens", "hybrid",
+        "model", "models"}
     # Only query has no default: everything else is optional.
     assert schema.get("required") == ["query"]
 
@@ -188,6 +189,44 @@ def test_list_repos_via_protocol_empty_index(monkeypatch):
     assert _result_text(result) == "Index empty."
 
 
+def test_list_repos_multi_model_plan_lines(monkeypatch):
+    # plan item 34: a multi-entry plan gets extra lines (name -> collection)
+    status = dict(_STATUS, embed_models={
+        "default": "minilm",
+        "entries": [
+            {"name": "minilm", "model": "m-mini", "dim": 384,
+             "collection": "code_minilm", "default": True, "points": 7},
+            {"name": "bge", "model": "m-bge", "dim": 768,
+             "collection": "code_bge", "default": False, "points": 3},
+        ],
+    })
+    monkeypatch.setattr(server, "_api", lambda path, payload: status)
+    result = _call_tool("list_repos", {})
+    assert result.isError is False
+    text = _result_text(result)
+    assert "Embed models:" in text
+    assert "minilm -> code_minilm (default)" in text
+    assert "bge -> code_bge" in text
+    # the historical lines are still there
+    assert "Collection: rag, chunks: 1234" in text
+    assert "Model: bge-m3" in text
+
+
+def test_list_repos_single_entry_plan_keeps_the_historical_output(monkeypatch):
+    # one planned entry is the default: the output stays byte-for-byte old
+    status = dict(_STATUS, embed_models={
+        "default": "default",
+        "entries": [{"name": "default", "model": "bge-m3", "dim": 1024,
+                     "collection": "rag", "default": True, "points": 1234}],
+    })
+    monkeypatch.setattr(server, "_api", lambda path, payload: status)
+    with_plan = _result_text(_call_tool("list_repos", {}))
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS)
+    without = _result_text(_call_tool("list_repos", {}))
+    assert with_plan == without
+    assert "Embed models:" not in with_plan
+
+
 def test_search_code_via_protocol_api_error_is_flagged(monkeypatch):
     def boom(path, payload):
         raise RuntimeError(
@@ -234,6 +273,30 @@ def test_search_code_passes_query_and_max_tokens(monkeypatch):
     server.search_code(query="how does auth work", max_tokens=1234)
     assert calls[0][1]["query"] == "how does auth work"
     assert calls[0][1]["max_tokens"] == 1234
+
+
+def test_search_code_model_keys_only_when_set(monkeypatch):
+    # plan item 34: the selection keys ride along only when set, so the
+    # payload stays byte-for-byte the historical one otherwise
+    calls = _capture_payload(monkeypatch)
+    server.search_code(query="q")
+    assert "model" not in calls[0][1] and "models" not in calls[0][1]
+    server.search_code(query="q", model="bge")
+    assert calls[1][1]["model"] == "bge"
+    assert "models" not in calls[1][1]
+    server.search_code(query="q", model="  ")  # blank: still absent
+    assert "model" not in calls[2][1] and "models" not in calls[2][1]
+
+
+def test_search_code_models_splits_drops_blanks_and_dedups(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search_code(query="q", models="minilm, bge ,,minilm")
+    assert calls[0][1]["models"] == ["minilm", "bge"]
+    assert "model" not in calls[0][1]
+    server.search_code(query="q", models=" ,, ")  # all-blank: absent
+    assert "models" not in calls[1][1]
+    server.search_code(query="q", models="")
+    assert "models" not in calls[2][1]
 
 
 # ---------------- d) API error handling ----------------------------------------

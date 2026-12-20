@@ -33,6 +33,7 @@ from rag.api.services.filters import build_filter
 from rag.chunking import chunk_point_id
 from rag.indexer import history, settings
 from rag.indexer.indexing import git_blob_url
+from rag.indexer.models import ModelPlan, default_entry
 
 SLUG = "owner/repo"
 TEXT_V1 = "def f():\n    return 1\n"
@@ -94,11 +95,15 @@ class FakeIdxStore:
     def __init__(self):
         self.points: dict[str, dict] = {}
         self.upsert_batches: list[list[dict]] = []
+        self.upsert_collections: list[str | None] = []
         self.delete_batches: list[list[str]] = []
         self.scroll_calls: list[dict] = []
         self.STORE = self  # history reads idx_store.STORE.scroll
 
-    def upsert_points(self, points):
+    def upsert_points(self, points, collection=None):
+        # the multi-model write (plan item 34) routes the batch to a collection;
+        # history stays on the default entry's one
+        self.upsert_collections.append(collection)
         self.upsert_batches.append(copy.deepcopy(points))
         for p in points:
             self.points[p["id"]] = copy.deepcopy(p)
@@ -274,7 +279,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(history, "save_state",
                         lambda st: saved.append(copy.deepcopy(st)))
     monkeypatch.setattr(history, "idx_store", idx)
-    return SimpleNamespace(git=g, idx=idx, saved=saved, model=FakeModel(),
+    model = FakeModel()
+    return SimpleNamespace(git=g, idx=idx, saved=saved, model=model,
+                           # the default single-entry plan around the fake model:
+                           # history writes with the default entry only
+                           plan=ModelPlan([default_entry()], {"default": model}),
                            tmp=tmp_path)
 
 
@@ -284,7 +293,7 @@ def test_history_disabled_is_inert(env, monkeypatch):
     """Default off: the job returns None and touches no git, index or state."""
     monkeypatch.setattr(settings, "HISTORY_ENABLED", False)
     state: dict = {}
-    assert history.sync_repo_history(env.model, state, SLUG) is None
+    assert history.sync_repo_history(env.plan, state, SLUG) is None
     assert state == {}  # no state entry, no history section created
     assert env.git.git_calls == []
     assert env.git.clone_calls == []
@@ -303,7 +312,7 @@ def test_first_backfill_stores_old_versions(env):
     """c1 -> c2 -> c3: both older versions become history points, the tip does not."""
     _base_repo(env.git)
     state: dict = {}
-    stats = history.sync_repo_history(env.model, state, SLUG)
+    stats = history.sync_repo_history(env.plan, state, SLUG)
     assert stats is not None
     assert stats["branches"] == 1
     assert stats["commits"] == 2  # c1 and c2; the tip c3 stays a current point
@@ -347,7 +356,7 @@ def test_incremental_advance_backfills_only_new_commits(env):
     """Tip c3 recorded; after c4/c5 land only c4 is backfilled (tip excluded)."""
     _base_repo(env.git)
     state: dict = {}
-    history.sync_repo_history(env.model, state, SLUG)
+    history.sync_repo_history(env.plan, state, SLUG)
     before = set(env.idx.all_payloads())
 
     g = env.git
@@ -359,7 +368,7 @@ def test_incremental_advance_backfills_only_new_commits(env):
     g.blobs[("c4", "src/app.py")] = TEXT_V3.encode()
     g.blobs[("c5", "src/app.py")] = b"def f():\n    return 4\n"
 
-    stats = history.sync_repo_history(env.model, state, SLUG)
+    stats = history.sync_repo_history(env.plan, state, SLUG)
     assert stats["commits"] == 1  # only c4: c5 is the new tip
     new_ids = set(env.idx.all_payloads()) - before
     assert new_ids == {history.history_point_id("main", "c4", TEXT_V3)}
@@ -457,7 +466,7 @@ def test_force_push_drops_old_window_and_rebackfills(env):
     g.blobs[("c3", "src/app.py")] = TEXT_V2.encode()
     g.blobs[("c4", "src/app.py")] = TEXT_V3.encode()
 
-    stats = history.sync_repo_history(env.model, state, SLUG)
+    stats = history.sync_repo_history(env.plan, state, SLUG)
     assert stats is not None
     # the old window's points are gone
     deleted = env.idx.all_deleted()
@@ -492,7 +501,7 @@ def test_deleted_branch_loses_points_and_state(env):
     # origin no longer has the branch
     del g.chains["feature"]
 
-    stats = history.sync_repo_history(env.model, state, SLUG)
+    stats = history.sync_repo_history(env.plan, state, SLUG)
     assert stats is not None
     deleted = env.idx.all_deleted()
     assert "f1" in deleted and "f2" in deleted
@@ -509,7 +518,7 @@ def test_history_points_obey_acl_style_filters(env, tmp_path):
     """History payloads go through the same build_filter as current points:
     an allowed filter passes them, a forbidden one drops them."""
     _base_repo(env.git)
-    history.sync_repo_history(env.model, {}, SLUG)
+    history.sync_repo_history(env.plan, {}, SLUG)
     payloads = env.idx.all_payloads()
     assert payloads
 

@@ -159,14 +159,37 @@ def get_acl_store() -> acl.AclStore:
 _model = None
 
 
-def get_model():
-    """Lazy embedding session (the model download/load happens on first search)."""
-    global _model
-    if _model is None:
-        from rag.providers import get_embedding_provider
+def get_model(name: str | None = None):
+    """Lazy embedding session (the model download/load happens on first search).
 
-        _model = get_embedding_provider()
-    return _model
+    Without a name: the historical lazy default — one provider for
+    ``config.EMBED_MODEL``, created on first use and kept (``model_loaded()``
+    reports it). With a name (the ``RAG_EMBED_MODELS`` plan, item 34): the
+    entry is resolved through ``rag.indexer.models.active_models()`` — the
+    same live plan read the indexer and the search validation use — and its
+    cached provider is returned (``get_embedding_provider`` keeps one
+    instance per model name). An unknown name raises ``ValueError`` listing
+    the known names; the search service turns that into a 400 before any
+    embedding. The imports stay inside the function: the provider layer is
+    lazy like the model itself, and the indexer package is not required to
+    import this module.
+    """
+    global _model
+    if name is None:
+        if _model is None:
+            from rag.providers import get_embedding_provider
+
+            _model = get_embedding_provider()
+        return _model
+    from rag.indexer.models import active_models
+    from rag.providers import get_embedding_provider
+
+    entries = active_models()
+    for entry in entries:
+        if entry["name"] == name:
+            return get_embedding_provider(entry["model"], entry["dim"])
+    known = ", ".join(entry["name"] for entry in entries)
+    raise ValueError(f"unknown embedding model {name!r} (known: {known})")
 
 
 _rerank_model: rerank_mod.CrossEncoder | None = None

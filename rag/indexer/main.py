@@ -26,11 +26,15 @@ window arithmetic is pure and lives in ``rag.indexer.schedule``.
 
 Embedding models (plan item 34): ``RAG_EMBED_MODELS`` plans one collection per
 model (``code_<name>`` or an explicit name); every planned collection is
-ensured at startup and the model->collection map is printed. The sync loop
-itself keeps indexing with the default model into the default collection —
-per-collection writes, the ``/status`` section and the API collection parameter
-are the follow-up batch (the config layer in ``rag.indexer.models`` is ready
-for them).
+ensured at startup, one embedding provider per entry is loaded, and the sync
+loop writes every chunk into EVERY planned collection (one chunking pass, one
+embedding pass per entry -- ``rag.indexer.indexing``). Multi-collection fusion
+is a search-side concern. Changing the plan requires a full re-index (the
+``full: true`` control trigger): state.json carries no model dimension. Two
+combinations are refused at startup (fail fast): a multi-entry plan with
+tenant isolation on (per-kb routing and the per-model fan-out are separate
+plans) and a multi-entry plan with the single-model ``openai`` embedding
+backend (``RAG_EMBED_API_MODEL`` serves exactly one model).
 
 Tenant isolation (epic TB-64, ADR-0001): with ``RAG_TENANT_ISOLATION`` on,
 startup also guarantees every planned kb its dense/lex collection pair and
@@ -48,6 +52,7 @@ the call is a no-op when neither channel is configured). The notification
 never affects the loop: delivery failures are journaled as ``notify_error``.
 """
 import json
+import os
 import sys
 import time
 from datetime import datetime
@@ -59,7 +64,7 @@ from rag.indexer.settings import (DISTRIBUTED_ENABLED, RAG_REPOS, SYNC_INTERVAL_
                                   SYNC_ON_START, SYNC_WINDOW, WORKER_ID)
 from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
-from rag.indexer.store import ensure_collection, ensure_tenant_collections
+from rag.indexer.store import ensure_collection, ensure_tenant_collections, tenant_enabled
 from rag.indexer.sync import sync_all
 from rag.providers import get_embedding_provider
 
@@ -112,6 +117,19 @@ def _cycle_stats(state: dict, duration_sec: float) -> dict:
 
 def main():
     entries = embed_models.active_models()
+    # fail-fast: the multi-model write fans out per plan entry, which the
+    # tenant pair routing (per kb) and the single-model openai backend (one
+    # RAG_EMBED_API_MODEL) cannot serve -- refuse the combinations at startup
+    # instead of half-indexing (roadmap section 4 contracts)
+    if len(entries) > 1:
+        if tenant_enabled():
+            sys.exit("RAG_EMBED_MODELS: multiple entries require RAG_TENANT_ISOLATION "
+                     "to be off -- per-kb routing and the per-model write fan-out "
+                     "are separate plans")
+        if os.environ.get("RAG_EMBED_PROVIDER", "fastembed").strip().lower() == "openai":
+            sys.exit("RAG_EMBED_MODELS: multiple entries require the fastembed backend "
+                     "-- RAG_EMBED_PROVIDER=openai serves one configured model "
+                     "(RAG_EMBED_API_MODEL)")
     default = next(e for e in entries if e["default"])
     plan = ", ".join(f"{e['name']}->{e['collection']}" for e in entries)
     print(f"indexer start: repos={RAG_REPOS} model={default['model']} "
@@ -133,7 +151,12 @@ def main():
             time.sleep(5)
     else:
         sys.exit("Qdrant unavailable")
-    model = get_embedding_provider(default["model"])
+    # one provider per plan entry (loaded after the collections are ensured,
+    # like the historical single model load); the cache keys on the model name,
+    # so entries sharing a model share the instance
+    providers = {e["name"]: get_embedding_provider(e["model"], e["dim"])
+                 for e in entries}
+    plan = embed_models.ModelPlan(entries, providers)
     print("model loaded", flush=True)
     events.prune_old()
     state = load_state()
@@ -174,7 +197,7 @@ def main():
         _write_heartbeat({"cycle": cycle, "phase": "sync", "run_id": run_id})
         cycle_started = time.monotonic()
         try:
-            sync_all(model, state)
+            sync_all(plan, state)
         except Exception as e:
             print(f"cycle error: {e}", flush=True)
             events.append_event("indexing", {

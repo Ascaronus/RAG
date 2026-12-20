@@ -183,15 +183,24 @@ def events_errors(request: Request, limit: int = 100):
 
 def _model_block() -> dict | None:
     """Model names and load state via the API; None when the API is
-    unreachable: a missing measurement is not a failure (TB-55)."""
+    unreachable: a missing measurement is not a failure (TB-55).
+
+    Additive ``embed_models`` keys (plan item 34): the planned
+    model->collection entries and the default entry name, mirrored from the
+    API /status section; empty/None when the API reports no plan (older
+    API) -- the historical block keeps its shape.
+    """
     try:
         st = proxy.api_post("/status")
     except HTTPException:
         return None
     search = st.get("search") or {}
+    plan = st.get("embed_models") or {}
     return {
         "embed_model": st.get("embed_model"),
         "embed_loaded": st.get("embed_model_loaded"),
+        "embed_models_default": plan.get("default"),
+        "embed_models": plan.get("entries") or [],
         "rerank_requested": search.get("rerank_requested"),
         "rerank_effective": search.get("rerank_effective"),
         "rerank_model_available": search.get("rerank_model_available"),

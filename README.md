@@ -92,7 +92,7 @@ The search combines meaning-based matching with keyword matching, including file
 | Automatic indexing | Checks for changes every five minutes by default, reprocesses only changed content and preserves progress through failures. The interval and active hours, including overnight windows, are configurable. |
 | Automatic deduplication | Identical text is not embedded twice; stale copies are cleaned up from the index. |
 | Adaptive text splitting | An optional mode tries to split code and documents at natural boundaries rather than in the middle of a function or section. |
-| Multiple embedding models | Compare search models without stopping the stack, using a separate Qdrant collection for each model. |
+| Multiple embedding models | Plan several embedding models: the indexer writes every chunk into each model's own Qdrant collection, and a search can query one model or fan out over several and merge the results — without stopping the stack. Details: [docs/INDEXING.md](docs/INDEXING.md). |
 | Context budget | A configurable budget for retrieved excerpts (2,048 tokens by default) is measured with a tokenizer rather than estimated from text length. |
 | Query caching | An optional cache serves repeated requests within a configured lifetime without recomputing embeddings or querying Qdrant again. |
 
