@@ -1987,3 +1987,60 @@ Google Drive (файлы папок). С этого инкремента все 
   `by_source`), MCP tools/list — 11 инструментов, 2 ресурса, 2 промпта,
   вызовы `list_knowledge_bases` и `get_index_status` успешны, цикл
   индексации завершён без ошибок.
+
+## RAG-5 (раздел 6, инкремент 8): интеграции с ИИ-агентами и платформами
+
+- Объём: раздел 6 роадмапа RAG-5 (подключить, проверить и задокументировать
+  способы подключения популярных ИИ-инструментов; 21 интеграция: 11 MCP-клиентов,
+  4 среды моделей, 6 фреймворков).
+- Верификация (фактическая, 5 каналов):
+  - MCP streamable HTTP (стенд): `initialize` (протокол `2025-06-18`,
+    serverInfo `rag`), `tools/list` — 11 инструментов, `resources/list` — 2,
+    `prompts/list` — 2, `tools/call search_code` — реальные результаты поиска;
+  - MCP stdio (docker, `MCP_TRANSPORT=stdio`): `initialize` + `tools/list`
+    отвечают;
+  - OpenCode: глобальный конфиг (сервер подключён, статус connected,
+    фактически используется агентом) и проектный конфиг (`opencode.json`
+    в git-проекте; `opencode mcp add rag --url ...` → `opencode mcp list` —
+    ✓ connected); подтверждено ограничение: проектный конфиг не подхватывается
+    вне git-проекта;
+  - LangChain: `langchain-mcp-adapters` (`MultiServerMCPClient`, транспорт
+    `streamable_http`, из контейнера через `host.docker.internal`) — получены
+    все 11 инструментов, вызов `search_code` проверен;
+  - цикл Ollama: `/search` (`top_k`) → контекст в промпт → `/api/generate` —
+    ответ по найденному контексту; нюанс: «думающие» модели (qwen3) без
+    `think: false` возвращают пустой `response` (токены уходят в reasoning).
+- `scripts/verify-integrations.py`: автоматизированная проверка интеграций
+  (только stdlib, Python 3.10+): 8 проверок (`rest_health`, `rest_search`,
+  `mcp_initialize`, `mcp_initialized_notify`, `mcp_tools_list`,
+  `mcp_tool_call`, `ollama_version`, `ollama_generate`); env `RAG_API_URL` /
+  `RAG_MCP_URL` / `OLLAMA_URL` / `RAG_API_KEY`, флаги `--api-url` /
+  `--mcp-url` / `--ollama-url` / `--model` / `--timeout`; вывод
+  `PASS/FAIL/SKIP/WARN`, код выхода 0 при отсутствии FAIL; ключ не печатается;
+  ответы MCP парсятся и как plain JSON, и как SSE. Живой прогон против стенда —
+  8/8 PASS. Пригоден как CI-smoke после деплоя.
+- Тесты: `tests/test_verify_integrations.py` — 16 тестов на stub-сервере
+  (`ThreadingHTTPServer` в потоке, без внешней сети): success-пути всех
+  проверок, SKIP `rest_search` без ключа, FAIL при connection refused, разбор
+  SSE-ответов. Полный набор: 1405 passed, 3 skipped, 1 deselected (+16 к 0.8.3a7).
+- `docs/integrations.md` — полная переработка (187 → 1102 строки): 21
+  интеграция; честная матрица статусов (✅ проверено фактически: OpenCode,
+  Strata через OpenCode-совместимого агента, LangChain, цикл Ollama,
+  MCP-протокол; 🟡 конфигурация по официальной документации + подтверждение
+  на уровне протокола сервером); на каждый клиент — конфиг, шаги подключения,
+  пример запроса/ответа, ограничения, диагностика; разделы «Автоматизированная
+  проверка» и «Диагностика типовых ошибок» (11 симптомов); раздел безопасности
+  расширен (ключи не в URL/браузере, не коммитить в конфиги клиентов, ротация).
+  Форматы конфигов сверены с официальной документацией инструментов: Claude
+  Desktop — `claude_desktop_config.json` принимает только stdio → мост
+  `mcp-remote`; Cline — `type: "streamableHttp"` (camelCase) против Roo Code —
+  `"streamable-http"`; VS Code — `.vscode/mcp.json` устарел, актуален
+  `~/.copilot/mcp-config.json`; Codex — SSE не поддерживается, TOML
+  `[mcp_servers.<имя>]`; Gemini CLI — транспорт разными ключами (`httpUrl`/
+  `url`); DeepSeek Harness — официальный пакет `@deepseek-ai/dsh-mcp-client`
+  (YAML-плагин в `cordis.yml`).
+- Документация: `docs/README.md` (строка таблицы «Интеграции»),
+  `README.md`/`README.ru.md` (строки таблиц) — описание обновлено до
+  «21 интеграция: MCP-клиенты, среды моделей, фреймворки, матрица статусов
+  и автотест».
+- Бамп версии 0.8.3a7 -> 0.8.3a8 (VERSION, `__version__`, appVersion чарта).
