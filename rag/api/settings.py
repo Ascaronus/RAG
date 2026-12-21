@@ -7,7 +7,23 @@ the package split. Tests patch module attributes, not ``os.environ``.
 """
 import os
 
-from rag.config import QDRANT_API_KEY
+from rag.secrets import resolve_secret_file_refs
+
+# Credential bootstrap (Docker-secrets style): every ``<BASE>_FILE`` with a
+# non-empty path fills ``<BASE>`` when the direct value is unset, before ANY
+# secret is read below. Only the reference NAMES reach the log, never the
+# values; a reference to an unreadable file is a warning, not a crash
+# (fail-safe: the service keeps running without that secret).
+_resolved_refs, _ref_warnings = resolve_secret_file_refs(os.environ)
+if _resolved_refs:
+    os.environ.update(_resolved_refs)
+    print(f"[secrets] resolved {len(_resolved_refs)} secret file reference(s): "
+          + ", ".join(sorted(_resolved_refs)), flush=True)
+for _w in _ref_warnings:
+    print(f"[secrets] warning: {_w} points to an unreadable file; skipped",
+          flush=True)
+
+from rag.config import QDRANT_API_KEY  # noqa: E402  (resolve *_FILE refs first)
 
 # Contract: embeddings on CPU, the whole RAG <= 2.2 CPU; api gets 0.4 cores.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -64,6 +80,17 @@ RAG_REPOS = [r.strip() for r in os.environ.get("RAG_REPOS", "").split(",") if r.
 # dedup there were only 2-3 records at top_k=5. The default 8 was tuned on the golden set.
 SEARCH_FETCH_MULT = max(1, int(os.environ.get("RAG_SEARCH_FETCH_MULT", "8")))
 SEARCH_FETCH_MIN = max(8, int(os.environ.get("RAG_SEARCH_FETCH_MIN", "64")))
+
+# ---------------- untrusted context marking ----------------
+# Prompt-injection marking (RAG_UNTRUSTED_MARK, off by default): indexed
+# document text is untrusted input from an LLM client's point of view. With
+# the flag on, POST /search answers carry an additive top-level
+# "untrusted_context": true field (hits stay untouched: this is a machine
+# API) and the MCP server wraps document results with a warning preamble and
+# per-document delimiters (rag/mcp/server.py reads the same variable).
+# Marking is a signal to clients, not a protection guarantee. Off = the
+# response shape is byte-for-byte the historical one.
+UNTRUSTED_MARK = os.environ.get("RAG_UNTRUSTED_MARK", "").strip().lower() in ("1", "on", "true", "yes")
 
 # ---------------- query cache ----------------
 # In-memory TTL cache of identical searches (seconds). 0 = disabled (default):

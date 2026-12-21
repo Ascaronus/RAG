@@ -2060,3 +2060,91 @@ Google Drive (файлы папок). С этого инкремента все 
   зелёные (pytest + сборка четырёх docker-образов).
   Деплой на стенд: `/opt/tamir-rag-new`, health-check 200, версии 0.8.3a8 на
   api/indexer/mcp, `scripts/verify-integrations.py` внутри rag-api — 6 PASS / 2 SKIP (Ollama не задан); холодный первый `/search` после рестарта дольше дефолтного таймаута 10 с (на тёплом прогоне PASS), цикл индексации стартовал на новом коммите без ошибок.
+
+## RAG-5 (разделы 7 и 8, инкремент 9): безопасность и панель управления
+
+- Объём: разделы 7 и 8 роадмапа RAG-5. Раздел 7 (безопасность и
+  многопользовательский режим) — закрытие оставшихся пунктов: ротация
+  ключей, маркировка недоверенного контекста, хранение учётных данных,
+  документирование ролевой модели. Раздел 8 (панель управления) — backend
+  управления ранее не покрытыми операциями: пользователи, расписание,
+  источники, MCP Tools, бэкапы, прогресс, обработчики. Фронтенд в
+  репозиторий не входит по ранее зафиксированному решению — панель
+  остаётся API управления (docs/WEB-PANEL.md).
+- Ротация ключей: `POST /control/acl/keys/{name}/rotate` (роль manage) —
+  имя и скоупы сохраняются, секрет генерируется заново
+  (`secrets.token_urlsafe(32)`), файл ACL перезаписывается атомарно;
+  старый секрет перестаёт действовать после горячей перезагрузки (≤ 5 с);
+  аудит `acl_key_rotate` (секрет в параметры никогда). Env-ключи
+  ротируются вручную (правка .env + рестарт) — задокументировано.
+- Маркировка недоверенного контекста (`RAG_UNTRUSTED_MARK`, дефолт off):
+  REST — аддитивное поле `untrusted_context: true` в ответе `/search`;
+  MCP — предупреждающая преамбула, разделители документов с метаданными
+  (source/repo/path/title), санитизация текста (C0 кроме `\n`/`\t`,
+  zero-width/BOM, нейтрализация строк-разделителей) во всех инструментах
+  с контентом; guard-абзац в промптах `investigate_issue` и
+  `explore_repo`. При выключенном флаге вывод байт-в-байт прежнее
+  (покрыто сравнением ответов). Ограничение задокументировано честно:
+  маркировка — не гарантия защиты.
+- Хранение учётных данных: `resolve_secret_file_refs` в `rag/secrets.py`
+  — паттерн `<BASE>_FILE` (Docker-secrets-совместимый) в четырёх точках
+  bootstrap (api, indexer, web, mcp); в лог — только имена и количество,
+  значения никогда; проверка прав ACL-файла (POSIX `mode & 0o077` →
+  событие журнала `acl_file_permissions`, один раз на загрузку).
+- Пользователи панели: `users.json` на control-томе (PBKDF2-HMAC-SHA256
+  200k — тот же формат, что у `RAG_WEB_USERS`), слитое хранилище
+  env+файл (env — bootstrap и приоритет), hot reload с событием
+  `users_reload_error`; CRUD `/control/users*` (manage), lockout-guard
+  последнего активного manage-пользователя, пароли ≥ 10 символов, хэши
+  не возвращаются и не попадают в аудит; login и `/auth/me` — из
+  слитого хранилища.
+- Расписание индексации: `schedule.json` (приоритет control > env >
+  default по каждому полю), индексатор перечитывает в начале каждой
+  итерации — правка из панели действует со следующего цикла;
+  `GET/PUT /control/schedule` — effective-view с атрибуцией
+  `{value, source}`, partial-PUT с валидацией окна; аудит
+  `schedule_update`.
+- Источники: `sources.json` (список отключённых), индексатор пропускает
+  отключённые источники в цикле и защищает их данные от pop-sweep,
+  sync-триггер на отключённый источник → ack с ошибкой; статический
+  каталог `rag/source_catalog.py` (14 имён; web-образ не может импортировать
+  реестр индексатора) + drift-guard тест; `GET/PUT /control/sources`;
+  аудит `sources_update`. Добавление нового типа коннектора — по-прежнему
+  код (`@register_source`) и деплой; задокументировано.
+- MCP Tools: `mcp_tools.json` (приоритет control > env `RAG_MCP_TOOLS` >
+  все), runtime-фильтр `tools/list`, вызов отключённого инструмента →
+  isError «tool disabled by control configuration» (проверено на mcp
+  1.13.1 и 1.30.0); `rag/mcp/toolnames.py` — stdlib-only канон имён
+  (web-образ не может импортировать MCP SDK); mcp-сервису в compose
+  добавлен том `rag-control:/control:ro`; `GET/PUT /control/mcp-tools`
+  (`{"all": true}` — сброс control-файла); аудит `mcp_tools_update`.
+- Бэкапы: том `rag-backups` (api rw, web ro); `GET /control/backups`
+  (список бандлов из манифестов), `POST /control/backups` (snapshot через
+  docker exec в контейнере api, фиксированный argv, серверное имя UTC-
+  stamp), `POST /control/backups/{name}/restore` (обязателен
+  `{"confirm": true}`, имя валидируется, traversal исключён); аудит
+  `backup_create`/`backup_restore`.
+- Прогресс и обработчики: `GET /control/progress` (heartbeat, paused,
+  активная команда до ack, ≤ 10 событий `run_progress`; «missing
+  measurement is not zero» — нет heartbeat → `alive: false`, возраст
+  `None`); `GET /control/processors` (реестр процессоров, кастомные
+  хендлеры, поддерживаемые расширения, булев `ocr.configured` — значение
+  URL не покидает сервер).
+- View-by-design (задокументировано с обоснованием): модели эмбеддингов
+  (env `RAG_EMBED_MODELS` + рестарт + переиндексация — runtime-смена
+  небезопасна), провайдер реранкера (env/код; runtime-переключение
+  режима уже есть), очереди обработки (их нет — poll-цикл), типы
+  коннекторов (код + деплой).
+- Документация (на русском, обезличенно): новый `docs/SECURITY.md`
+  (модель доступа, RBAC-матрица «эндпоинт → роль», tenant-изоляция и
+  гейт, квоты и rate limit, аудит и каналы, секреты, хранение учётных
+  данных и ротация, недоверенный контекст, аутентификация MCP);
+  обновлены `docs/WEB-PANEL.md`, `docs/CONTROL.md`, `docs/MCP.md`,
+  `docs/SEARCH.md`, `docs/BACKUP-RESTORE.md`, `docs/CONFIGURATION.md`,
+  `docs/AGENTS.md`, `docs/README.md`, `.env.example`, README.md и
+  README.ru.md (строка модели безопасности).
+- Тесты: +148 новых (часть 1 — 43: ротация, маркировка, `*_FILE`, права
+  ACL; часть 2 — 105: пользователи, расписание, источники, каталог,
+  MCP-tools, бэкапы, прогресс, процессоры, control-ридеры). Полный
+  набор: 1553 passed, 3 skipped, 1 deselected (+148 к 0.8.3a8).
+- Бамп версии 0.8.3a8 -> 0.8.3a9 (VERSION, `__version__`, appVersion чарта).

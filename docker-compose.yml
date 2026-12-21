@@ -122,6 +122,10 @@ services:
       # control plane (TB-55): reads the panel's reranker toggle (read-only;
       # the web service is the only writer of the control files)
       - rag-control:/control:ro
+      # backup bundles (rag.backup): this service is the only writer — the
+      # panel triggers `python -m rag.backup snapshot/restore` here through
+      # the docker socket with a fixed argv (rag/web/backups.py)
+      - rag-backups:/backups
       # stage-2 reranker (TB-50): weights are baked into the image at build time
       # (docker/api.Dockerfile downloads the pinned HF model into /app/rerank-model);
       # a host bind mount would shadow them and diverge from the GHCR image. The
@@ -148,6 +152,12 @@ services:
       # without the variable — loopback only
       - "${RAG_BIND_IP:-127.0.0.1}:8081:8081"
     env_file: .env
+    volumes:
+      # control plane: the panel's mcp_tools.json restricts the tool set at
+      # runtime (read-only — the web service is the only writer of the control
+      # files). Without the mount the server simply runs on the env baseline
+      # (RAG_MCP_TOOLS); a missing/broken file is fail-safe there too.
+      - rag-control:/control:ro
     networks: [tamir-rag-net]
     depends_on:
       - api
@@ -171,6 +181,9 @@ services:
       # the panel talks to the API over the internal network only; the x-api-key
       # stays server-side (read from .env) and is never forwarded to a browser
       RAG_API_URL: http://api:8080
+      # the bundle volume the panel reads manifests from (the api service
+      # writes them; see rag/web/backups.py)
+      RAG_BACKUPS_DIR: /backups
     volumes:
       # control plane (TB-55): the web service is the only writer of the
       # control files (pause/trigger/rerank) and the audit log
@@ -178,6 +191,9 @@ services:
       # event journal (TB-55): read-only - the panel views the journal and
       # the indexer heartbeat live here (the writers are api/indexer)
       - rag-events:/events:ro
+      # backup bundles: read-only (manifest listing); snapshots and restores
+      # are executed by the api container through the docker socket
+      - rag-backups:/backups:ro
       # docker actions (start/stop/restart) go through the socket; the app
       # enforces an allow-list of operations and services (rag/control.py).
       # NOTE: socket access is root-equivalent on the host — keep the panel
@@ -218,3 +234,7 @@ volumes:
   # shared between the web service (writer) and the indexer/api (readers)
   rag-control:
     name: rag-control
+  # backup bundles (rag.backup): written by the api service, read by the web
+  # service (manifest listing); snapshots are self-contained directories
+  rag-backups:
+    name: rag-backups

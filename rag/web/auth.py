@@ -20,7 +20,7 @@ import time
 
 from fastapi import HTTPException, Request, Response
 
-from rag.web import settings
+from rag.web import settings, users
 
 PBKDF2_ITERATIONS = 200_000
 
@@ -103,8 +103,8 @@ def current_user(request: Request) -> dict | None:
     if payload is None:
         return None
     user = payload.get("u", "")
-    record = settings.USERS.get(user)
-    if not record:  # the user was removed from RAG_WEB_USERS: the session dies with it
+    record = users.lookup(user)
+    if not record:  # removed or disabled (env or users.json): the session dies with it
         return None
     return {
         "user": user,

@@ -22,6 +22,9 @@ Secret handling:
 - ``create_key`` never accepts a secret from the client: it generates one
   with ``secrets.token_urlsafe(32)`` and returns it exactly once in the
   creation response so the creator can distribute it.
+- ``rotate_key`` regenerates the secret of an existing key (the name and the
+  scopes stay) and returns the new secret exactly once; the old secret stops
+  working after the api's next hot reload (<= 5 s), without a restart.
 
 An empty ``RAG_ACL_FILE`` means the feature is off: every entry point raises
 a clear ``HTTPException`` (503) instead of failing with a 500.
@@ -29,6 +32,7 @@ a clear ``HTTPException`` (503) instead of failing with a 500.
 import json
 import os
 import secrets
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -220,3 +224,47 @@ def delete_key(name: str, user: dict) -> dict:
     except acl.AclError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, "name": name}
+
+
+# --- key rotation -------------------------------------------------------------------
+
+def rotate_key(name: str) -> dict:
+    """Regenerate the secret of an existing key; name and scopes stay.
+
+    The entry is rewritten in place through ``acl.save_acl_file`` (atomic
+    write + ``.bak`` backup + validation), so the api picks the change up on
+    its next hot reload (<= 5 s) and the OLD secret stops working without a
+    restart. The new secret is generated here (``secrets.token_urlsafe(32)``)
+    and returned exactly once in the result — it is never stored anywhere
+    else and never reaches the audit (the caller audits only the name).
+
+    An unknown ``name`` is 404; a key without scopes cannot be produced (the
+    entry keeps its scopes, so ``save_acl_file`` validation passes as-is).
+    Env keys (``RAG_API_KEYS``/``RAG_API_KEY``) are not part of this file and
+    are not rotatable here — they change through the environment + restart.
+    """
+    path = _require_configured()
+    entries = _read_entries(path)
+    target = None
+    for e in entries:
+        if isinstance(e, dict) and str(e.get("name", "")).strip() == name:
+            target = e
+            break
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"key {name!r} not found")
+    new_secret = secrets.token_urlsafe(32)
+    if any(isinstance(e, dict) and e is not target and e.get("key") == new_secret
+           for e in entries):
+        # astronomically unlikely (token_urlsafe(32)); refuse rather than
+        # produce a file that fails validation on save
+        raise HTTPException(status_code=409, detail="generated key collides; retry")
+    updated = dict(target)
+    updated["key"] = new_secret
+    # write the rotated entry back in place, keeping every other entry as-is
+    new_entries = [updated if e is target else e for e in entries]
+    try:
+        acl.save_acl_file(new_entries, path)
+    except acl.AclError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"name": name, "key": new_secret,
+            "rotated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}

@@ -84,6 +84,42 @@ JSON в `.env` берите в одинарные кавычки: compose инт
 env-файла, и `$` в хэше будет съеден. Пример карты — в
 [.env.example](../.env.example).
 
+### Пользователи в панели (`users.json`)
+
+Пользователей можно заводить и менять прямо из панели: они лежат в `users.json`
+на control-томе (формат version 1):
+
+```json
+{
+  "version": 1,
+  "users": [
+    {"name": "operator", "password_hash": "pbkdf2_sha256$200000$<SALT>$<HASH>",
+     "roles": ["manage"], "enabled": true, "updated_at": "2026-12-21T10:00:00Z"}
+  ]
+}
+```
+
+- `roles` — непустой набор из `view`, `manage`, `sensitive`: роль `manage`
+  даёт управляющие действия, `sensitive` — отдельное право из таблицы выше;
+- `enabled: false` — пользователь не проходит вход, а его активная сессия
+  сразу теряет доступ (как при удалении имени из `RAG_WEB_USERS`);
+- слияние с env: пользователи `RAG_WEB_USERS` и `users.json` объединяются;
+  при пересечении имён приоритет у env-пользователя (env — bootstrap/legacy),
+  среди дублей внутри файла действует первое вхождение;
+- env-пользователя через панель нельзя ни обновить, ни удалить (`409`):
+  его карта живёт в `.env` — правьте `.env` и перезапускайте панель;
+- защита от lockout: последнего активного пользователя с ролью `manage`
+  нельзя отключить, удалить или снять с него `manage` (`409`);
+- пароль при создании/смене — не менее 10 символов; хэшируются тем же
+  PBKDF2-HMAC-SHA256, что и env-карта (`rag/web/auth.py`); хэши и пароли
+  никогда не возвращаются в ответах и не попадают в аудит;
+- горячая перезагрузка: файл перечитывается по stat (TTL 5 секунд); битый файл
+  при старте панели — fail-fast (приложение не стартует), при горячей
+  перезагрузке — прежнее хранилище, warning в лог и запись `users_reload_error`
+  в audit-журнале;
+- CRUD аудируется операциями `user_create`, `user_update`, `user_delete`
+  (в `params` только имя и роли).
+
 ## Роли и права
 
 Проверка — `rag/web/auth.py` (`require_user`, `require_manage`) и
@@ -91,8 +127,8 @@ env-файла, и `$` в хэше будет съеден. Пример кар�
 
 | Право | Что даёт |
 |---|---|
-| Аутентификация (любая валидная сессия) | Чтение: `/overview`, `/api/status`, `/api/metrics`, `/events/*`, `/connection`, `/resources`, `/control/state`, `/auth/me` |
-| Роль `manage` | Управляющие действия: `/control/pause`, `/control/sync`, `/control/rerank`, `/control/docker`, `/control/audit`, `POST /resources` |
+| Аутентификация (любая валидная сессия) | Чтение: `/overview`, `/api/status`, `/api/metrics`, `/events/*`, `/connection`, `/resources`, `/control/state`, `/control/progress`, `/control/processors`, `GET /control/schedule`, `GET /control/sources`, `GET /control/mcp-tools`, `GET /control/backups`, `/auth/me` |
+| Роль `manage` | Управляющие действия: `/control/pause`, `/control/sync`, `/control/rerank`, `/control/docker`, `/control/audit`, `POST /resources`, `/control/users*`, `PUT /control/schedule`, `PUT /control/sources`, `PUT /control/mcp-tools`, `POST /control/backups`, `POST /control/backups/{name}/restore` |
 | Право `sensitive` (отдельное, не роль) | Полные превью запросов и детали ошибок в журнале событий; полные значения API-ключей и ключ в curl-сниппетах на `/connection` |
 
 Механика:
@@ -134,6 +170,22 @@ env-файла, и `$` в хэше будет съеден. Пример кар�
 | `POST` | `/control/acl/keys` | manage | Создать ключ только со скоупами; секрет генерирует панель и отдаётся в ответе один раз |
 | `PUT` | `/control/acl/keys/{name}` | manage | Сменить скоупы ключа; минимум один скоуп должен остаться |
 | `DELETE` | `/control/acl/keys/{name}` | manage | Отозвать ключ (удалить запись из `acl.json`) |
+| `POST` | `/control/acl/keys/{name}/rotate` | manage | Ротация секрета ключа: имя и скоупы сохраняются, новый секрет отдаётся в ответе один раз |
+| `GET` | `/control/users` | manage | Пользователи панели (слияние env + `users.json`) без хэшей |
+| `POST` | `/control/users` | manage | Создать пользователя: пароль (не менее 10 символов), `roles`, `enabled` |
+| `PUT` | `/control/users/{name}` | manage | Частично обновить пользователя: пароль, `roles`, `enabled` |
+| `DELETE` | `/control/users/{name}` | manage | Удалить пользователя из `users.json` |
+| `GET` | `/control/schedule` | user | Расписание индексации: по каждому полю `{value, source}` |
+| `PUT` | `/control/schedule` | manage | Частично обновить `schedule.json` |
+| `GET` | `/control/sources` | user | Источники реестра: `enabled` + freshness из `/status` |
+| `PUT` | `/control/sources` | manage | Задать отключённые источники (`sources.json`) |
+| `GET` | `/control/mcp-tools` | user | Фактический набор MCP tools + источник (control/env/all) |
+| `PUT` | `/control/mcp-tools` | manage | Задать набор (`mcp_tools.json`) или сброс `{"all": true}` |
+| `GET` | `/control/backups` | user | Бандлы резервных копий (чтение `manifest.json`) |
+| `POST` | `/control/backups` | manage | Снять снапшот-бандл через контейнер api |
+| `POST` | `/control/backups/{name}/restore` | manage | Восстановить бандл (обязателен `{"confirm": true}`) |
+| `GET` | `/control/progress` | user | Heartbeat, пауза, активная команда, события `run_progress` |
+| `GET` | `/control/processors` | user | Процессоры документов, встроенные экстракторы, статус OCR |
 
 ### Сессии
 
@@ -384,6 +436,10 @@ poll-цикл без HTTP-эндпоинта, а API не должен откр�
 | `ack.json` | indexer | web | Результат последней команды: `{"command_id", "result", "message", "finished_at"}` |
 | `rerank.json` | web | api | Запрошенный режим реранкера: `{"mode", ...}`; переживает рестарты API |
 | `resources.json` | web | web | Сохранённые лимиты CPU/RAM (переживает рестарт панели) |
+| `users.json` | web | web | Пользователи панели: `{"version", "users": [...]}` |
+| `schedule.json` | web | indexer | Расписание индексации: `{"version", "interval_sec"?, "window"?, "sync_on_start"?, ...}` |
+| `sources.json` | web | indexer | Отключённые источники: `{"version", "disabled": [...], ...}` |
+| `mcp_tools.json` | web | mcp | Набор MCP tools: `{"version", "tools": [...], ...}` |
 | `audit.jsonl` | web | web | Append-only аудит: инициатор, время, команда, параметры, результат |
 
 Идемпотентность: индексатор ack'ует команды по `command_id` — повторный trigger с
@@ -406,8 +462,9 @@ poll-цикл без HTTP-эндпоинта, а API не должен откр�
 | `POST` | `/control/acl/keys` | manage | Создать ключ только со скоупами; секрет генерирует панель |
 | `PUT` | `/control/acl/keys/{name}` | manage | Сменить скоупы ключа; минимум один скоуп должен остаться |
 | `DELETE` | `/control/acl/keys/{name}` | manage | Отозвать ключ (удалить запись) |
+| `POST` | `/control/acl/keys/{name}/rotate` | manage | Ротация секрета: имя и скоупы сохраняются, новый секрет — в ответе один раз |
 
-Все четыре эндпоинта требуют роль `manage`. Отдельное право `sensitive` не
+Все пять эндпоинтов требуют роль `manage`. Отдельное право `sensitive` не
 открывает доступ к ним, а влияет только на отображение значений ключей (см.
 ниже).
 
@@ -460,6 +517,107 @@ api. Ошибка чтения или парсинга не роняет api: о
 
 `400` не задан ни один скоуп (создание) или сняты все скоупы (обновление); `404`
 ключ не найден; `409` дубль имени; `503` пустой `RAG_ACL_FILE`.
+
+## Управление конфигурацией из панели
+
+Расписание, источники, набор MCP tools и пользователи панели хранятся не в
+`.env`, а в control-файлах на томе `rag-control`: панель — единственный писатель,
+потребители (indexer, mcp) перечитывают файлы по stat с TTL 5 секунд. Приоритет
+значений — control-файл > переменная окружения > дефолт кода; отсутствие поля в
+файле означает откат к env/дефолту. Битый файл не роняет потребителя: остаётся
+предыдущее поведение (env/дефолт), а ошибка уходит в лог сервиса
+(`users_reload_error` — в audit-журнал панели).
+
+### Расписание индексации
+
+`GET /control/schedule` (чтение) отдаёт фактическую конфигурацию по каждому
+полю с источником значения:
+
+```json
+{
+  "interval_sec": {"value": 900, "source": "control"},
+  "window": {"value": "22:00-06:00", "source": "control"},
+  "sync_on_start": {"value": true, "source": "env"},
+  "updated": {"updated_at": "2026-12-21T10:00:00Z", "updated_by": "admin"}
+}
+```
+
+`source` — `control` (значение из `schedule.json`), `env` (переменные
+`RAG_SYNC_INTERVAL_SEC`/`RAG_POLL_SECONDS`, `RAG_SYNC_WINDOW`,
+`RAG_SYNC_ON_START`) или `default` (дефолт кода: 300 / пусто / true).
+`PUT /control/schedule` (роль `manage`) принимает частичное обновление заданными
+полями: `interval_sec` (целое > 0), `window` (`HH:MM-HH:MM`, валидация той же
+арифметикой, что и у индексатора), `sync_on_start` (bool); невалидный формат —
+`400`. Явный `null` удаляет поле из файла (откат к env). Индексатор подхватывает
+изменения с ближайшей итерацией цикла; операция аудируется как `schedule_update`.
+
+### Источники данных
+
+`GET /control/sources` (чтение) перечисляет все зарегистрированные коннекторы
+реестра (`rag/indexer/sources/`) с флагом `enabled` и freshness из секции
+`sources` REST API `/status` (последняя попытка/успех, документы, чанки,
+ошибки); если API недоступен — `freshness_available: false` и `null`-freshness
+(отсутствующее измерение не ноль).
+
+`PUT /control/sources` (роль `manage`) принимает `{"disabled": [имена]}`: имена
+сверяются с реестром (неизвестное — `400`); отключённые источники пропускаются
+циклом индексации с логом `[sources] disabled: ...`, при этом уже проиндексированные
+данные источника сохраняются и переиндексация после включения остаётся
+инкрементальной. Команда синхронизации по отключённому источнику ack'уется
+ошибкой `source ... disabled by control configuration`, не падая.
+Добавление нового ТИПА коннектора — это код (`@register_source`) и деплой;
+панель управляет включением/отключением уже зарегистрированных источников.
+Операция аудируется как `sources_update`.
+
+### Набор MCP tools
+
+`GET /control/mcp-tools` (чтение) отдаёт фактический набор инструментов и
+источник: `control` (файл `mcp_tools.json`), `env` (`RAG_MCP_TOOLS`) или `all`
+(все инструменты), плюс полный список известных имён.
+
+`PUT /control/mcp-tools` (роль `manage`) принимает `{"tools": [имена]}` —
+непустое подмножество известных имён (иное — `400`) — или `{"all": true}` для
+сброса: control-файл удаляется и снова действует env-база. MCP-сервер перечитывает
+файл на `tools/list` (TTL 5 секунд) и отклоняет вызов отключённого инструмента
+ошибкой `tool disabled by control configuration`; неизвестные имена внутри файла
+игнорируются с warning (fail-safe). Операция аудируется как `mcp_tools_update`.
+
+### Резервные копии
+
+Бандлы snapshot/restore (`rag.backup`) хранятся на отдельном томе `rag-backups`:
+контейнер api монтирует его на запись и выполняет `python -m rag.backup`,
+панель — read-only (чтение манифестов и запуск команд через docker exec).
+
+- `GET /control/backups` — список бандлов из `manifest.json`: `name`,
+  `created_at`, `size_bytes`, `collections`, `with_acl`, `has_graph`, `has_state`;
+- `POST /control/backups` (`manage`, тело `{"with_acl": bool}` по умолчанию
+  `false`) — имя бандла генерирует сервер (UTC-timestamp), argv команды фиксирован
+  (`docker exec <api> python -m rag.backup snapshot --out /backups/<name>`);
+  ответ — сводка манифеста и имя;
+- `POST /control/backups/{name}/restore` (`manage`) — тело обязательно
+  `{"confirm": true}` (иначе `400`); имя проверяется по маске `[A-Za-z0-9._-]+`
+  (path traversal — `400`), отсутствие манифеста — `404`, сбой docker — `502`.
+
+Рекомендованный порядок восстановления: пауза индексации → restore → снять
+паузу и запустить синхронизацию. Значения ключей никогда не печатаются и не
+попадают в манифест. Операции аудируются как `backup_create`/`backup_restore`.
+Подробности формата бандла — в [BACKUP-RESTORE.md](BACKUP-RESTORE.md).
+
+### Прогресс и наблюдение
+
+`GET /control/progress` (чтение) — аддитивная сводка состояния индексации:
+heartbeat (`age_sec`, `alive`, `last_run`), флаг паузы, активная команда
+(`trigger.json`, если ещё не ack'нута) и последние десять событий `run_progress`
+из журнала индексации. Отдельной очереди задач нет: индексатор — poll-цикл,
+«очередь» — это отложенные команды синхронизации в control-томе.
+
+### Обработчики документов
+
+`GET /control/processors` (чтение) — только чтение-срез: зарегистрированные
+процессоры провайдеров (`rag/providers/processors.py`) с их расширениями и
+доступностью, расширения кастомных обработчиков, список встроенных экстракторов
+(`rag/indexer/extractors`) и статус OCR (`RAG_OCR_URL` задан — `configured:
+true`). Значения ключей никогда не возвращаются.
 
 ## Безопасность
 

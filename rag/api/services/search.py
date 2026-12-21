@@ -772,4 +772,11 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
             result["model"] = model_name
         else:
             result["models"] = [entry["name"] for entry in selection]
+    # Additive response field (untrusted-context marking, RAG_UNTRUSTED_MARK):
+    # present only when the flag is on, so the historical response shape is
+    # unchanged. The hits stay untouched: /search is a machine API, the
+    # marking is a top-level signal for the calling side (the MCP server
+    # wraps document results itself; see rag/mcp/server.py).
+    if settings.UNTRUSTED_MARK:
+        result["untrusted_context"] = True
     return result

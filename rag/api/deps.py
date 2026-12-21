@@ -98,6 +98,44 @@ def _journal_acl_reload_error(file_path: str, e: acl.AclError) -> None:
         pass  # journaling must never break authentication
 
 
+def _journal_acl_file_permissions(file_path: str) -> None:
+    """Journal when the ACL file is readable by group/other (POSIX only).
+
+    The ACL file carries key secrets in plain text, so mode & 0o077 on it is
+    a misconfiguration worth exactly one journal event per store load: the
+    startup hook in ``rag.api.main`` and every successful hot-reload rebuild
+    in :func:`get_acl_store` call this. The event carries the path and the
+    mode only -- never a secret value. On Windows there is no POSIX mode to
+    check (the check is skipped by design); a stat failure is silent (a
+    missing/unreadable file is an error path of its own). Journaling never
+    raises.
+    """
+    if os.name != "posix" or not file_path:
+        return
+    try:
+        mode = os.stat(file_path).st_mode
+    except OSError:
+        return
+    if not mode & 0o077:
+        return
+    try:
+        from rag import events
+
+        events.append_event("api", {
+            "type": "acl_file_permissions",
+            "component": "api",
+            "operation": "acl_load",
+            "source": None,
+            "message": (
+                f"ACL file {file_path} is readable by group/other "
+                f"(mode {oct(mode & 0o777)}): key secrets may be exposed to "
+                f"other local users; tighten the file permissions"),
+            "request_id": None,
+        })
+    except Exception:
+        pass  # journaling must never break authentication
+
+
 def get_acl_store() -> acl.AclStore:
     """The current ACL store, hot-reloaded when RAG_ACL_FILE changes (TB-62 p3).
 
@@ -133,6 +171,7 @@ def get_acl_store() -> acl.AclStore:
                     # store that would break isolation keeps the previous one
                     tenant.check_tenant_gate(rebuilt)
                     _acl_cache["store"] = rebuilt
+                    _journal_acl_file_permissions(file_path)
                 except acl.AclError as e:
                     _journal_acl_reload_error(file_path, e)
             _acl_cache["mtime"] = _stat_mtime(file_path)
@@ -150,6 +189,7 @@ def get_acl_store() -> acl.AclStore:
                 tenant.check_tenant_gate(rebuilt)
                 _acl_cache["store"] = rebuilt
                 _acl_cache["mtime"] = mtime
+                _journal_acl_file_permissions(file_path)
             except acl.AclError as e:
                 _journal_acl_reload_error(file_path, e)
         _acl_cache["at"] = now
