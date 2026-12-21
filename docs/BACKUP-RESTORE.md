@@ -178,6 +178,37 @@ python -m rag.backup restore --manifest <dir>/manifest.json [--qdrant-url URL]
 `rag.backup` — инструментом пер-арендаторских снапшотов и восстановления с
 гарантией целостности.
 
+## Управление из панели
+
+Бандлы `rag.backup` можно снимать и восстанавливать из веб-панели: бэкапы
+хранятся на отдельном docker-томе `rag-backups` (в `docker-compose.yml`):
+контейнер `rag-api` монтирует его на запись и выполняет `python -m rag.backup`,
+контейнер `rag-web` — read-only (чтение манифестов и запуск команд через
+docker exec). Каталог внутри контейнеров — `/backups` (переменная
+`RAG_BACKUPS_DIR`).
+
+Эндпоинты панели (каталог ролей — в [WEB-PANEL.md](WEB-PANEL.md)):
+
+| Метод | Путь | Роль | Назначение |
+|---|---|---|---|
+| `GET` | `/control/backups` | user | Список бандлов из `manifest.json`: `name`, `created_at`, `size_bytes`, `collections`, `with_acl`, `has_graph`, `has_state` |
+| `POST` | `/control/backups` | manage | Снять бандл: тело `{"with_acl": bool}` (по умолчанию `false`); имя генерирует сервер (UTC-timestamp вида `20261212T170000Z`); ответ — сводка манифеста и имя |
+| `POST` | `/control/backups/{name}/restore` | manage | Восстановить бандл: тело обязательно `{"confirm": true}` (иначе `400`) |
+
+Команды выполняются фиксированным argv внутри контейнера api
+(`docker exec <api> python -m rag.backup snapshot --out /backups/<name>` и
+`... restore --manifest /backups/<name>/manifest.json`): имя бандла проходит
+валидацию `[A-Za-z0-9._-]+` (path traversal отклоняется, `400`), отсутствие
+манифеста — `404`, сбой docker-команды — `502`. Обе операции аудируются
+(`backup_create`, `backup_restore`; значения ключей в аудит и манифест не
+попадают).
+
+**Рекомендованный порядок восстановления:** пауза индексации
+(`POST /control/pause`) → `POST /control/backups/{name}/restore` → снятие паузы
+и синхронизация (`POST /control/sync`). Пауза гарантирует, что индексатор не
+перетирает восстановленный state своим циклом; после восстановления индексация
+возобновляется инкрементально от восстановленного `state.json`.
+
 ## Что бэкапить обязательно (сводно)
 
 - `.env` — секреты (входит в архив `backup.sh`); права файла `600`;

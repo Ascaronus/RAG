@@ -22,7 +22,11 @@ with ``sleep_seconds`` until the next cycle; the heartbeat is refreshed in
 chunks so the liveness signal never goes stale during a long sleep. A
 control-plane pause always wins over the window (``sync_all`` skips paused
 cycles). ``RAG_SYNC_ON_START=0`` defers the first cycle by one interval. The
-window arithmetic is pure and lives in ``rag.indexer.schedule``.
+window arithmetic is pure and lives in ``rag.indexer.schedule``. A
+panel-managed ``schedule.json`` on the control volume overrides each field
+(control file > env > code default, per field); the loop re-resolves the
+effective values at the top of every iteration, so a panel edit applies from
+the next cycle and a broken file fails safe to env.
 
 Embedding models (plan item 34): ``RAG_EMBED_MODELS`` plans one collection per
 model (``code_<name>`` or an explicit name); every planned collection is
@@ -60,8 +64,7 @@ from datetime import datetime
 from rag import control, events, notify
 from rag.indexer import models as embed_models
 from rag.indexer import schedule
-from rag.indexer.settings import (DISTRIBUTED_ENABLED, RAG_REPOS, SYNC_INTERVAL_SEC,
-                                  SYNC_ON_START, SYNC_WINDOW, WORKER_ID)
+from rag.indexer.settings import DISTRIBUTED_ENABLED, RAG_REPOS, WORKER_ID
 from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
 from rag.indexer.store import ensure_collection, ensure_tenant_collections, tenant_enabled
@@ -115,6 +118,26 @@ def _cycle_stats(state: dict, duration_sec: float) -> dict:
     return summary
 
 
+def _effective_schedule() -> dict:
+    """The effective schedule values: control file > env > code default.
+
+    ``control.get_schedule()`` returns only the VALID override fields (a
+    missing or broken file yields None; a broken field is dropped by the
+    reader), so every layer is fail-safe: the env layer is
+    ``schedule.resolve_schedule_env`` (mirrors ``rag.indexer.settings``),
+    the code default (300 / no window / run on start) sits behind it. The
+    poll loop re-resolves at the top of every iteration, so a panel edit
+    applies from the next cycle.
+    """
+    env_values = schedule.resolve_schedule_env(os.environ)
+    override = control.get_schedule() or {}
+    out: dict = {}
+    for field in ("interval_sec", "window", "sync_on_start"):
+        out[field] = (override[field] if field in override
+                      else env_values[field]["value"])
+    return out
+
+
 def main():
     entries = embed_models.active_models()
     # fail-fast: the multi-model write fans out per plan entry, which the
@@ -162,17 +185,23 @@ def main():
     state = load_state()
     cycle = 0
     # RAG_SYNC_ON_START=0: the first cycle waits one interval instead of firing
-    # immediately at startup (the window still has priority over this deferral)
-    defer_first = not SYNC_ON_START
+    # immediately at startup (the window still has priority over this deferral).
+    # The control-plane override wins when present (effective value).
+    defer_first = not _effective_schedule()["sync_on_start"]
     while True:
+        # schedule overrides (panel): control file > env > code default,
+        # re-resolved every iteration -- a change applies from the next cycle
+        sched = _effective_schedule()
+        interval_sec = sched["interval_sec"]
+        sync_window = sched["window"] or ""
         now = datetime.now()  # the activity window is local time
-        if not schedule.window_allows(now, SYNC_WINDOW):
-            wait = schedule.seconds_until_window_open(now, SYNC_WINDOW)
+        if not schedule.window_allows(now, sync_window):
+            wait = schedule.seconds_until_window_open(now, sync_window)
             _write_heartbeat({
                 "cycle": cycle,
                 "phase": "window-paused",
                 "run_id": events.current_run(),
-                "window": SYNC_WINDOW or None,
+                "window": sync_window or None,
                 "paused": control.is_paused(),  # the pause has priority over the window
                 "sleep_seconds": wait,
             })
@@ -185,9 +214,9 @@ def main():
                 "cycle": cycle,
                 "phase": "idle",
                 "run_id": events.current_run(),
-                "sleep_seconds": SYNC_INTERVAL_SEC,
+                "sleep_seconds": interval_sec,
             })
-            time.sleep(SYNC_INTERVAL_SEC)
+            time.sleep(interval_sec)
             continue
         cycle += 1
         run_id = events.new_run_id()
@@ -216,9 +245,9 @@ def main():
             "phase": "idle",
             "run_id": run_id,
             "paused": control.is_paused(),  # the panel sees the pause in the liveness signal
-            "sleep_seconds": SYNC_INTERVAL_SEC,
+            "sleep_seconds": interval_sec,
         })
-        time.sleep(SYNC_INTERVAL_SEC)
+        time.sleep(interval_sec)
 
 
 if __name__ == "__main__":

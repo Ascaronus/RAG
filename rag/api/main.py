@@ -34,7 +34,7 @@ import time
 from fastapi import FastAPI
 
 from rag import __version__, config, events, quotas
-from rag.api import deps
+from rag.api import deps, settings
 from rag.api.routes import health, metrics, search, status
 
 app = FastAPI(title="RAG API", version=__version__)
@@ -191,3 +191,15 @@ def _warn_unscoped_keys():
         "message": message,
         "request_id": None,
     })
+
+
+@app.on_event("startup")
+def _check_acl_file_permissions():
+    """Journal a warning when the ACL file is group/other readable (POSIX).
+
+    One event per service start (the hot-reload path in deps journals its own
+    on every successful rebuild); the event carries the path and the mode
+    only, never a secret value. On Windows the check is skipped: there is no
+    POSIX mode to inspect.
+    """
+    deps._journal_acl_file_permissions(settings.ACL_FILE.strip())

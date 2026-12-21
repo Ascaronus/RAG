@@ -19,9 +19,10 @@ CPU/RAM и docker-операции по allow-list. Каталог эндпои�
 
 ```mermaid
 flowchart LR
-    web[web (rag-web)] -->|pause.json trigger.json rerank.json resources.json audit.jsonl| vol[(том rag-control)]
+    web[web (rag-web)] -->|pause.json trigger.json rerank.json resources.json users.json schedule.json sources.json mcp_tools.json audit.jsonl| vol[(том rag-control)]
     vol -->|читает| idx[indexer (rag-indexer)]
     vol -->|читает| api[api (rag-api)]
+    vol -->|читает| mcp[mcp (rag-mcp)]
     idx -->|ack.json| vol
     web -->|docker CLI через /var/run/docker.sock| dock[(docker host)]
 ```
@@ -38,11 +39,52 @@ flowchart LR
 | `ack.json` | indexer | web | `{"command_id", "result", "message", "finished_at"}` — результат последней обработанной команды |
 | `rerank.json` | web | api | `{"mode": "none"\|"blend"\|"ce", "requested_at", "requested_by", "command_id"}` |
 | `resources.json` | web | web | сохранённые лимиты CPU/RAM: `{"services": {"<имя>": {"cpus", "memory_mb", "updated_at", "by"}}}` |
+| `users.json` | web | web | пользователи панели: `{"version": 1, "users": [{"name", "password_hash", "roles", "enabled", "updated_at"}]}` |
+| `schedule.json` | web | indexer | расписание индексации: `{"version": 1, "interval_sec"?, "window"?, "sync_on_start"?, "updated_at", "updated_by"}` |
+| `sources.json` | web | indexer | отключённые источники: `{"version": 1, "disabled": [...], "updated_at", "updated_by"}` |
+| `mcp_tools.json` | web | mcp | набор MCP tools: `{"version": 1, "tools": [...], "updated_at", "updated_by"}` |
 | `audit.jsonl` | web | web | append-only аудит команд (см. ниже) |
 
 В `docker-compose.yml` том смонтирован так: `web` — на запись, `indexer` — на
-запись (пишет `ack.json` и удаляет обработанный `trigger.json`), `api` —
+запись (пишет `ack.json` и удаляет обработанный `trigger.json`), `api` и `mcp` —
 read-only (`rag-control:/control:ro`).
+
+## Конфигурационные файлы: приоритет и fail-safe
+
+`users.json`, `schedule.json`, `sources.json` и `mcp_tools.json` — не команды, а
+конфигурация: панель (web) единственный писатель, потребители перечитывают
+файлы по stat с TTL 5 секунд (паттерн горячего reload ACL-стора). Правила
+одни для всех файлов:
+
+- приоритет значений: control-файл > переменная окружения > дефолт кода;
+  отсутствие поля в файле — откат к env/дефолту;
+- запись атомарная (`*.json.tmp` + `replace`), формат version 1;
+- битый файл (не JSON, не тот `version`, неверные типы полей) не роняет
+  потребителя: остаётся предыдущее поведение (env/дефолт), а ошибка — warning в
+  лог сервиса один раз на переход в битое состояние; для `users.json` при
+  горячей перезагрузке дополнительно пишется запись `users_reload_error` в
+  audit-журнал, а при старте панели битый файл — fail-fast (приложение не
+  стартует);
+- неверное значение отдельного поля игнорируется (поле откатывается к env),
+  остальной файл продолжает работать.
+
+Семантика полей:
+
+- `schedule.json` — `interval_sec` (целое > 0; замена `RAG_SYNC_INTERVAL_SEC`),
+  `window` (`HH:MM-HH:MM` локального времени; замена `RAG_SYNC_WINDOW`),
+  `sync_on_start` (bool; замена `RAG_SYNC_ON_START`). Индексатор берёт
+  эффективные значения на итерациях цикла: приоритет control > env > дефолт;
+- `sources.json` — `disabled`: имена зарегистрированных коннекторов, пропускаемые
+  циклом (лог `[sources] disabled: ...`); state и проиндексированные данные
+  отключённого источника сохраняются; команда синхронизации по отключённому
+  источнику ack'уется ошибкой, не выполняя индексацию;
+- `mcp_tools.json` — `tools`: набор инструментов, доступных на `tools/list`;
+  вызов инструмента вне набора отклоняется ошибкой `tool disabled by control
+  configuration`; неизвестные имена в файле игнорируются с warning; удаление
+  файла (`{"all": true}` из панели) возвращает env-базу `RAG_MCP_TOOLS`;
+- `users.json` — см. [WEB-PANEL.md](WEB-PANEL.md) (раздел «Пользователи в
+  панели»): слияние с env `RAG_WEB_USERS`, приоритет env-имён, защита от
+  lockout последнего `manage`-пользователя.
 
 ## Идемпотентность по command_id
 
@@ -160,10 +202,16 @@ ALLOWED_SERVICES = frozenset({"qdrant", "indexer", "api", "mcp", "web"})
 `control.audit()`; сбой записи не роняет команду — пробел виден в журнале
 сервиса). Поля записи: `ts` (UTC ISO-8601), `component` (`web` или `control`),
 `operation` (`pause`, `resume`, `sync`, `rerank`, `docker_start`,
-`docker_stop`, `docker_restart`, `docker_status`, `resources_apply`),
+`docker_stop`, `docker_restart`, `docker_status`, `resources_apply`,
+`acl_key_create`, `acl_key_update`, `acl_key_delete`, `acl_key_rotate`,
+`user_create`, `user_update`, `user_delete`, `schedule_update`,
+`sources_update`, `mcp_tools_update`, `backup_create`, `backup_restore`,
+а также системная запись `users_reload_error`),
 `params`, `initiator` (логин пользователя), `command_id`, `result`
 (`ok` | `error` | `partial` | `rejected`). Чтение — `GET /control/audit`
 (роль `manage`, параметр `limit`, по умолчанию 200, oldest-first).
+Секреты в `params` не попадают: у пользователей — только имя и роли, у ключей
+— только имя и скоупы, у бэкапов — только имена и флаги.
 
 ## Heartbeat и наблюдение за состоянием
 

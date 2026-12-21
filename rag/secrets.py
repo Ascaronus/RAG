@@ -17,6 +17,11 @@ be separate duplicates):
    key) are replaced with ``***`` in texts that may reach a response or a log
    (Qdrant error texts are passed through to the API response and may contain
    URLs).
+
+Plus the credential bootstrap helper (:func:`resolve_secret_file_refs`): the
+Docker-secrets style ``<BASE>_FILE`` -> ``<BASE>`` reference resolution the
+services apply at startup, so credentials can live in mounted secret files
+instead of environment variables.
 """
 import re
 from pathlib import Path
@@ -190,4 +195,44 @@ def redact(text, secrets=()) -> str:
         if len(secret) >= 4:
             out = out.replace(secret, "***")
     return out
+
+
+def resolve_secret_file_refs(environ) -> tuple[dict, list[str]]:
+    """Docker-secrets style ``<BASE>_FILE`` references -> ``<BASE>`` values.
+
+    For every key ``<BASE>_FILE`` whose value is a non-empty path, when
+    ``<BASE>`` is not set (or empty) in ``environ``, the file is read and its
+    content (trailing newlines stripped) becomes the value of ``<BASE>`` -
+    the pattern Docker secrets uses (``*_FILE=/run/secrets/<name>``). An
+    already-set ``<BASE>`` always wins: the direct value is never overwritten.
+    A reference to an unreadable or missing file is skipped and its name is
+    returned in the warnings list - a broken secret file must never crash the
+    bootstrap (fail-safe), and the name (never the content) is what may reach
+    a log.
+
+    Pure function: nothing is mutated and no process global is read beyond
+    the ``environ`` mapping it is given (tests pass a plain dict). Returns
+    ``(resolved, warnings)`` where ``resolved`` maps ``<BASE>`` to the file
+    content; the caller decides how (and whether) to apply it.
+    """
+    resolved: dict[str, str] = {}
+    warnings: list[str] = []
+    for key, value in environ.items():
+        if not key.endswith("_FILE"):
+            continue
+        base = key[: -len("_FILE")]
+        if not base:
+            continue
+        path = str(value or "").strip()
+        if not path:
+            continue  # an empty *_FILE means "no file reference"
+        if str(environ.get(base) or "").strip():
+            continue  # the direct value wins over the file reference
+        try:
+            content = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            warnings.append(key)
+            continue
+        resolved[base] = content.rstrip("\r\n")
+    return resolved, warnings
 

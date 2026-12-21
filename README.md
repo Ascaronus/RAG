@@ -252,6 +252,7 @@ Guides for installing, configuring, operating and extending RAG.
 | [Monitoring](docs/MONITORING.md) | Metrics, logs, Grafana, Prometheus, Loki and notifications |
 | [Service control](docs/CONTROL.md) | Service operations and indexing control |
 | [Web panel backend](docs/WEB-PANEL.md) | Management API, authentication and permissions |
+| [Security model](docs/SECURITY.md) | Keys, roles, access control, auditing and credential storage |
 | [System resources](docs/RESOURCES.md) | Hardware requirements, CPU, RAM and resource limits |
 | [Backup and restore](docs/BACKUP-RESTORE.md) | Create backups and recover data |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Diagnose and resolve common problems |

@@ -525,10 +525,17 @@ def sync_external(plan: "ModelPlan", state: dict):
     # sources, their state entries must survive the pop sweep below
     claim_skipped: set[str] = set()
     claimed: list[str] = []
+    # sources disabled from the panel (sources.json): skipped before any
+    # credential check; their state entries must survive the pop sweep below
+    # (a panel disable must never delete indexed data)
+    panel_disabled: set[str] = set(control.get_disabled_sources() or [])
     for name in source_names():
         if control.is_paused():
             print("[control] indexing paused mid-cycle: stopping at a saved batch boundary", flush=True)
             return
+        if name in panel_disabled:
+            print(f"[sources] disabled: {name}", flush=True)
+            continue
         try:
             src = create_source(name, os.environ)
         except Exception as e:
@@ -552,10 +559,13 @@ def sync_external(plan: "ModelPlan", state: dict):
             print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
     if settings.DISTRIBUTED_ENABLED and claimed:
         claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
-    # sources that were disabled (env removed): we clean their points from the index
+    # sources that were disabled (env removed): we clean their points from the
+    # index — EXCEPT names disabled from the panel (their data survives by
+    # design; the filter is on the name part of the state key)
     active = {f"{s.name}:{s.slug}" for s in enabled}
     for key in [k for k in list(state)
-                if ":" in k and k not in active and k not in claim_skipped]:
+                if ":" in k and k not in active and k not in claim_skipped
+                and k.split(":", 1)[0] not in panel_disabled]:
         try:
             name, slug = key.split(":", 1)
             sweep_orphans(slug, set(), name, plan=plan)
@@ -663,6 +673,13 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
         if scope == "source" and source:
             if ":" in source:
                 name, slug = source.split(":", 1)
+                # a source disabled from the panel must not be synced by a
+                # trigger either: ack the error instead of running it (the
+                # panel re-enables the source before triggering again)
+                if name in (control.get_disabled_sources() or []):
+                    control.write_ack(trigger, "error",
+                                      f"source {source!r} disabled by control configuration")
+                    return False
                 src = next((s for n in source_names()
                             for s in [create_source(n, os.environ)]
                             if s is not None and s.name == name and s.slug == slug), None)

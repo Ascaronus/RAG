@@ -267,3 +267,137 @@ def test_trigger_ack_partial_when_paused(tmp_path, monkeypatch):
     assert ack["result"] == "partial"
     assert "paused" in ack["message"]
     assert control.read_trigger() is None      # the command is consumed either way
+
+
+# --- panel-managed sources (sources.json): skip + state survival + trigger ack ---------------
+
+def _disable_sources(names):
+    """Write sources.json and force the control reader to re-read it.
+
+    Two fast writes can share one st_mtime in the container (coarse clock);
+    the TTL cache would treat the file as unchanged without this pop."""
+    control._write_json("sources.json", {"version": 1, "disabled": names})
+    with control._config_cache_lock:
+        control._config_cache.pop(str(control.CONTROL_DIR / "sources.json"), None)
+
+
+class _NamedSource:
+    """A minimal registry source: name + slug, no documents."""
+
+    def __init__(self, name):
+        self.name = name
+        self.slug = "host"
+
+
+def test_sync_external_skips_disabled_source(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(control, "CONTROL_DIR", tmp_path / "control")
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path / "events")
+    synced = []
+    monkeypatch.setattr(sync, "source_names", lambda: ["demo", "other"])
+    monkeypatch.setattr(sync, "create_source",
+                        lambda name, env: _NamedSource(name))
+    monkeypatch.setattr(sync, "sync_source_index",
+                        lambda m, s, src: synced.append(src.name))
+    monkeypatch.setattr(sync, "save_state", lambda state: None)
+    monkeypatch.setattr(sync, "sweep_orphans", lambda *a, **k: None)
+
+    _disable_sources(["demo"])
+    state = {"demo:host": {"commit": "x", "files": {}},
+             "other:host": {"commit": "y", "files": {}}}
+    sync.sync_external(None, state)
+
+    assert synced == ["other"]                 # the disabled source did not run
+    assert "demo:host" in state                # its state survived the sweep
+    assert "other:host" in state
+    assert "[sources] disabled: demo" in capsys.readouterr().out
+
+
+def test_sync_external_env_removed_state_still_swept(tmp_path, monkeypatch):
+    # the counterpart: without a panel disable the same state key IS swept
+    # (the env-removed cleanup keeps its behaviour byte-for-byte)
+    monkeypatch.setattr(control, "CONTROL_DIR", tmp_path / "control")
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path / "events")
+    synced = []
+    monkeypatch.setattr(sync, "source_names", lambda: ["demo", "other"])
+    # demo has no credentials: create_source returns None (the env gate)
+    monkeypatch.setattr(sync, "create_source",
+                        lambda name, env: _NamedSource(name) if name == "other" else None)
+    monkeypatch.setattr(sync, "sync_source_index",
+                        lambda m, s, src: synced.append(src.name))
+    monkeypatch.setattr(sync, "save_state", lambda state: None)
+    swept = []
+    monkeypatch.setattr(sync, "sweep_orphans",
+                        lambda slug, expected, name, plan=None: swept.append(name))
+    # no sources.json: nothing is disabled from the panel
+
+    state = {"demo:host": {"commit": "x", "files": {}}}
+    sync.sync_external(None, state)
+
+    assert synced == ["other"]
+    assert "demo:host" not in state            # the env-removed cleanup ran
+    assert swept == ["demo"]
+
+
+def test_trigger_source_scope_on_disabled_source_acks_error(env, tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "source_names", lambda: ["demo"])
+    monkeypatch.setattr(sync, "create_source",
+                        lambda name, e: _NamedSource(name))
+    synced = []
+    monkeypatch.setattr(sync, "sync_source_index",
+                        lambda m, s, src: synced.append(src.name))
+    _disable_sources(["demo"])
+
+    trigger = control.issue_trigger(scope="source", source="demo:host",
+                                    requested_by="admin")
+    state = {"demo:host": {"commit": "x", "files": {}}}
+    handled = sync._consume_trigger(None, state)
+    assert handled is False
+    assert synced == []                        # the sync did not run
+    assert "demo:host" in state                # the state entry survived
+    ack = control.read_ack()
+    assert ack["command_id"] == trigger["command_id"]
+    assert ack["result"] == "error"
+    assert "disabled" in ack["message"]
+    assert control.read_trigger() is None      # consumed either way
+
+
+def test_schedule_override_changes_effective_values(tmp_path, monkeypatch):
+    """The poll loop re-resolves per iteration: control file > env > default."""
+    monkeypatch.setattr(control, "CONTROL_DIR", tmp_path / "control")
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path / "events")
+    from rag.indexer import main as indexer_main
+
+    monkeypatch.setenv("RAG_SYNC_INTERVAL_SEC", "90")
+    monkeypatch.delenv("RAG_SYNC_WINDOW", raising=False)
+    monkeypatch.delenv("RAG_SYNC_ON_START", raising=False)
+    monkeypatch.delenv("RAG_POLL_SECONDS", raising=False)
+
+    # no file: the env applies
+    eff = indexer_main._effective_schedule()
+    assert eff == {"interval_sec": 90, "window": None, "sync_on_start": True}
+
+    # the file overrides field by field
+    control._write_json("schedule.json", {
+        "version": 1, "interval_sec": 30, "window": "22:00-06:00",
+        "updated_at": "2026-01-01T00:00:00Z", "updated_by": "admin"})
+    with control._config_cache_lock:
+        control._config_cache.pop(str(control.CONTROL_DIR / "schedule.json"), None)
+    eff = indexer_main._effective_schedule()
+    assert eff == {"interval_sec": 30, "window": "22:00-06:00",
+                   "sync_on_start": True}
+
+    # a broken field falls back to env for that field only
+    control._write_json("schedule.json",
+                        {"version": 1, "interval_sec": -5, "window": "09:00-17:00"})
+    with control._config_cache_lock:
+        control._config_cache.pop(str(control.CONTROL_DIR / "schedule.json"), None)
+    eff = indexer_main._effective_schedule()
+    assert eff["interval_sec"] == 90          # field dropped -> env
+    assert eff["window"] == "09:00-17:00"     # valid field still applies
+
+    # a broken file fails safe to env (the reader already warned once)
+    (control.CONTROL_DIR / "schedule.json").write_text("{oops", encoding="utf-8")
+    with control._config_cache_lock:
+        control._config_cache.pop(str(control.CONTROL_DIR / "schedule.json"), None)
+    eff = indexer_main._effective_schedule()
+    assert eff == {"interval_sec": 90, "window": None, "sync_on_start": True}

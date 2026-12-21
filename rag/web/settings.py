@@ -14,7 +14,24 @@ start without it (an unsigned panel would be an open door).
 import json
 import os
 
-from rag.api.settings import API_KEYS  # reuse the API key contract (and its validation)
+from rag.secrets import resolve_secret_file_refs
+
+# Credential bootstrap (Docker-secrets style): every ``<BASE>_FILE`` with a
+# non-empty path fills ``<BASE>`` when the direct value is unset, before the
+# panel settings are read below. Only the reference NAMES reach the log,
+# never the values; a reference to an unreadable file is a warning, not a
+# crash. (The API settings module runs the same bootstrap when it is
+# imported below; the pass is idempotent.)
+_resolved_refs, _ref_warnings = resolve_secret_file_refs(os.environ)
+if _resolved_refs:
+    os.environ.update(_resolved_refs)
+    print(f"[secrets] resolved {len(_resolved_refs)} secret file reference(s): "
+          + ", ".join(sorted(_resolved_refs)), flush=True)
+for _w in _ref_warnings:
+    print(f"[secrets] warning: {_w} points to an unreadable file; skipped",
+          flush=True)
+
+from rag.api.settings import API_KEYS  # noqa: E402  (reuse the API key contract (and its validation))
 
 USERS: dict = {}
 try:

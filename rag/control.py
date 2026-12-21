@@ -24,12 +24,25 @@ Files:
 - ``audit.jsonl``     — append-only audit: initiator, time, component,
   parameters, result of every control command.
 
+Configuration files (state, not one-shot commands; the panel is the only
+writer, consumers re-read them by stat with a TTL — see
+:func:`get_schedule` / :func:`get_disabled_sources` / :func:`get_mcp_tools`
+and ``rag/web/users.py`` for the users store):
+
+- ``users.json``      — panel users: {"version": 1, "users": [...]};
+- ``schedule.json``   — indexer schedule overrides: {"version": 1,
+  "interval_sec"?, "window"?, "sync_on_start"?, "updated_at", "updated_by"};
+- ``sources.json``    — disabled sources: {"version": 1, "disabled": [...], ...};
+- ``mcp_tools.json``  — MCP tool set: {"version": 1, "tools": [...], ...}.
+
 Hard rule: a command is only ever one of the allow-listed operations
 (``ALLOWED_DOCKER_OPS`` / ``ALLOWED_SERVICES`` for the docker actions the
 panel performs) — the panel never gets a raw docker socket call.
 """
 import json
 import os
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -176,6 +189,185 @@ def set_rerank(mode: str, requested_by: str, command_id: str = "") -> dict:
            "params": {"mode": mode}, "initiator": requested_by,
            "command_id": data["command_id"]})
     return data
+
+
+# --- panel-managed config files (TTL-cached, fail-safe) ----------------------------------
+#
+# users.json / schedule.json / sources.json / mcp_tools.json are configuration,
+# not one-shot commands: the panel (web) is the only writer, consumers re-read
+# them by stat with a TTL (the get_acl_store pattern in rag/api/deps.py).
+# Priority is uniform: control file > environment variable > code default; a
+# missing field falls back to env. A broken file never takes a consumer down:
+# the previous behaviour (env/default) applies and the problem is logged once
+# per transition into the broken state (users.json additionally reports
+# ``users_reload_error`` to the audit journal — see rag/web/users.py).
+
+CONFIG_RELOAD_TTL = 5.0
+
+# cache state per config file path: {"mtime", "at", "value", "bad"}; keyed by
+# the resolved path so a monkeypatched CONTROL_DIR (tests) never sees a stale
+# entry from another directory.
+_config_cache: dict[str, dict] = {}
+_config_cache_lock = threading.Lock()
+
+
+def _stat_mtime(file_path: Path) -> float | None:
+    """The file mtime, or None when the stat fails (missing file, I/O error)."""
+    try:
+        return os.stat(file_path).st_mtime
+    except OSError:
+        return None
+
+
+def _read_config_cached(name: str, validate) -> object | None:
+    """TTL-cached read of a panel-managed config file (fail-safe).
+
+    ``validate`` receives the parsed dict (version already checked) and
+    returns the payload for consumers, or raises ``ValueError`` when the file
+    is broken as a whole. Missing file -> None (env/default applies). Broken
+    file -> one warning per transition into the broken state, then None (the
+    previous behaviour applies). The cache short-circuits both the read and
+    the warning while the mtime is unchanged.
+    """
+    path = CONTROL_DIR / name
+    now = time.monotonic()
+    with _config_cache_lock:
+        key = str(path)
+        entry = _config_cache.get(key)
+        if entry is not None and now - entry["at"] < CONFIG_RELOAD_TTL:
+            return entry["value"]
+        mtime = _stat_mtime(path)
+        if entry is not None and mtime == entry["mtime"]:
+            entry["at"] = now  # unchanged (including "still missing")
+            return entry["value"]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            _config_cache[key] = {"mtime": None, "at": now, "value": None,
+                                  "bad": False}
+            return None
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict) or data.get("version") != 1:
+            value = None
+        else:
+            try:
+                value = validate(data)
+            except ValueError:
+                value = None
+        bad = value is None
+        if bad and not (entry and entry["bad"]):
+            print(f"[control] {name}: invalid config file ({path}); falling "
+                  f"back to env/default", flush=True)
+        _config_cache[key] = {"mtime": mtime, "at": now, "value": value,
+                              "bad": bad}
+        return value
+
+
+def invalidate_config(name: str):
+    """Drop the cached read of a config file (the panel's write path).
+
+    The panel is the writer AND a reader of the same files: right after a
+    write (or a delete) it invalidates its own cache entry so the next read
+    reflects the change immediately instead of waiting for the TTL.
+    """
+    _config_cache.pop(str(CONTROL_DIR / name), None)
+
+
+def _valid_name_list(raw: list) -> list[str]:
+    """Trim, drop empties, collapse duplicates (first occurrence wins)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError("entries must be strings")
+        name = item.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def _warn_dropped_field(field: str, reason: str):
+    print(f"[control] schedule.json: invalid {field} ({reason}); field "
+          f"ignored, env applies", flush=True)
+
+
+def _validate_schedule(data: dict) -> dict:
+    """schedule.json -> only the VALID override fields (+ updated_* passthrough).
+
+    A field with an invalid value is dropped (the consumer falls back to env
+    for that field); the file as a whole is only broken when it is not a dict
+    or its version is not 1 (handled by the caller).
+    """
+    out: dict = {}
+    interval = data.get("interval_sec")
+    if isinstance(interval, int) and not isinstance(interval, bool) and interval > 0:
+        out["interval_sec"] = interval
+    elif "interval_sec" in data:
+        _warn_dropped_field("interval_sec", "not a positive integer")
+    window = data.get("window")
+    if isinstance(window, str):
+        out["window"] = window
+    elif "window" in data:
+        _warn_dropped_field("window", "not a string")
+    on_start = data.get("sync_on_start")
+    if isinstance(on_start, bool):
+        out["sync_on_start"] = on_start
+    elif "sync_on_start" in data:
+        _warn_dropped_field("sync_on_start", "not a boolean")
+    for meta in ("updated_at", "updated_by"):
+        if isinstance(data.get(meta), str):
+            out[meta] = data[meta]
+    return out
+
+
+def get_schedule() -> dict | None:
+    """Panel-managed schedule overrides, or None (no file / broken file).
+
+    Only valid fields are present (``interval_sec``, ``window``,
+    ``sync_on_start``); a field with an invalid value is dropped so the
+    consumer falls back to env for it. ``updated_at``/``updated_by`` are
+    passed through when present. The indexer consults this at the top of
+    every loop iteration (control > env > code default).
+    """
+    return _read_config_cached("schedule.json", _validate_schedule)
+
+
+def get_disabled_sources() -> list[str] | None:
+    """Sources disabled from the panel, or None (no file / broken file).
+
+    A missing/broken file means "nothing disabled" at the consumer (env and
+    code defaults apply); an empty list is a valid state (everything on).
+    """
+    def validate(data: dict) -> list[str]:
+        raw = data.get("disabled")
+        if not isinstance(raw, list):
+            raise ValueError("disabled must be a list of source names")
+        return _valid_name_list(raw)
+
+    return _read_config_cached("sources.json", validate)
+
+
+def get_mcp_tools() -> list[str] | None:
+    """Panel-managed MCP tool set, or None (no file / broken file).
+
+    An empty tool list is treated as broken: disabling every tool through a
+    malformed file must not happen silently — the env base (``RAG_MCP_TOOLS``
+    or all tools) applies instead. Unknown names are the consumer's problem
+    (the MCP server ignores them with a warning, keeping its known set).
+    """
+    def validate(data: dict) -> list[str]:
+        raw = data.get("tools")
+        if not isinstance(raw, list):
+            raise ValueError("tools must be a list of tool names")
+        names = _valid_name_list(raw)
+        if not names:
+            raise ValueError("tools must not be empty")
+        return names
+
+    return _read_config_cached("mcp_tools.json", validate)
 
 
 # --- audit ---------------------------------------------------------------------------

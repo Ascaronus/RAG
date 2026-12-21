@@ -12,6 +12,21 @@ from pathlib import Path
 # Contract: the whole RAG <= 2 CPU in total; indexer gets 0.3 and one BLAS thread
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
+from rag.secrets import resolve_secret_file_refs  # noqa: E402
+
+# Credential bootstrap (Docker-secrets style): every ``<BASE>_FILE`` with a
+# non-empty path fills ``<BASE>`` when the direct value is unset, before any
+# secret is read below. Only the reference NAMES reach the log, never the
+# values; a reference to an unreadable file is a warning, not a crash.
+_resolved_refs, _ref_warnings = resolve_secret_file_refs(os.environ)
+if _resolved_refs:
+    os.environ.update(_resolved_refs)
+    print(f"[secrets] resolved {len(_resolved_refs)} secret file reference(s): "
+          + ", ".join(sorted(_resolved_refs)), flush=True)
+for _w in _ref_warnings:
+    print(f"[secrets] warning: {_w} points to an unreadable file; skipped",
+          flush=True)
+
 from rag import config  # noqa: E402  (set OMP before any BLAS-loaded import)
 
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
