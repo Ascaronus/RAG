@@ -61,7 +61,7 @@ import sys
 import time
 from datetime import datetime
 
-from rag import control, events, notify
+from rag import control, events, notify, plugins
 from rag.indexer import models as embed_models
 from rag.indexer import schedule
 from rag.indexer.settings import DISTRIBUTED_ENABLED, RAG_REPOS, WORKER_ID
@@ -139,6 +139,10 @@ def _effective_schedule() -> dict:
 
 
 def main():
+    # third-party plugins (entry points group "rag.plugins"): loaded before
+    # the first source_names() print and the first sync cycle so plugin
+    # sources participate in this process; a broken plugin only warns
+    plugins.load_plugins()
     entries = embed_models.active_models()
     # fail-fast: the multi-model write fans out per plan entry, which the
     # tenant pair routing (per kb) and the single-model openai backend (one

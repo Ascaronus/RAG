@@ -6,12 +6,15 @@ loop in ``sync.py`` drives it from ``RAG_REPOS``, and its plumbing (``gitops``,
 also in this package) is imported directly where needed.
 """
 from . import (  # noqa: F401 — side effect: registration in the registry
+    azure_devops,
+    bitbucket,
     confluence,
     gdrive,
     github,
     gitlab,
     jira,
     kiwi,
+    linear,
     local_files,
     logs,
     notion,

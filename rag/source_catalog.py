@@ -15,12 +15,15 @@ adding its name here too.
 # ``rag/indexer/sources/*.py``, in the registration order of the package
 # __init__ (which is alphabetical by module).
 SOURCE_NAMES: tuple[str, ...] = (
+    "azure-devops",
+    "bitbucket",
     "confluence",
     "gdrive",
     "github",
     "gitlab",
     "jira",
     "kiwi",
+    "linear",
     "local",
     "logs",
     "notion",

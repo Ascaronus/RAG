@@ -55,7 +55,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from rag import __version__, control, events
+from rag import __version__, control, events, plugins
 from rag.web import (acl_keys, auth, backups, clients, dockerctl, events_view,
                      mcp_tools_view, progress, processors_view, proxy,
                      resources, schedule_view, sources_view, users)
@@ -63,11 +63,15 @@ from rag.web import (acl_keys, auth, backups, clients, dockerctl, events_view,
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Startup: re-apply the persisted resource selections (best-effort).
+    """Startup: load third-party plugins, re-apply the persisted resource
+    selections (best-effort).
 
     ``docker update`` does not survive container recreation, so the panel
     re-applies resources.json on every start. Any failure is logged inside
-    resources.reapply_selected() and never blocks the application start."""
+    resources.reapply_selected() and never blocks the application start.
+    Plugins are loaded the same way: ``plugins.load_plugins()`` isolates
+    every entry point failure, so a broken plugin never blocks the start."""
+    plugins.load_plugins()
     resources.reapply_selected()
     yield
 

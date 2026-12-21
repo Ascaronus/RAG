@@ -203,14 +203,21 @@ def test_openai_dim_mismatch():
     assert "diverged" in str(excinfo.value)
 
 
-def test_openai_non_2xx():
-    transport = FakeTransport([(503, b"service down")])
-    provider = OpenAICompatProvider(URL, MODEL, dim=1, transport=transport)
+def test_openai_retryable_status_exhausts_attempts():
+    # 503 is retryable: all RETRY_ATTEMPTS are consumed before the error; the
+    # final message carries the attempt count, the response body is never echoed.
+    transport = FakeTransport([(503, b"service down")] * 3)
+    sleeps: list[float] = []
+    provider = OpenAICompatProvider(URL, MODEL, dim=1, transport=transport,
+                                    sleep=sleeps.append)
     with pytest.raises(EmbedProviderError) as excinfo:
         list(provider.embed(["a"]))
-    assert "HTTP 503" in str(excinfo.value)
-    # The response body is never echoed into the error text.
-    assert "service down" not in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "HTTP 503" in message
+    assert "after 3 attempts" in message
+    assert "service down" not in message
+    assert sleeps == [1.0, 3.0]  # the fixed backoff between the attempts
+    assert len(transport.calls) == 3
 
 
 def test_openai_unreadable_json():
@@ -231,15 +238,50 @@ def test_openai_batch_length_mismatch():
 
 
 def test_openai_network_error_hides_key_and_body():
-    transport = FakeTransport([OSError("connection refused")])
+    # Network problems are retryable: the attempts are consumed, and the
+    # final message hides both the API key and the request body.
+    transport = FakeTransport([OSError("connection refused")] * 3)
     provider = OpenAICompatProvider(URL, MODEL, api_key="sk-supersecret",
-                                    dim=1, transport=transport)
+                                    dim=1, transport=transport,
+                                    sleep=lambda _seconds: None)
     with pytest.raises(EmbedProviderError) as excinfo:
         list(provider.embed(["secret input text"]))
     message = str(excinfo.value)
     assert "connection refused" in message
+    assert "after 3 attempts" in message
     assert "sk-supersecret" not in message
     assert "secret input text" not in message
+
+
+# --- OpenAICompatProvider: transient retry ------------------------------------
+
+
+def test_openai_retries_then_succeeds():
+    # A 503 and a network reset are both transient: the third attempt wins.
+    transport = FakeTransport([
+        (503, b"down"),
+        OSError("connection reset"),
+        (200, ok_response([[0.1]])),
+    ])
+    sleeps: list[float] = []
+    provider = OpenAICompatProvider(URL, MODEL, dim=1, transport=transport,
+                                    sleep=sleeps.append)
+    assert list(provider.embed(["a"])) == [[0.1]]
+    assert len(transport.calls) == 3
+    assert sleeps == [1.0, 3.0]
+
+
+def test_openai_client_error_not_retried():
+    # 400 will not heal by repeating: one attempt, immediate error.
+    transport = FakeTransport([(400, b"bad request")])
+    provider = OpenAICompatProvider(URL, MODEL, dim=1, transport=transport,
+                                    sleep=lambda _seconds: None)
+    with pytest.raises(EmbedProviderError) as excinfo:
+        list(provider.embed(["a"]))
+    message = str(excinfo.value)
+    assert "HTTP 400" in message
+    assert "attempts" not in message
+    assert len(transport.calls) == 1
 
 
 # --- get_embedding_provider factory ------------------------------------------

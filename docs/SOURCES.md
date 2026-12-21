@@ -17,11 +17,14 @@ RAG индексирует данные из внешних систем и пр
 |---|---|---|---|
 | GitHub | `git` | Текстовые файлы репозиториев из `RAG_REPOS` (клон depth 50, дефолтная ветка) | ядро индексатора: `rag/indexer/sources/gitops.py`, `rag/indexer/sync.py` |
 | GitLab | `gitlab` | Текстовые файлы проектов из `GITLAB_PROJECTS` (дефолтная ветка, REST API v4; только расширения из `TEXT_EXTENSIONS`: `.py`, `.md`, `.yml`, `.json`, ... ) | `rag/indexer/sources/gitlab.py` |
+| Bitbucket | `bitbucket` | Текстовые файлы репозиториев из `BITBUCKET_WORKSPACES` (дефолтная ветка, REST API 2.0; только расширения из `TEXT_EXTENSIONS`) и pull requests состояний open/merged/declined с комментариями | `rag/indexer/sources/bitbucket.py` |
 | GitHub (issues/PR) | `github` | Issues и pull requests репозиториев из `GITHUB_REPOS` (REST API: state=all, сортировка по обновлению; текст карточки + последние 30 комментариев) | `rag/indexer/sources/github.py` |
+| Azure DevOps | `azure-devops` | Work items (WIQL + batch-эндпоинт полей) и pull requests с тредами комментариев из `AZURE_DEVOPS_PROJECTS`; исходный код не индексируется (репозитории клонируются через `RAG_REPOS`) | `rag/indexer/sources/azure_devops.py` |
 | YouTrack | `youtrack` | Задачи: номер, заголовок, статус, приоритет, severity, теги, даты, описание, последние 10 комментариев, custom fields | `rag/indexer/sources/youtrack.py` |
 | Вложения YouTrack | `youtrack-att` | PDF/Office-документы, прикреплённые к задачам (`.pdf`, `.docx`, `.xlsx`, `.pptx`), извлечённые в текст | `rag/indexer/sources/youtrack_att.py` |
 | Jira | `jira` | Задачи по JQL или проектам: summary, статус, labels, описание, последние 20 комментариев (ADF-формат разворачивается в обычный текст) | `rag/indexer/sources/jira.py` |
 | Confluence | `confluence` | Страницы по CQL или пространствам: storage XHTML → обычный текст | `rag/indexer/sources/confluence.py` |
+| Linear | `linear` | Issues воркспейса или команд из `LINEAR_TEAMS` (GraphQL): идентификатор, заголовок, состояние, приоритет, описание, последние 20 комментариев | `rag/indexer/sources/linear.py` |
 | Kiwi TCMS | `kiwi` | TestCase (`TC-<id>`) и TestRun (`TR-<id>`): category, priority, текст кейса, шаги, ожидаемый результат, статусы исполнений | `rag/indexer/sources/kiwi.py` |
 | Логи | `logs` | Локальные лог-файлы по glob-маскам, разбитые на временные окна | `rag/indexer/sources/logs.py` |
 | Локальные файлы | `local` | Файлы на хосте индексатора по `RAG_LOCAL_PATHS`: текстовые/код-файлы и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/local_files.py` |
@@ -66,6 +69,29 @@ RAG индексирует данные из внешних систем и пр
 Опционально: `GITLAB_URL` — база инстанса, дефолт в коде — `https://gitlab.com`
 (в `.env.example` то же значение).
 
+### Bitbucket
+
+Обе переменные обязательны, иначе источник не создаётся
+(`bitbucket.py`, `create()`):
+
+- `BITBUCKET_TOKEN` — app password или API token (секрет);
+- `BITBUCKET_WORKSPACES` — через запятую: `workspace` (все репозитории
+  воркспейса) или `workspace/repo` (один репозиторий). Некорректные записи
+  пропускаются с логом; без хотя бы одной валидной источник не создаётся.
+
+Опционально: `BITBUCKET_URL` — база API, дефолт в коде —
+`https://api.bitbucket.org`; `BITBUCKET_USERNAME` — при заданном токен
+отправляется как Basic (`username:token`, стиль app password), иначе как
+`Bearer` (API token / OAuth).
+
+Примечание: для каждого репозитория индексируются текстовые файлы дефолтной
+ветки (тот же фильтр расширений, что у GitLab) и pull requests состояний
+open/merged/declined вместе с комментариями (состояние `SUPERSEDED` не
+индексируется; issues Bitbucket Cloud — устаревшая функция и не индексируются).
+Капы: 500 файлов и 300 pull requests на репозиторий, 100 записей на страницу
+листинга. 404/410 — детерминированный пропуск; временные ошибки блокируют
+зачистку цикла — уже проиндексированные документы не удаляются.
+
 ### GitHub (issues/PR)
 
 Условия (`github.py`, `create()`):
@@ -86,6 +112,29 @@ RAG индексирует данные из внешних систем и пр
 обновления), body и последние 30 комментариев; пагинация ограничена.
 Репозиторий 404/410 — детерминированный пропуск; временные ошибки блокируют
 зачистку цикла — уже проиндексированные карточки не удаляются.
+
+### Azure DevOps
+
+Условия (`azure_devops.py`, `create()`) — обязательны все три, иначе источник
+не создаётся:
+
+- `AZURE_DEVOPS_TOKEN` — personal access token (PAT, секрет);
+- `AZURE_DEVOPS_ORG` — имя организации;
+- `AZURE_DEVOPS_PROJECTS` — проекты через запятую (имя или id).
+
+Опционально: `AZURE_DEVOPS_URL` — база URL, дефолт в коде —
+`https://dev.azure.com`.
+
+Примечание: аутентификация — HTTP Basic с пустым именем пользователя и PAT в
+качестве пароля (каноничная форма для PAT). Индексируются work items (WIQL-
+запрос + batch-эндпоинт полей; HTML-описание снимается до обычного текста) и
+pull requests с тредами комментариев (системные комментарии и удалённые
+отфильтровываются). Исходный код не индексируется — git-репозитории
+клонируются через `RAG_REPOS` (та же логика, что у GitHub issues/PR).
+Комментарии work items тоже не индексируются: у API нет batch-эндпоинта для
+них, и под капами это слишком дорого (осознанное задокументированное
+ограничение). Капы: 2000 work items и 300 pull requests на проект/репозиторий.
+404/410 — детерминированный пропуск; временные ошибки блокируют зачистку.
 
 ### YouTrack
 
@@ -127,6 +176,25 @@ RAG индексирует данные из внешних систем и пр
 - scope: `CONFLUENCE_CQL` (сырой CQL, имеет приоритет) **или**
   `CONFLUENCE_SPACES` (ключи пространств через запятую; коннектор сам строит
   `type = page AND space in (...)`). Без scope источник не создаётся.
+
+### Linear
+
+Условия (`linear.py`, `create()`):
+
+- `LINEAR_API_KEY` — personal API key (секрет). Без него источник не
+  создаётся.
+
+Опционально: `LINEAR_TEAMS` — ключи команд через запятую (фильтр GraphQL);
+пусто — весь воркспейс. `LINEAR_URL` — GraphQL-эндпоинт, дефолт в коде —
+`https://api.linear.app/graphql`.
+
+Примечание: personal API key отправляется как целиком значение заголовка
+`Authorization` без префикса `Bearer` (каноничная форма для personal keys;
+`Bearer` предназначен для OAuth-токенов). Один документ на issue:
+идентификатор, заголовок, состояние, приоритет, описание и последние 20
+комментариев; пагинация курсорная, страховочный кап — 2000 issues. Ошибки
+GraphQL приходят в теле ответа при HTTP 200: `UNAUTHORIZED` — ошибка учёток
+(цикл пропускается), остальные — временные и блокируют зачистку.
 
 ### Kiwi TCMS
 
@@ -353,8 +421,11 @@ RAG_KB_DEFAULT=default
 
 Встроенные источники — не потолок: новый коннектор добавляется одним файлом в
 `rag/indexer/sources/` (декоратор `@register_source`, методы `sync()` и
-`documents()`). Contract и пример — в CONNECTORS.md (когда появится) и
-`rag/indexer/sources/base.py`.
+`documents()`). Контракт и пример — в CONNECTORS.md и
+`rag/indexer/sources/base.py`. Коннектор может также поставляться отдельным
+пакетом с entry point'ом в группе `rag.plugins` — загрузчик (`rag/plugins.py`)
+регистрирует его на старте индексатора, сбой плагина цикл не роняет;
+подробности — PROVIDERS.md («Сторонние плагины (entry points)»).
 
 ## Связанные документы
 
@@ -364,9 +435,12 @@ RAG_KB_DEFAULT=default
   `kb`, свежесть.
 - [API.md](API.md) — REST API: `/search`, `/status`, фильтры.
 - [CONFIGURATION.md](CONFIGURATION.md) — все переменные окружения.
+- [INDEXING.md](INDEXING.md) — конвейер индексации: инкрементальность,
+  чанкинг, дедупликация, расписание.
+- [CONNECTORS.md](CONNECTORS.md) — контракт коннектора: как добавить свой.
+- [PROVIDERS.md](PROVIDERS.md) — интерфейсы эмбеддингов, реранкеров и
+  обработчиков документов; сторонние плагины (entry points).
 - [integrations.md](integrations.md) — Ollama, LM Studio, OpenAI-compatible.
 - [WEB-PANEL.md](WEB-PANEL.md) — панель: состояние источников, журнал событий.
 - [FAQ.md](FAQ.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — типовые
   проблемы с источниками.
-- INDEXING.md, CONNECTORS.md, SEARCH.md — появятся в рамках реорганизации
-  документации.
