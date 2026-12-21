@@ -19,7 +19,10 @@ Backends:
   "embedding"}]}`` out), configured via ``RAG_EMBED_API_URL`` /
   ``RAG_EMBED_API_MODEL`` / ``RAG_EMBED_API_KEY``. Stdlib urllib only; the
   transport is injectable (the ``rag.indexer.extractors.ocr`` pattern) and
-  the API key NEVER appears in an error message.
+  the API key NEVER appears in an error message. Transient failures (network
+  problems, 429/502/503/504) are retried with a fixed backoff
+  (``RETRY_ATTEMPTS`` / ``RETRY_BACKOFF_SECONDS`` — the kiwi connector
+  pattern); client errors and malformed responses fail immediately.
 
 Selection: ``get_embedding_provider()`` reads ``RAG_EMBED_PROVIDER``
 ("fastembed" default, or "openai") and caches one instance per model name
@@ -30,6 +33,7 @@ bad environment fails fast with ``ProviderConfigError`` (the
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from typing import Iterable, Protocol, Sequence
@@ -38,6 +42,14 @@ from rag import config
 
 from .registry import (ProviderConfigError, ProviderError, create_provider,
                        provider_names, register_provider)
+
+# Transient-failure policy for the OpenAI-compatible endpoint (the kiwi
+# connector pattern): a fixed number of attempts with a fixed backoff between
+# them. Retryable statuses are the gateway/rate-limit ones; everything else
+# (client errors, malformed responses) fails immediately.
+RETRY_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = (1.0, 3.0)
+RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 
 
 class EmbeddingProvider(Protocol):
@@ -123,13 +135,20 @@ class OpenAICompatProvider:
     runtime failure raises ``EmbedProviderError`` with a short message — the
     API key and the request body (the texts) never appear in error texts.
     ``transport`` replaces the network call (tests inject a fake with the
-    ``_default_transport`` signature).
+    ``_default_transport`` signature); ``sleep`` replaces the backoff sleep
+    (tests record the delays instead of waiting for them).
+
+    Transient failures are retried (``RETRY_ATTEMPTS`` attempts, fixed
+    backoff): network problems (``OSError`` — URLError, timeouts, connection
+    resets) and the retryable statuses (429/502/503/504). Client errors and
+    malformed responses fail immediately — repeating them would not help.
     """
 
     name = "openai"
 
     def __init__(self, url: str, model: str, api_key: str = "", batch: int = 32,
-                 timeout: int = 60, dim: int | None = None, transport=None):
+                 timeout: int = 60, dim: int | None = None, transport=None,
+                 sleep=None):
         if not (url or "").strip():
             raise ProviderConfigError(
                 "RAG_EMBED_API_URL is required for the openai embedding provider")
@@ -147,6 +166,7 @@ class OpenAICompatProvider:
         self.timeout = timeout
         self.dim = config.EMBED_DIM if dim is None else dim
         self._transport = transport if transport is not None else _default_transport
+        self._sleep = sleep if sleep is not None else time.sleep
 
     def embed(self, texts):
         items = list(texts)
@@ -162,16 +182,7 @@ class OpenAICompatProvider:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        try:
-            status, _content_type, payload = self._transport(
-                self.url, body, headers, self.timeout)
-        except Exception as e:
-            # Network problems (URLError, timeouts, ...): short message without
-            # secrets; neither the request headers (the API key) nor the
-            # request body (the texts) are ever included.
-            raise EmbedProviderError(f"embedding request failed: {e}") from None
-        if not 200 <= status < 300:
-            raise EmbedProviderError(f"embedding endpoint returned HTTP {status}")
+        payload = self._request_with_retry(body, headers)
         try:
             obj = json.loads((payload or b"").decode("utf-8", errors="replace"))
         except Exception:
@@ -197,6 +208,39 @@ class OpenAICompatProvider:
                     "endpoint model and config diverged")
             vectors.append([float(x) for x in vec])
         return vectors
+
+    def _request_with_retry(self, body: bytes, headers: dict) -> bytes:
+        """POST one chunk, retrying transient failures; return the payload.
+
+        Retryable: network problems (``OSError`` — URLError, timeouts,
+        connection resets) and the retryable statuses (429/502/503/504).
+        Everything else (client errors, unexpected exceptions) fails
+        immediately — repeating it would not help. The messages never carry
+        the request headers (the API key), the request body (the texts) or
+        the response body.
+        """
+        last_error = ""
+        for attempt in range(RETRY_ATTEMPTS):
+            if attempt:
+                self._sleep(RETRY_BACKOFF_SECONDS[
+                    min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)])
+            try:
+                status, _content_type, payload = self._transport(
+                    self.url, body, headers, self.timeout)
+            except OSError as e:
+                last_error = f"embedding request failed: {e}"
+                continue
+            except Exception as e:
+                raise EmbedProviderError(f"embedding request failed: {e}") from None
+            if not 200 <= status < 300:
+                if status in RETRYABLE_STATUS:
+                    last_error = f"embedding endpoint returned HTTP {status}"
+                    continue
+                raise EmbedProviderError(
+                    f"embedding endpoint returned HTTP {status}")
+            return payload
+        raise EmbedProviderError(
+            f"{last_error} after {RETRY_ATTEMPTS} attempts")
 
 
 @register_provider("embedding", "fastembed")

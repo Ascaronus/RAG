@@ -256,6 +256,15 @@ dense-поиск — brute-force cosine (годится для тысяч чан
 | `GITLAB_TOKEN` | пусто | Personal access token (scope `read_api`). Секрет. |
 | `GITLAB_PROJECTS` | пусто | Числовые id проектов или URL-кодированные пути (`group%2Frepo`) через запятую. Индексируются текстовые файлы дефолтной ветки каждого проекта. |
 
+### Bitbucket
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `BITBUCKET_URL` | `https://api.bitbucket.org` | База REST API 2.0. |
+| `BITBUCKET_TOKEN` | пусто | App password или API token. Секрет. |
+| `BITBUCKET_USERNAME` | пусто | При заданном — Basic-аутентификация (`username:token`, стиль app password); иначе токен отправляется как Bearer. |
+| `BITBUCKET_WORKSPACES` | пусто | Scope через запятую: `workspace` (все репозитории) или `workspace/repo` (один). Без валидных записей источник выключен. |
+
 ### Jira
 
 | Переменная | По умолчанию | Назначение |
@@ -274,6 +283,14 @@ dense-поиск — brute-force cosine (годится для тысяч чан
 | `CONFLUENCE_CQL` | пусто | Сырой CQL-запрос; имеет приоритет над ключами пространств. |
 | `CONFLUENCE_SPACES` | пусто | Ключи пространств через запятую — источник сам строит `type = page AND space in (...)`. |
 
+### Linear
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `LINEAR_URL` | `https://api.linear.app/graphql` | GraphQL-эндпоинт. |
+| `LINEAR_API_KEY` | пусто | Personal API key; отправляется как целиком значение заголовка `Authorization` без префикса `Bearer` (каноничная форма для personal keys). Секрет. |
+| `LINEAR_TEAMS` | пусто | Ключи команд через запятую (фильтр); пусто — весь воркспейс. |
+
 ### GitHub (issues/PR)
 
 | Переменная | По умолчанию | Назначение |
@@ -281,6 +298,15 @@ dense-поиск — brute-force cosine (годится для тысяч чан
 | `GITHUB_REPOS` | пусто | Список репозиториев через запятую: `owner/repo` или полный URL `https://github.com/owner/repo`. Некорректные записи пропускаются; пустой список — источник выключен. |
 | `GITHUB_URL` | `https://api.github.com` | База REST API; менять только для GitHub Enterprise (например `https://ghe.example.com/api/v3`). |
 | `GITHUB_TOKEN` | пусто | Переиспользуется та же переменная, что и для приватных git-клонов: с токеном — приватные репозитории, без — только публичные (анонимный лимит 60 запросов/час). Секрет. |
+
+### Azure DevOps
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `AZURE_DEVOPS_URL` | `https://dev.azure.com` | База URL. |
+| `AZURE_DEVOPS_TOKEN` | пусто | Personal access token (PAT); отправляется как Basic с пустым именем пользователя. Секрет. |
+| `AZURE_DEVOPS_ORG` | пусто | Имя организации. Обязательно. |
+| `AZURE_DEVOPS_PROJECTS` | пусто | Проекты через запятую (имя или id). Обязательно. |
 
 ### Локальные лог-файлы
 
