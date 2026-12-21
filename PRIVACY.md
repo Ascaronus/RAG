@@ -68,7 +68,7 @@ Data processing happens entirely on the operator's infrastructure:
 - **Vector representations**: each chunk is converted to a 384-dimensional vector by a local embedding model (a multilingual MiniLM model run through FastEmbed/ONNX on CPU). Model weights are stored locally in a cache volume. No content is sent to any embedding service.
 - **Semantic search**: a query vector is compared against stored vectors in the local database.
 - **Hybrid search**: a lexical (BM25) channel runs in parallel with the semantic channel; results are fused. An optional reranking cross-encoder also runs locally and is disabled by default.
-- **MCP request handling**: the MCP server exposes read-only tools (`search_code`, `list_repos`). A client may present its own API key; the server forwards it to the REST API, which enforces access control. By default the MCP key requirement is disabled, and keyless requests are served with the service key and marked in the journal as anonymous-channel requests.
+- **MCP request handling**: the MCP server exposes read-only tools (search, index/source status, source and knowledge-base listings). A client may present its own API key; the server forwards it to the REST API, which enforces access control. By default the MCP key requirement is disabled, and keyless requests are served with the service key and marked in the journal as anonymous-channel requests.
 - **Local and external components**: embedding and reranking are local. The only network downloads are model weights from Hugging Face at image build time or first start (these downloads contain no user data and are not telemetry). There are no external AI service calls anywhere in the product.
 
 ## 5. Data Storage

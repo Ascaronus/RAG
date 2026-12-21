@@ -293,7 +293,7 @@ RAG_KB_DEFAULT=default
 идемпотентный backfill: `python -m rag.indexer.backfill [--dry-run]`.
 
 Фильтрация поиска: REST API — `filters: {"kb": "team-a"}`, MCP — параметр
-`kb` у `search_code`. Подробности и «главная ловушка» `kb` — в
+`kb` у `search_code`/`search`. Подробности и «главная ловушка» `kb` — в
 [AGENTS.md](AGENTS.md) (раздел «Фильтры и главная ловушка»).
 
 ## Особые возможности
@@ -358,7 +358,7 @@ RAG_KB_DEFAULT=default
 
 ## Связанные документы
 
-- [MCP.md](MCP.md) — инструменты `search_code` / `list_repos` и подключение
+- [MCP.md](MCP.md) — инструменты, ресурсы и промпты MCP-сервера, подключение
   клиентов.
 - [AGENTS.md](AGENTS.md) — что индексировано глазами агента, фильтры, ловушка
   `kb`, свежесть.

@@ -1917,3 +1917,55 @@ Google Drive (файлы папок). С этого инкремента все 
   Деплой на стенд: `/opt/tamir-rag-new`, health-check 200, версии 0.8.3a6 на
   api/indexer, план одной моделью (`default->code`) без изменений, секция
   `embed_models` в /status живая, цикл индексации завершён без ошибок.
+
+## RAG-5 (раздел 5, инкремент 7): расширение MCP-сервера
+
+- Объём: раздел 5 роадмапа RAG-5 (расширение MCP-сервера: универсальные
+  tools, настраиваемый набор, Resources, Prompts).
+- MCP-сервер: 9 новых tools — `search` (универсальный: source/kind/repo/kb/
+  path_prefix/history + model/models, полный набор фильтров `/search`),
+  пресеты `search_issues` (kind=issue), `search_test_cases` (kind=testcase),
+  `search_documents` (kind=[document,page]), `search_logs` (source=logs);
+  статусные `list_sources`, `list_knowledge_bases`, `get_index_status`,
+  `get_source_status`. Итого 11 tools; все переиспользуют `/search` и
+  `/status` (ноль новых REST-эндпоинтов), аннотации (title +
+  readOnlyHint/destructiveHint/idempotentHint/openWorldHint) — всем 11.
+  `search_code`/`list_repos`: payload и рендер байт-в-байт прежние, только
+  docstrings сокращены (контекст каждого подключённого агента).
+- Resources: `rag://status`, `rag://sources` (рендер из `/status`; ошибка API
+  пропагируется как ошибка чтения ресурса, не пустой успех). Prompts:
+  `investigate_issue(issue_ref)`, `explore_repo(repo)` — короткие маршруты
+  с упоминанием tools по именам.
+- `RAG_MCP_TOOLS` (читается один раз на импорте модуля): пусто/`all` — все
+  tools; список имён через запятую — только перечисленные (trim, пустые
+  отбрасываются, дубли схлопываются); неизвестное имя — fail-fast со списком
+  допустимых. Resources/prompts не фильтруются. Регистрация через публичный
+  декоратор FastMCP с условием по имени (SDK 1.13.1 не позволяет снимать
+  зарегистрированные tools).
+- `/status`: аддитивная facet-секция `by_kb` — точное зеркало `by_source`
+  (тот же механизм Qdrant facet по payload-полю `kb`, скоуп principal'а,
+  tenant-агрегация, позиция сразу после `by_source`); собственный try/except:
+  сбой kb-facet деградирует только `by_kb` в `null`, `by_repo`/`by_source`
+  не затрагиваются; пустые значения `kb` не дают ключ `""`. Новых
+  payload-индексов и миграций нет: индекс по `kb` индексатор создаёт
+  идемпотентно на каждом прогоне, для старой коллекции секция деградирует в
+  `null` (задокументировано в API.md). Потребитель — tool
+  `list_knowledge_bases`.
+- Отложено с документированием (раздел «Отложенные возможности» в MCP.md):
+  `get_document` и `get_related` — требуют новой REST-поверхности
+  (гарантированное извлечение документа; механизм связанных документов
+  graph.json внутренний и только для git-файлов).
+- Документация: MCP.md (таблица 11 tools, сигнатуры включая
+  `model`/`models` у `search_code`, пресеты, `RAG_MCP_TOOLS`, resources,
+  prompts, отложенные возможности), AGENTS.md, API.md (секция `by_kb`),
+  CONFIGURATION.md (строка `RAG_MCP_TOOLS`), integrations.md, TESTING.md,
+  FAQ.md, SOURCES.md, DEVELOPMENT.md, PRIVACY.md/PRIVACY.ru.md,
+  README.md/README.ru.md, `.env.example`.
+- Тесты: `test_mcp_tools.py` — все 11 tools через протокол MCP (payload и
+  пресеты фильтров, inputSchema и аннотации, рендер и пустые результаты,
+  `RAG_MCP_TOOLS` через reload модуля, ресурсы, промпты, fail-fast);
+  `test_e2e_smoke.py` — форма/позиция `by_kb`, пустой объект вместо null,
+  фильтр пустых значений, скоуп facet, деградация в null;
+  `test_tenant_api.py` — tenant-агрегация `by_kb`. Полный набор:
+  1389 passed, 3 skipped, 1 deselected (+70 к 0.8.3a6).
+- Бамп версии 0.8.3a6 -> 0.8.3a7 (VERSION, `__version__`, appVersion чарта).

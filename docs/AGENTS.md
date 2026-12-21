@@ -27,11 +27,24 @@
 
 | Инструмент | Параметры | Что делает |
 |---|---|---|
-| `search_code` | `query`, `repo=""`, `source=""`, `kb=""`, `limit=3`, `max_tokens=2048`, `hybrid=false` | поиск по индексу, `limit` ограничена 1..20 |
+| `search_code` | `query`, `repo=""`, `source=""`, `kb=""`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""` | поиск по индексу, `limit` ограничена 1..20 |
+| `search` | `query`, `source=""`, `kind=""`, `repo=""`, `kb=""`, `path_prefix=""`, `history=""`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""` | универсальный поиск: полный набор фильтров API |
+| `search_issues` | `query`, `source=""`, `limit=3`, `max_tokens=2048`, `hybrid=false` | карточки задач и дефектов (пресет `kind="issue"`) |
+| `search_test_cases` | те же, что у `search_issues` | карточки тест-кейсов (пресет `kind="testcase"`) |
+| `search_documents` | те же, что у `search_issues` | документы и страницы (пресет `kind=["document","page"]`) |
+| `search_logs` | `query`, `limit=3`, `max_tokens=2048`, `hybrid=false` | журналы (пресет `source="logs"`) |
 | `list_repos` | — | что проиндексировано и сколько чанков |
+| `list_sources` | — | число чанков по источникам и свежесть каждого источника |
+| `list_knowledge_bases` | — | базы знаний и их число чанков |
+| `get_index_status` | — | состояние индекса: коллекция, размер, модель, история, lexical |
+| `get_source_status` | `source=""` | свежесть по источникам (фильтр подстрокой по ключу) |
 
-Оба инструмента объявляют MCP-аннотации read-only/idempotent — клиенты могут
-опираться на них при автоодобрении вызовов; подробности — в [MCP.md](MCP.md).
+Все инструменты объявляют MCP-аннотации read-only/idempotent — клиенты могут
+опираться на них при автоодобрении вызовов. Набор инструментов настраивается
+переменной `RAG_MCP_TOOLS` (пусто/`all` — все; список имён через запятую —
+только они; неизвестное имя — отказ старта). Ресурсы `rag://status` и
+`rag://sources`, а также промпты `investigate_issue` и `explore_repo`
+доступны всегда, независимо от этой переменной. Подробности — в [MCP.md](MCP.md).
 
 Порядок действий:
 
@@ -42,8 +55,9 @@
    поднимать `limit`. Пустой ответ приходит текстом `Nothing found. Sources scanned:
    dense=…, lexical=…` (с числом хитов обоих каналов).
 
-Через MCP доступны фильтры `repo`, `source` и `kb` — сервер сам складывает их во
-вложенный объект `filters`. Остальные (`path_prefix`, `kind`, `max_tokens`) — только
+Через MCP доступны фильтры `repo`, `source` и `kb`, а через `search` также
+`kind`, `path_prefix` и `history` — сервер сам складывает их во вложенный
+объект `filters`. Остальные (`commit`, `branch`, диапазоны дат) — только
 через HTTP API (см. п. 4).
 
 ## 3. Что индексировано

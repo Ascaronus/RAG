@@ -300,6 +300,8 @@ def test_status_shape_with_fake_facets_and_counts(client, store):
         "repo": {"result": {"hits": [{"value": "org/repo", "count": 5}]}},
         "source": {"result": {"hits": [{"value": "git", "count": 5},
                                        {"value": "youtrack", "count": 2}]}},
+        "kb": {"result": {"hits": [{"value": "team-a", "count": 4},
+                                   {"value": "team-b", "count": 3}]}},
     }
     r = client.post("/status", headers=HEADERS)
     assert r.status_code == 200
@@ -308,10 +310,32 @@ def test_status_shape_with_fake_facets_and_counts(client, store):
     assert body["points"] == 42
     assert body["by_repo"] == {"org/repo": 5}
     assert body["by_source"] == {"git": 5, "youtrack": 2}
+    # additive kb facet section: the same name -> count shape as by_source
+    assert body["by_kb"] == {"team-a": 4, "team-b": 3}
+    # contract: by_kb sits right after by_source in the response
+    keys = list(body)
+    assert keys.index("by_kb") == keys.index("by_source") + 1
     assert body["lexical"]["enabled"] is False
     assert body["search"]["rerank_mode"] == "none"
     # no state file in the isolated tmp_path: missing measurement, not zero
     assert body["sources"] is None
+
+
+def test_status_by_kb_without_kb_points_is_empty_not_null(client, store):
+    """An old collection without kb values: the facet succeeds with zero hits,
+    so the section is an empty dict -- never null (null means the facet failed)."""
+    r = client.post("/status", headers=HEADERS)
+    assert r.status_code == 200
+    assert r.json()["by_kb"] == {}
+
+
+def test_status_by_kb_filters_empty_values(client, store):
+    """An empty kb value must never surface as a "" key in the section."""
+    store.facets = {"kb": {"result": {"hits": [{"value": "", "count": 3},
+                                               {"value": "team-a", "count": 2}]}}}
+    r = client.post("/status", headers=HEADERS)
+    assert r.status_code == 200
+    assert r.json()["by_kb"] == {"team-a": 2}
 
 
 def test_status_facet_failure_degrades_to_null(client, store):
@@ -321,6 +345,7 @@ def test_status_facet_failure_degrades_to_null(client, store):
     assert r.status_code == 200  # facets are not critical: status must not fail
     body = r.json()
     assert body["by_repo"] is None
+    assert body["by_kb"] is None
     assert body["points"] == 42
 
 
@@ -678,11 +703,11 @@ def test_status_facets_receive_scope_filter_for_scoped_key(client, store, tmp_pa
     scope = {"must": [{"key": "source", "match": {"any": ["youtrack"]}}]}
     r = client.post("/status", headers=SCOPED_HEADERS)
     assert r.status_code == 200
-    assert fake.facet_flts[:2] == [("repo", scope), ("source", scope)]
+    assert fake.facet_flts[:3] == [("repo", scope), ("source", scope), ("kb", scope)]
     # the unscoped env key still gets flt=None (the pre-TB-59 behaviour)
     r = client.post("/status", headers=HEADERS)
     assert r.status_code == 200
-    assert fake.facet_flts[2:] == [("repo", None), ("source", None)]
+    assert fake.facet_flts[3:] == [("repo", None), ("source", None), ("kb", None)]
 
 
 def test_search_lexical_channel_receives_same_scope_filter(client, store, tmp_path, monkeypatch):

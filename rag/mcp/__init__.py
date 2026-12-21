@@ -1,4 +1,10 @@
-"""The MCP server: a thin proxy exposing search_code / list_repos over MCP.
+"""The MCP server: a thin proxy exposing the retrieval index over MCP.
+
+Tool surface: 11 read-only tools — search_code/list_repos plus the universal
+search, the specialized search presets and the status tools (RAG_MCP_TOOLS
+selects a subset) — two resources (rag://status, rag://sources) and two
+prompts (investigate_issue, explore_repo). Resources and prompts always
+register regardless of RAG_MCP_TOOLS.
 
 Started with ``python -m rag.mcp`` (streamable-http on MCP_PORT, or stdio with
 MCP_TRANSPORT=stdio). Clients present their own RAG API key (TB-59 phase 2):
