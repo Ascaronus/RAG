@@ -258,7 +258,7 @@ Guides for installing, configuring, operating and extending RAG.
 | [Testing](docs/TESTING.md) | Automated tests, benchmarks and search evaluation |
 | [Agent guide](docs/AGENTS.md) | Instructions for AI agents |
 | [FAQ](docs/FAQ.md) | Frequently asked questions |
-| [Integrations](docs/integrations.md) | Ollama, LM Studio and other external tools |
+| [Integrations](docs/integrations.md) | 21 integrations: MCP clients, model runtimes, frameworks, status matrix and automated checks |
 
 **Project information:** [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Privacy Policy](PRIVACY.md) · [Change plan](CHANGE-PLAN.md) · [License](LICENSE) · [Releases](https://github.com/Ascaronus/RAG/releases)
 
