@@ -465,6 +465,9 @@ def test_status_tenant_aggregates_and_hides_foreign_freshness(client, store, tmp
         ("tenant_team-a", "source"): [{"value": "git", "count": 7}],
         ("tenant_team-b", "repo"): [{"value": "org/own", "count": 3}],
         ("tenant_team-b", "source"): [{"value": "git", "count": 3}],
+        ("tenant_team-a", "kb"): [{"value": "team-a", "count": 5},
+                                  {"value": "team-b", "count": 2}],
+        ("tenant_team-b", "kb"): [{"value": "team-a", "count": 3}],
     }
     (tmp_path / "state.json").write_text(json.dumps({
         "org/own": _state_entry("2026-12-10T10:00:00Z", "ok", documents=5),
@@ -481,6 +484,9 @@ def test_status_tenant_aggregates_and_hides_foreign_freshness(client, store, tmp
     # facets summed across the principal's collections
     assert body["by_repo"] == {"org/own": 8, "org/other": 2}
     assert body["by_source"] == {"git": 10}
+    # the additive kb facet section aggregates the same way (team-a appears in
+    # both tenant collections: 5 + 3 = 8)
+    assert body["by_kb"] == {"team-a": 8, "team-b": 2}
     # freshness: only the principal's own repo scope survives -- the foreign
     # git repo and the youtrack source entry are hidden
     assert set(body["sources"]) == {"org/own"}

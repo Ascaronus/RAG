@@ -288,6 +288,7 @@ curl -sS -X POST http://127.0.0.1:8080/status -H 'x-api-key: <API_KEY>'
   "max_context_tokens": 2048,
   "by_repo": {"example-org/RAG": 900},
   "by_source": {"git": 900, "youtrack": 300, "kiwi": 34},
+  "by_kb": {"team-a": 900, "team-b": 334},
   "lexical": {
     "collection": "code_lex",
     "enabled": true,
@@ -357,6 +358,15 @@ curl -sS -X POST http://127.0.0.1:8080/status -H 'x-api-key: <API_KEY>'
   (статус из-за этого не падает). При включённых именованных ключах со скоупами
   счётчики ограничиваются скоупом запрашивающего ключа: чужая структура
   корпуса (репозитории, источники и их числа) не утекает.
+- `by_kb` — аддитивная facet-секция по базам знаний (payload-поле `kb`): форма
+  та же, что у `by_source` (`{"<имя базы>": <число точек>}`), секция
+  располагается сразу после `by_source`. `null` — сбой facet-вызова (статус не
+  падает); пустой объект `{}` — facet отработал, но точек с `kb` нет. Скоуп
+  именованных ключей и агрегация по коллекциям principal'а в tenant-режиме —
+  как у `by_source`; пустые значения `kb` в ключи не попадают. Ограничение:
+  facet требует payload-индекс по полю `kb` — индексатор создаёт его
+  идемпотентно при каждом прогоне, но для коллекции, созданной более старой
+  версией и ещё не обслуженной текущей, секция деградирует в `null`.
 - `history` — состояние индексации истории коммитов: `enabled` — значение
   `RAG_HISTORY_ENABLED` (по умолчанию `false`), `points` — число точек истории в
   коллекции (при включённой tenant-изоляции — сумма по dense-коллекциям
@@ -370,9 +380,9 @@ curl -sS -X POST http://127.0.0.1:8080/status -H 'x-api-key: <API_KEY>'
 - `tenant` — аддитивная секция режима изоляции: `{"enabled": true}`
   присутствует только при включённой пер-арендаторской изоляции
   (`RAG_TENANT_ISOLATION`); при выключенной фиче секции нет и форма ответа
-  прежняя. В этом режиме `points`, `by_repo`/`by_source`, `lexical` и `history`
-  агрегируются по коллекциям principal'а, а записи `sources` скрыты вне его
-  repo/source-скоупов.
+  прежняя. В этом режиме `points`, `by_repo`/`by_source`/`by_kb`, `lexical` и
+  `history` агрегируются по коллекциям principal'а, а записи `sources` скрыты
+  вне его repo/source-скоупов.
 - `rerank_requested` — переключатель панели (control-том), `rerank_effective` — режим,
   который `/search` использует сейчас; `rerank_model_available`/`rerank_model_loaded` —
   наличие и загрузка файлов модели (стадия ленивая), `rerank_last_error` — последняя
@@ -490,8 +500,9 @@ curl -sS http://127.0.0.1:8080/metrics/prometheus -H 'x-api-key: <API_KEY>'
 
 ## Связанные документы
 
-- [MCP.md](MCP.md) — MCP-обёртка над этим API (тулзы `search_code`, `list_repos`);
-  [integrations.md](integrations.md) — подключение внешних инструментов.
+- [MCP.md](MCP.md) — MCP-обёртка над этим API (11 инструментов, 2 ресурса,
+  2 промпта); [integrations.md](integrations.md) — подключение внешних
+  инструментов.
 - [WEB-PANEL.md](WEB-PANEL.md) — backend панели управления (прокси к этому API,
   управление индексацией и ресурсами).
 - SDK: [`sdk/python`](../sdk/python/) и [`sdk/typescript`](../sdk/typescript/) —

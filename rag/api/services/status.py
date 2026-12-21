@@ -130,6 +130,32 @@ def build_status(principal=None) -> dict:
                                 for f in facets.get("result", {}).get("hits", [])}
     except Exception:
         out["by_repo"] = None  # facets are not critical: status must not fail because of them
+    # Additive ``by_kb`` section (plan item 23): knowledge-base names and their
+    # point counts -- the mirror of ``by_source`` (same scope filter, same
+    # tenant aggregation, null on failure), placed right after it. Its own
+    # try/except keeps the degradation local: the indexer creates the ``kb``
+    # payload index for every collection it ensures, but an old collection
+    # without it fails only THIS section (null), never the by_repo/by_source
+    # counts computed above. An empty kb value never surfaces as a "" key
+    # (points without a kb field simply have no facet hit).
+    try:
+        kb_scope = acl.scope_filter(principal) if principal is not None else None
+        if tenant_on:
+            by_kb: dict[str, int] = {}
+            for coll in dense_collections:
+                facets = deps.STORE.facet(coll, "kb", flt=kb_scope)
+                for f in facets.get("result", {}).get("hits", []):
+                    if not f["value"]:
+                        continue
+                    by_kb[f["value"]] = by_kb.get(f["value"], 0) + f["count"]
+        else:
+            facets = deps.STORE.facet(config.COLLECTION, "kb", flt=kb_scope)
+            by_kb = {f["value"]: f["count"]
+                     for f in facets.get("result", {}).get("hits", [])
+                     if f["value"]}
+        out["by_kb"] = by_kb
+    except Exception:
+        out["by_kb"] = None  # facets are not critical: status must not fail because of them
     if tenant_on:
         lex_collections = [l for _, l in pairs]
         lex_points: list[int] = [n for n in (lexical_channel.lex_points_count(c)

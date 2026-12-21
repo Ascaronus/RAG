@@ -1,13 +1,17 @@
-"""Direct tests for the RAG MCP tools: search_code and list_repos.
+"""Direct tests for the RAG MCP server surface: tools, resources, prompts.
 
 Covers: tool registration and ToolAnnotations over the MCP protocol (in-memory
 client session via create_connected_server_and_client_session, no network),
 tool calls through the protocol with a stubbed server._api, request payload
 construction (nested filters, hybrid flag, limit clamping, max_tokens
-passthrough) and API error handling (HTTPError / URLError to RuntimeError).
-The network is never touched.
+passthrough), the RAG_MCP_TOOLS subset/fail-fast policy (module reload with a
+controlled env — the variable is read at import), resource reads
+(rag://status, rag://sources, error propagation) and prompt rendering. API
+error handling (HTTPError / URLError to RuntimeError) included. The network is
+never touched.
 """
 import asyncio
+import importlib
 import io
 import urllib.error
 import urllib.request
@@ -16,7 +20,9 @@ import pytest
 
 pytest.importorskip("mcp")
 
+from mcp.shared.exceptions import McpError  # noqa: E402
 from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
+from pydantic import AnyUrl  # noqa: E402
 
 from rag.mcp import server  # noqa: E402
 
@@ -115,11 +121,136 @@ def _capture_payload(monkeypatch, response=None):
     return calls
 
 
+# Every tool name the default (unset RAG_MCP_TOOLS) surface must expose.
+ALL_TOOL_NAMES = {
+    "search_code", "list_repos", "search", "search_issues", "search_test_cases",
+    "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
+    "get_index_status", "get_source_status",
+}
+
+# The five search tools added by the universal-interface increment.
+NEW_SEARCH_TOOLS = ["search", "search_issues", "search_test_cases",
+                    "search_documents", "search_logs"]
+
+# /status payload shaped like the real API response, with every section the
+# status tools render (by_kb included per the frozen facet contract).
+_STATUS_FULL = {
+    "collection": "rag",
+    "points": 1234,
+    "indexed": True,
+    "embed_model": "bge-m3",
+    "embed_dim": 1024,
+    "embed_model_loaded": True,
+    "max_context_tokens": 8192,
+    "by_source": {"git": 900, "youtrack": 334},
+    "by_kb": {"team-a": 700, "default": 534},
+    "by_repo": {"Ascaronus/RAG": 700, "Ascaronus/Tamir-Balkan": 534},
+    "sources": {
+        "Ascaronus/RAG": {
+            "last_attempt_at": "2026-12-21T10:00:00Z",
+            "last_attempt_result": "ok",
+            "last_attempt_error": None,
+            "last_success_at": "2026-12-21T09:55:00Z",
+            "documents": 120,
+            "chunks": 700,
+            "failed": 0,
+        },
+        "youtrack:tracker": {
+            "last_attempt_at": "2026-12-21T10:05:00Z",
+            "last_attempt_result": "error",
+            "last_attempt_error": "connection refused",
+            "last_success_at": None,
+            "documents": None,
+            "chunks": None,
+            "failed": None,
+        },
+    },
+    "history": {"enabled": False, "points": 0},
+    "embed_models": {
+        "default": "bge-m3",
+        "entries": [
+            {"name": "bge-m3", "model": "m-bge", "dim": 1024,
+             "collection": "rag", "default": True, "points": 1234},
+        ],
+    },
+    "lexical": {"enabled": True, "points": 1200},
+}
+
+
+@pytest.fixture
+def reload_server(monkeypatch):
+    """Reload rag.mcp.server (RAG_MCP_TOOLS is read at import) and restore.
+
+    RAG_MCP_TOOLS is parsed once at module import, so subset/fail-fast tests
+    must reload the module under a controlled env. The teardown always reloads
+    with a clean env, so a subset or a failed import can never leak into the
+    tests that follow.
+    """
+    def _reload(env=None):
+        monkeypatch.delenv("RAG_MCP_TOOLS", raising=False)
+        for key, value in (env or {}).items():
+            monkeypatch.setenv(key, value)
+        importlib.reload(server)
+
+    yield _reload
+    monkeypatch.delenv("RAG_MCP_TOOLS", raising=False)
+    importlib.reload(server)
+
+
+def _list_resources():
+    """resources/list over an in-memory session; returns ListResourcesResult."""
+
+    async def main():
+        async with create_connected_server_and_client_session(_protocol_server()) as session:
+            return await session.list_resources()
+
+    return asyncio.run(main())
+
+
+def _list_prompts():
+    """prompts/list over an in-memory session; returns ListPromptsResult."""
+
+    async def main():
+        async with create_connected_server_and_client_session(_protocol_server()) as session:
+            return await session.list_prompts()
+
+    return asyncio.run(main())
+
+
+def _read_resource(uri):
+    """resources/read over an in-memory session; returns ReadResourceResult."""
+
+    async def main():
+        async with create_connected_server_and_client_session(_protocol_server()) as session:
+            return await session.read_resource(AnyUrl(uri))
+
+    return asyncio.run(main())
+
+
+def _get_prompt(name, arguments):
+    """prompts/get over an in-memory session; returns GetPromptResult."""
+
+    async def main():
+        async with create_connected_server_and_client_session(_protocol_server()) as session:
+            return await session.get_prompt(name, arguments)
+
+    return asyncio.run(main())
+
+
+def _prompt_text(result):
+    """Concatenate the text of every text message of a GetPromptResult."""
+    return "\n".join(m.content.text for m in result.messages
+                     if getattr(m.content, "type", "") == "text")
+
+
 # ---------------- a) registration and annotations ------------------------------
 
-def test_tools_list_contains_search_code_and_list_repos():
+def test_tools_list_default_has_every_tool(reload_server):
+    # RAG_MCP_TOOLS is read at import: reload under a clean env so the
+    # default assertion never depends on the host environment.
+    reload_server()
     names = {tool.name for tool in _list_tools().tools}
-    assert names == {"search_code", "list_repos"}
+    assert names == ALL_TOOL_NAMES
 
 
 @pytest.mark.parametrize("tool_name", ["search_code", "list_repos"])
@@ -325,3 +456,377 @@ def test_api_url_error_becomes_runtime_error_with_hint(monkeypatch):
     message = str(excinfo.value)
     assert "unavailable" in message
     assert "RAG_API_URL" in message
+
+
+# ---------------- e) the expanded surface: annotations and schemas ---------------
+
+@pytest.mark.parametrize("tool_name,title", [
+    ("search", "Search indexed sources"),
+    ("search_issues", "Search issues and defects"),
+    ("search_test_cases", "Search test cases"),
+    ("search_documents", "Search documents and pages"),
+    ("search_logs", "Search logs"),
+    ("list_sources", "List indexed sources"),
+    ("list_knowledge_bases", "List knowledge bases"),
+    ("get_index_status", "Get index status"),
+    ("get_source_status", "Get source status"),
+])
+def test_new_tool_annotations_and_titles(tool_name, title):
+    tools = {tool.name: tool for tool in _list_tools().tools}
+    ann = tools[tool_name].annotations
+    assert ann is not None
+    assert ann.title == title
+    # All four hints must be explicit booleans, not SDK defaults.
+    assert isinstance(ann.readOnlyHint, bool) and ann.readOnlyHint is True
+    assert isinstance(ann.destructiveHint, bool) and ann.destructiveHint is False
+    assert isinstance(ann.idempotentHint, bool) and ann.idempotentHint is True
+    assert isinstance(ann.openWorldHint, bool) and ann.openWorldHint is False
+
+
+@pytest.mark.parametrize("tool_name,expected_props", [
+    ("search", {"query", "source", "kind", "repo", "kb", "path_prefix",
+                "history", "limit", "max_tokens", "hybrid", "model", "models"}),
+    ("search_issues", {"query", "source", "limit", "max_tokens", "hybrid"}),
+    ("search_test_cases", {"query", "source", "limit", "max_tokens", "hybrid"}),
+    ("search_documents", {"query", "source", "limit", "max_tokens", "hybrid"}),
+    ("search_logs", {"query", "limit", "max_tokens", "hybrid"}),
+    ("list_sources", set()),
+    ("list_knowledge_bases", set()),
+    ("get_index_status", set()),
+    ("get_source_status", {"source"}),
+])
+def test_new_tool_input_schema(tool_name, expected_props):
+    tools = {tool.name: tool for tool in _list_tools().tools}
+    schema = tools[tool_name].inputSchema
+    assert schema["type"] == "object"
+    assert set(schema["properties"]) == expected_props
+    # Only query has no default in the search tools; the status tools take none.
+    expected_required = ["query"] if "query" in expected_props else []
+    assert (schema.get("required") or []) == expected_required
+
+
+# ---------------- f) payload construction of the new search tools ----------------
+
+def test_search_builds_full_nested_filters(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search(query="q", source="git", kind="function", repo="org/repo",
+                  kb="team-a", path_prefix="rag/mcp")
+    path, payload = calls[0]
+    assert path == "/search"
+    assert payload["query"] == "q"
+    assert payload["top_k"] == 3
+    assert payload["max_tokens"] == 2048
+    # Known API contract: filters must be nested, never top-level.
+    assert payload["filters"] == {"source": "git", "kind": "function",
+                                  "repo": "org/repo", "kb": "team-a",
+                                  "path_prefix": "rag/mcp"}
+    for key in ("source", "kind", "repo", "kb", "path_prefix"):
+        assert key not in payload
+
+
+def test_search_omits_blank_filters_and_unknown_history(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search(query="q", source="  ", kind="", repo="", kb="",
+                  path_prefix="", history="")
+    assert "filters" not in calls[0][1]
+    # Only the two explicit non-default history values are forwarded;
+    # anything else (including "current", the API default) is treated as unset.
+    server.search(query="q", history="current")
+    assert "filters" not in calls[1][1]
+    server.search(query="q", history="garbage")
+    assert "filters" not in calls[2][1]
+
+
+def test_search_history_values(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search(query="q", history="history")
+    assert calls[0][1]["filters"] == {"history": "history"}
+    server.search(query="q", history="  all  ")
+    assert calls[1][1]["filters"] == {"history": "all"}
+
+
+def test_search_model_keys_semantics_like_search_code(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search(query="q")
+    assert "model" not in calls[0][1] and "models" not in calls[0][1]
+    server.search(query="q", model="  ")  # blank: still absent
+    assert "model" not in calls[1][1]
+    server.search(query="q", model="bge", models="minilm, bge ,,minilm")
+    assert calls[2][1]["model"] == "bge"
+    assert calls[2][1]["models"] == ["minilm", "bge"]
+
+
+@pytest.mark.parametrize("tool_name,preset", [
+    ("search_issues", {"kind": "issue"}),
+    ("search_test_cases", {"kind": "testcase"}),
+    ("search_documents", {"kind": ["document", "page"]}),
+    ("search_logs", {"source": "logs"}),
+])
+def test_preset_tools_carry_fixed_filters(monkeypatch, tool_name, preset):
+    calls = _capture_payload(monkeypatch)
+    fn = getattr(server, tool_name)
+    # The preset filter is always there, even without any further argument.
+    fn(query="q")
+    assert calls[0][1]["filters"] == preset
+    # An optional source (logs has none) joins the preset.
+    if tool_name != "search_logs":
+        fn(query="q", source="git")
+        assert calls[1][1]["filters"] == dict(preset, source="git")
+
+
+def test_preset_tools_payload_shape(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search_issues(query="login broken", limit=50, max_tokens=1234, hybrid=True)
+    path, payload = calls[0]
+    assert path == "/search"
+    assert payload["query"] == "login broken"
+    assert payload["top_k"] == 20  # clamped
+    assert payload["max_tokens"] == 1234
+    assert payload["hybrid"] is True
+    assert payload["filters"] == {"kind": "issue"}
+
+
+@pytest.mark.parametrize("tool_name", NEW_SEARCH_TOOLS)
+@pytest.mark.parametrize("limit,expected_top_k", [(0, 1), (50, 20), (3, 3)])
+def test_new_search_tools_clamp_limit(monkeypatch, tool_name, limit, expected_top_k):
+    calls = _capture_payload(monkeypatch)
+    getattr(server, tool_name)(query="q", limit=limit)
+    assert calls[0][1]["top_k"] == expected_top_k
+
+
+@pytest.mark.parametrize("tool_name", NEW_SEARCH_TOOLS)
+def test_new_search_tools_empty_result_render(monkeypatch, tool_name):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "results": [], "dense_hits": 5, "lexical_hits": 0})
+    result = _call_tool(tool_name, {"query": "nothing"})
+    assert result.isError is False
+    text = _result_text(result)
+    assert "Nothing found. Sources scanned: dense=5, lexical=0" in text
+    assert "Refine the query or remove the filter." in text
+
+
+def test_search_via_protocol_formats_hits_like_search_code(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _SEARCH)
+    result = _call_tool("search", {"query": "annotations"})
+    assert result.isError is False
+    text = _result_text(result)
+    assert text.count("###") == 2
+    assert "Ascaronus/RAG" in text
+    assert "abc1234" in text and "deadbee" in text
+    assert "[context: 412 tokens of budget 2048; hybrid=False]" in text
+
+
+# ---------------- g) status tools over a stubbed /status --------------------------
+
+def test_get_index_status_renders_every_section(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    text = server.get_index_status()
+    assert "Collection: rag" in text
+    assert "Points: 1234" in text
+    assert "Indexed: True" in text
+    assert "Embed model: bge-m3 (1024d, loaded=True)" in text
+    assert "Context budget: 8192 tokens" in text
+    assert "History: enabled=False, points=0" in text
+    assert "Embed models: default=bge-m3, entries=1, collections: rag" in text
+    assert "Lexical: enabled=True, points=1200" in text
+
+
+def test_list_sources_renders_counts_and_freshness(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    text = server.list_sources()
+    assert "By sources: git=900, youtrack=334" in text
+    assert "Freshness:" in text
+    assert ("Ascaronus/RAG: ok (attempt 2026-12-21T10:00:00Z, "
+            "success 2026-12-21T09:55:00Z, documents=120, chunks=700, failed=0)") in text
+    assert "youtrack:tracker: error" in text
+    assert "error=connection refused" in text
+    # missing values render as "?", never as a fake zero
+    assert "success ?, documents=?" in text
+
+
+def test_list_sources_null_sections_are_honest(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "by_source": None, "sources": None})
+    text = server.list_sources()
+    assert "By sources: unavailable (facet failed)." in text
+    assert "Freshness: unavailable (indexer state not readable)." in text
+
+
+def test_list_sources_missing_sections_same_as_null(monkeypatch):
+    # absent keys are the same fact as null: a missing measurement, not zero
+    monkeypatch.setattr(server, "_api", lambda path, payload: {})
+    text = server.list_sources()
+    assert "By sources: unavailable (facet failed)." in text
+    assert "Freshness: unavailable (indexer state not readable)." in text
+
+
+def test_list_knowledge_bases_renders_counts(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    text = server.list_knowledge_bases()
+    assert "Knowledge bases: 2" in text
+    assert "team-a: 700 chunks" in text
+    assert "default: 534 chunks" in text
+    # most chunks first
+    assert text.index("team-a") < text.index("default")
+
+
+@pytest.mark.parametrize("status", [
+    {"by_kb": None},  # facet failed
+    {},               # section absent (defensive read)
+])
+def test_list_knowledge_bases_unavailable(monkeypatch, status):
+    monkeypatch.setattr(server, "_api", lambda path, payload: status)
+    assert server.list_knowledge_bases() == "Knowledge bases: unavailable (facet failed)."
+
+
+def test_list_knowledge_bases_empty_map(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {"by_kb": {}})
+    assert server.list_knowledge_bases() == (
+        "No knowledge bases indexed (RAG_KB_MAP is not configured).")
+
+
+def test_get_source_status_lists_every_key(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    text = server.get_source_status()
+    assert "Ascaronus/RAG: ok" in text
+    assert "youtrack:tracker: error" in text
+
+
+def test_get_source_status_substring_is_case_insensitive(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    text = server.get_source_status(source="ASCARONUS")
+    assert "Ascaronus/RAG: ok" in text
+    assert "youtrack:tracker" not in text
+    text = server.get_source_status(source="youtrack")
+    assert "youtrack:tracker: error" in text
+    assert "Ascaronus/RAG" not in text
+
+
+def test_get_source_status_no_match_lists_available_keys(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    text = server.get_source_status(source="zzz")
+    assert "No source key matches 'zzz'" in text
+    assert "Available keys: Ascaronus/RAG, youtrack:tracker" in text
+
+
+def test_get_source_status_unavailable_when_state_unreadable(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {"sources": None})
+    assert server.get_source_status() == (
+        "Source status: unavailable (indexer state not readable).")
+
+
+# ---------------- h) RAG_MCP_TOOLS: subset, fail-fast, defaults -------------------
+
+def test_parse_tools_env_defaults_and_dedup():
+    assert server._parse_tools_env(None) is None
+    assert server._parse_tools_env("") is None
+    assert server._parse_tools_env("   ") is None
+    assert server._parse_tools_env("all") is None
+    assert server._parse_tools_env("ALL") is None
+    # trim, drop blanks, collapse duplicates keeping the first occurrence
+    assert server._parse_tools_env("list_repos, search ,,") == ["list_repos", "search"]
+    assert server._parse_tools_env("search_code,search_code,list_repos") == [
+        "search_code", "list_repos"]
+
+
+def test_parse_tools_env_unknown_name_fails_fast():
+    with pytest.raises(SystemExit) as excinfo:
+        server._parse_tools_env("search_code, bogus")
+    message = str(excinfo.value)
+    assert "bogus" in message
+    # the message lists the valid names so the operator can fix the config
+    for name in ("search_code", "list_repos", "get_source_status"):
+        assert name in message
+
+
+def test_tools_subset_from_env(reload_server):
+    reload_server({"RAG_MCP_TOOLS": "list_repos, search"})
+    names = {tool.name for tool in _list_tools().tools}
+    assert names == {"list_repos", "search"}
+    # resources and prompts are never filtered by RAG_MCP_TOOLS
+    assert {str(res.uri) for res in _list_resources().resources} == {
+        "rag://status", "rag://sources"}
+    assert {p.name for p in _list_prompts().prompts} == {
+        "investigate_issue", "explore_repo"}
+
+
+def test_tools_env_all_and_empty_register_everything(reload_server):
+    reload_server({"RAG_MCP_TOOLS": "all"})
+    assert {tool.name for tool in _list_tools().tools} == ALL_TOOL_NAMES
+    reload_server({"RAG_MCP_TOOLS": ""})
+    assert {tool.name for tool in _list_tools().tools} == ALL_TOOL_NAMES
+
+
+def test_tools_env_unknown_name_kills_the_import(reload_server):
+    with pytest.raises(SystemExit) as excinfo:
+        reload_server({"RAG_MCP_TOOLS": "no_such_tool"})
+    message = str(excinfo.value)
+    assert "no_such_tool" in message
+    assert "search_code" in message  # valid names are listed
+
+
+def test_module_restored_after_failed_reload(reload_server):
+    # Runs after the fail-fast test: the fixture teardown must have restored
+    # the full surface (a broken module leaking would fail every later test).
+    assert {tool.name for tool in _list_tools().tools} == ALL_TOOL_NAMES
+
+
+# ---------------- i) resources -----------------------------------------------------
+
+def test_resource_status_reads_index_status(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    result = _read_resource("rag://status")
+    text = result.contents[0].text
+    assert "Collection: rag" in text
+    assert "Lexical: enabled=True" in text
+
+
+def test_resource_sources_reads_list_sources(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _STATUS_FULL)
+    result = _read_resource("rag://sources")
+    text = result.contents[0].text
+    assert "By sources: git=900, youtrack=334" in text
+    assert "Ascaronus/RAG: ok" in text
+
+
+def test_resource_api_error_propagates_as_read_error(monkeypatch):
+    # The chosen approach: a failing API call propagates — the client sees a
+    # resource-read error carrying the API message, never an empty success.
+    # The McpError is raised inside the session block: let it escape the
+    # context manager and anyio would re-raise it wrapped in an
+    # ExceptionGroup, so the test catches it where it lands.
+    def boom(path, payload):
+        raise RuntimeError(
+            "API http://api:8080/status unavailable: connection refused.")
+
+    monkeypatch.setattr(server, "_api", boom)
+
+    async def main():
+        async with create_connected_server_and_client_session(_protocol_server()) as session:
+            with pytest.raises(McpError) as excinfo:
+                await session.read_resource(AnyUrl("rag://status"))
+        return str(excinfo.value)
+
+    message = asyncio.run(main())
+    assert "Error reading resource rag://status" in message
+    assert "unavailable" in message
+
+
+# ---------------- j) prompts --------------------------------------------------------
+
+def test_investigate_issue_prompt_content():
+    result = _get_prompt("investigate_issue", {"issue_ref": "TB-99"})
+    text = _prompt_text(result)
+    assert "TB-99" in text
+    assert "search_issues" in text
+    assert "search(query=" in text
+    assert "hybrid=True" in text
+
+
+def test_explore_repo_prompt_content():
+    result = _get_prompt("explore_repo", {"repo": "Ascaronus/RAG"})
+    text = _prompt_text(result)
+    assert "Ascaronus/RAG" in text
+    assert "list_repos" in text
+    assert "search(query=" in text
+    assert "hybrid=True" in text
