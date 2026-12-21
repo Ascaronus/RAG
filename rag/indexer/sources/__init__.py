@@ -11,6 +11,7 @@ from . import (  # noqa: F401 — side effect: registration in the registry
     azure_devops,
     bitbucket,
     confluence,
+    discord,
     elastic,
     gdrive,
     github,
@@ -24,6 +25,7 @@ from . import (  # noqa: F401 — side effect: registration in the registry
     mysql,
     nextcloud,
     notion,
+    obsidian,
 )
 # elastic.py registers "elasticsearch" at import time (this block, between
 # confluence and gdrive — where it sorts) but NOT "opensearch": that name
@@ -35,9 +37,13 @@ register_source("opensearch")(elastic.create_opensearch)
 from . import (  # noqa: F401 — side effect: registration in the registry
     postgres,
     qase,
+    rss,
     s3,
     sentry,
+    sharepoint,
     slack,
+    teams,
+    telegram,
     testrail,
     web_pages,
     youtrack,

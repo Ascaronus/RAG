@@ -2437,6 +2437,110 @@ Google Drive (файлы папок). С этого инкремента все 
 - Бамп версии 0.8.3a11 -> 0.8.3a12 (VERSION, `rag.__version__`, appVersion
   чарта).
 
+## RAG-5 (раздел 1, инкремент 13): SharePoint, Teams + P3 (Obsidian, Discord, Telegram, RSS/Atom)
+
+- Финальный батч раздела 1 роадмапа: оставшиеся P2 (SharePoint, Microsoft
+  Teams) и все P3 (Obsidian, Discord, Telegram, RSS/Atom) — шесть новых
+  источников; раздел 1 закрыт полностью (все P1 + 14 P2 + 4 P3). Ноль новых
+  runtime-зависимостей (только stdlib + внутренние модули).
+- Общий helper Graph (`_graph.py`, приватный, НЕ регистрируется в реестре):
+  client-credentials токен (login.microsoftonline.com, form-encoded, scope
+  `https://graph.microsoft.com/.default`; тело ответа токен-эндпоинта никогда
+  не печатается — может эхом нести секрет) + `graph_get` (401/403 →
+  `GraphAuthError`, 404 → `GraphNotFound`, прочее → transient `RuntimeError`);
+  токен кэшируется в источнике (один на цикл), path-сегменты цитируются
+  `quote(s, safe="")`, `@odata.nextLink` followится verbatim.
+- Коннектор SharePoint (`sharepoint.py`): листинг drives сайта, BFS от
+  `root/children` (папки — `items/{id}/children`), кап размера ПО
+  `item["size"]` ДО скачивания, скачивание `/drives/{id}/items/{item-id}/content`
+  (302 на пред-аутентифицированный SAS URL — редирект переживает потерю
+  заголовка); слой экстракторов как у S3/Nextcloud (indexable + PDF/Office,
+  мягкая деградация). `SHAREPOINT_SITES` — разделитель `;` (id сайтов Graph
+  содержат запятые, форма `host,guid,guid`; прецедент LOKI_QUERIES),
+  опциональный фильтр `SHAREPOINT_DRIVES`. Документ: id `{drive_id}:{item_id}`,
+  url — `webUrl` из API (настоящий permalink), space — имя библиотеки, kind
+  `document`; meta — drive_id/drive_name/path/size/modified. Капы
+  `MAX_FILES=5000`/`MAX_FOLDERS=500`. Ошибки: 401/403 и сбой токен-эндпоинта
+  — `SharePointAuthError` с именами env и правами приложения (propagate из
+  sync()); 404 сайта/папки — пропуск с логом; transient — блокировка зачистки.
+- Коннектор Teams (`teams.py`): каналы команд + сообщения через Graph;
+  индексируются ТОЛЬКО корневые сообщения (эндпоинт не отдаёт replies —
+  честно задокументировано); тело — HTML (`body.content`) → `_html_to_text`
+  (прецедент qase/testrail); lookback клиентский (порядок выдачи Graph не
+  гарантирован), сортировка + группировка по UTC-дням; документы канал-день
+  зеркально slack (id `{team}:{channel}:{day}`, строки `[дата время] user:
+  текст`, хвост при капе), url — deep link
+  `https://teams.microsoft.com/l/message/{channelId}/{messageId}` (формат
+  сверен с документацией), kind `message`. Капы `MAX_CHANNELS=500`,
+  `MAX_PAGES=100`, `TEAMS_MAX_MESSAGES=5000`.
+- Коннектор Discord (`discord.py`): REST v10, заголовок `Authorization: Bot
+  <token>`; метаданные канала (403/404 — пропуск с логом: нет доступа/удалён);
+  сообщения НОВЕЙШИЕ ПЕРВЫЕ, пагинация `before=` старейшего id страницы,
+  ранняя остановка по lookback (порядок API надёжен); документы канал-день
+  как slack/teams, url `https://discord.com/channels/{guild}/{channel}/{message}`
+  (пусто для DM-каналов), автор `global_name || username`, kind `message`;
+  embeds/attachments не индексируются (задокументировано).
+- Коннектор Telegram (`telegram.py`) — ключевой батча: у Bot API НЕТ
+  эндпоинта истории (`getUpdates` хранит апдейты 24 ч, `messages.getHistory`
+  только MTProto/user-аккаунт — запрещено правилом ноля зависимостей).
+  Честная модель — инкрементальный приём с постоянным реестром
+  (`telegram_ledger.json` рядом со state.json): запись АТОМАРНО (tmp +
+  `os.replace`); повреждённый JSON → transient-ошибка из sync() (источник
+  помечен error, индекс ЦЕЛ — реестр никогда не обнуляется молча: обнуление
+  стёрло бы индекс через pop-sweep); отсутствующий файл — нормальный первый
+  запуск; весь реестр ре-эмитится каждый цикл (pop-sweep совместим). Offset
+  сдвигается только при успехе getUpdates; повторная доставка идемпотентна
+  (ключ `{chat_id}:{message_id}`, edited_* заменяют запись). Токен стоит в
+  PATH URL — все сообщения об ошибках строятся вручную + санитизация
+  (`replace(token, "***")`), URL с токеном нигде не печатается.
+  Distributed-гейт: `RAG_DISTRIBUTED` → «not created» (реестр — локальный
+  файл). Кап `TELEGRAM_MAX_MESSAGES=5000` (вытеснение старейших с логом);
+  `TELEGRAM_CHATS` — фильтр. Документы чат-день как slack, t.me-ссылка только
+  при наличии username; переменная независима от исходящих уведомлений
+  (`RAG_TELEGRAM_BOT_TOKEN`). Ограничения честно задокументированы: история
+  недоступна (только приём с момента запуска), 24 ч апдейты, эксклюзивный
+  getUpdates, privacy mode в группах, сообщения других ботов не видны,
+  бэклог > 100 апдейтов добирается соседними циклами.
+- Коннектор RSS/Atom (`rss.py`): stdlib `xml.etree.ElementTree`
+  (namespace-агностичные хелперы), автоопределение по корню (`rss` → RSS 2.0:
+  pubDate RFC 822 через `email.utils.parsedate_to_datetime`, guid; `feed` →
+  Atom: ISO-даты, `content` предпочитается `summary`, ссылка `rel=alternate`);
+  id — guid/id → ссылка элемента → `sha1(feed+title+date)` (стабильность для
+  дедупликации); url — пермалинк элемента, space — хост ленты, kind `page`;
+  HTML-описание → `_html_to_text`; битая дата → префикс опускается (элемент
+  жив); элемент без контента — пропуск; кап `MAX_ITEMS_PER_FEED=100`, хвост
+  не обрезается — начало (лид статьи важнее); ленты изолированы (сбой одной
+  не трогает остальные); 401/403/404 и ошибки парсинга — детерминированный
+  пропуск, transient — блокировка зачистки.
+- Коннектор Obsidian (`obsidian.py`): subclass `LocalFilesSource` — обход,
+  ветвление расширений, кап размера, счётчики пропусков и id/space-конвенции
+  точно как у локальных файлов (скрытые каталоги не обходятся — `.obsidian/`
+  отсеивается автоматически). Дополнения: `.markdown` получает текстовую
+  ветку (общий фильтр `TEXT_EXTENSIONS` знает только `.md`); для
+  `.md`/`.markdown` — `meta["wikilinks"]`: отсортированные уникальные цели
+  ссылок (обычные, с алиасом, с якорем, embeds — все матчатся regex'ом);
+  цели извлекаются из проиндексированного текста (обрезка учтена и
+  задокументирована); backlinks-граф — тема фазы 3+, вне скоупа.
+- Регистрация: шесть импортов в `rag/indexer/sources/__init__.py`
+  (discord — между confluence и elastic; obsidian — конец первого блока
+  перед отложенной регистрацией opensearch; rss — между qase и s3;
+  sharepoint — между sentry и slack; teams — между slack и telegram;
+  telegram — между teams и testrail); отложенные регистрации НЕ потребовались
+  (имена модулей и сортируются совпадают). Каталог панели 26 → 32 имён
+  (`rag/source_catalog.py`, drift-guard зелёный); инфраструктура синхронизации
+  не менялась.
+- Документация (на русском, обезличенно): `docs/SOURCES.md` — шесть строк
+  таблицы и шесть подсекций с честными ограничениями; `docs/CONFIGURATION.md`
+  — шесть таблиц переменных; `.env.example` — шесть блоков (комментарии на
+  английском).
+- Тесты: +188 новых офлайн-тестов (SharePoint 39, Teams 34, Discord 28,
+  Telegram 36, RSS 28, Obsidian 23; HTTP — стабы urlopen, ledger — tmp_path,
+  distributed-гейт — monkeypatch settings; без сети, секретов и внешних
+  сервисов). Полный набор: 2060 passed, 3 skipped, 1 deselected
+  (+188 к 0.8.3a12).
+- Бамп версии 0.8.3a12 -> 0.8.3a13 (VERSION, `rag.__version__`, appVersion
+  чарта).
+
 ## Релиз: 0.8.3a12 (21 дек 2026)
 
 - **0.8.3a12** — тег v0.8.3a12 на релизном коммите ``chore(release): record
