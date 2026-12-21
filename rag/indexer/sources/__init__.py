@@ -5,10 +5,13 @@ Importing the package registers the external connectors in the registry
 loop in ``sync.py`` drives it from ``RAG_REPOS``, and its plumbing (``gitops``,
 also in this package) is imported directly where needed.
 """
+from .registry import register_source  # used for the deferred registration below
+
 from . import (  # noqa: F401 — side effect: registration in the registry
     azure_devops,
     bitbucket,
     confluence,
+    elastic,
     gdrive,
     github,
     gitlab,
@@ -18,7 +21,19 @@ from . import (  # noqa: F401 — side effect: registration in the registry
     local_files,
     logs,
     loki,
+    mysql,
+    nextcloud,
     notion,
+)
+# elastic.py registers "elasticsearch" at import time (this block, between
+# confluence and gdrive — where it sorts) but NOT "opensearch": that name
+# sorts between notion and postgres, while the module is imported much earlier.
+# The drift guard (tests/test_source_catalog.py) compares the registry's
+# insertion order with the sorted catalog, so the second name is registered
+# here — between the two import blocks — to keep the registry alphabetical.
+register_source("opensearch")(elastic.create_opensearch)
+from . import (  # noqa: F401 — side effect: registration in the registry
+    postgres,
     qase,
     s3,
     sentry,
@@ -29,6 +44,6 @@ from . import (  # noqa: F401 — side effect: registration in the registry
     youtrack_att,
 )
 from .base import Doc, Source
-from .registry import create_source, register_source, source_names
+from .registry import create_source, source_names
 
 __all__ = ["Doc", "Source", "create_source", "register_source", "source_names"]
