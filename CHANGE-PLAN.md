@@ -1969,3 +1969,21 @@ Google Drive (файлы папок). С этого инкремента все 
   `test_tenant_api.py` — tenant-агрегация `by_kb`. Полный набор:
   1389 passed, 3 skipped, 1 deselected (+70 к 0.8.3a6).
 - Бамп версии 0.8.3a6 -> 0.8.3a7 (VERSION, `__version__`, appVersion чарта).
+
+## Релиз: 0.8.3a7 (21 дек 2026)
+
+- **0.8.3a7** — тег v0.8.3a7 на релизном коммите ``chore(release): record
+  v0.8.3a7 release`` (поверх squash-слияния PR #64, 8a6a95d), опубликован
+  21 дек 2026.
+  Состав: раздел 5 роадмапа RAG-5 (расширение MCP-сервера: универсальные
+  tools, настраиваемый набор, Resources, Prompts) — см. запись «RAG-5
+  (раздел 5, инкремент 7)» выше; бамп версии 0.8.3a6 -> 0.8.3a7.
+  Релизный workflow собрал пакеты tar/deb и создал релиз, тело дополнено
+  разделом «Что нового» поверх «Установки»; publish-workflow опубликовал образы
+  api/indexer/mcp/web (теги 0.8.3a7 и latest) в GHCR. CI PR #64: все проверки
+  зелёные (pytest + сборка четырёх docker-образов).
+  Деплой на стенд: `/opt/tamir-rag-new`, health-check 200, версии 0.8.3a7 на
+  api/indexer/mcp, `by_kb` в /status (`default: 22016`, позиция сразу после
+  `by_source`), MCP tools/list — 11 инструментов, 2 ресурса, 2 промпта,
+  вызовы `list_knowledge_bases` и `get_index_status` успешны, цикл
+  индексации завершён без ошибок.
