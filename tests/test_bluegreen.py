@@ -392,6 +392,60 @@ def test_ensure_entry_state_exists_raises(tmp_path):
     assert all(c[0] == "GET" for c in client.calls)  # read-only diagnosis
 
 
+def test_ensure_entry_new_collection_merges_into_state(tmp_path):
+    # the plan grew (a model entry was added): the new collection must be
+    # bootstrapped into the EXISTING state, not refused - otherwise adding
+    # a second model to a migrated deploy would require deleting the state
+    # file of the first collection
+    bg_path = tmp_path / BG_NAME
+    BgState(version=1, phase="idle", active={"code": "code__v1"},
+            versions=["code__v1"]).save(bg_path)
+    client = FakeQdrant(collections=["code__v1"],
+                        aliases=[{"alias_name": "code",
+                                  "collection_name": "code__v1"}])
+    bg = BlueGreen(client, bg_path)
+    assert bg.ensure_entry("code_e5", 4) == "code_e5__v1"
+    st = BgState.load(bg_path)
+    assert st.active == {"code": "code__v1", "code_e5": "code_e5__v1"}
+    assert st.versions == ["code__v1", "code_e5__v1"]
+    assert st.version == 1  # the merge keeps the existing version counter
+    assert {"alias_name": "code_e5",
+            "collection_name": "code_e5__v1"} in client.aliases
+    # the existing collection was not touched
+    assert {"alias_name": "code",
+            "collection_name": "code__v1"} in client.aliases
+
+
+def test_ensure_entry_reuses_physical_after_crash(tmp_path):
+    # a previous bootstrap died between the create and the state save:
+    # __v1 exists physically, no alias, no state - reuse it (a fresh PUT
+    # would 409) and finish the bootstrap
+    client = FakeQdrant(collections=["code__v1"])
+    bg = BlueGreen(client, tmp_path / BG_NAME)
+    assert bg.ensure_entry("code", 4) == "code__v1"
+    assert ("PUT", "/collections/code__v1",
+            {"vectors": {"size": 4, "distance": "Cosine"}}) not in client.calls
+    assert [c for c in client.calls if c[1] == "/collections/code__v1/index"]
+    assert {"alias_name": "code",
+            "collection_name": "code__v1"} in client.aliases
+    st = BgState.load(tmp_path / BG_NAME)
+    assert st.active == {"code": "code__v1"} and st.versions == ["code__v1"]
+
+
+def test_migrate_merges_into_existing_state(cli_env, capsys, monkeypatch):
+    # migrating a second collection must not drop the entries of the first
+    BgState(version=1, phase="idle", active={"code": "code__v1"},
+            versions=["code__v1"]).save(cli_env / BG_NAME)
+    client = FakeQdrant(collections=["code_e5"], points={"code_e5": _pts(2)})
+    monkeypatch.setattr(bluegreen, "Qdrant", lambda url, key="": client)
+    assert bluegreen.main(["migrate", "--yes",
+                           "--collection", "code_e5"]) == 0
+    st = BgState.load(cli_env / BG_NAME)
+    assert st.active == {"code": "code__v1", "code_e5": "code_e5__v1"}
+    assert st.versions == ["code__v1", "code_e5__v1"]
+    assert client.collections == ["code_e5__v1"]
+
+
 # --- begin_cycle ------------------------------------------------------------------------
 
 

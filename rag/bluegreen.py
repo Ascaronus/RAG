@@ -277,10 +277,15 @@ class BlueGreen:
         """Startup contract for one plan collection: return its physical name.
 
         - alias exists: return its target unchanged;
-        - no alias but a state file exists: state and cluster disagree (a
-          building/failed cycle) - BlueGreenError; the caller (indexer
-          startup) decides resume/rollback, this method never repairs state
-          on its own;
+        - no alias, a state file exists and knows the collection
+          (active/previous/building), or the state is mid-build: state and
+          cluster disagree - BlueGreenError; the caller (indexer startup)
+          decides resume/rollback, this method never repairs state on its own;
+        - no alias, a state file exists but the collection is new to it (the
+          plan grew - a model entry was added): bootstrap the collection and
+          merge it into the existing state; the other collections keep their
+          aliases and entries (a plan change must not require deleting the
+          state file);
         - no alias, no state, but the physical collection exists: legacy
           deploy - LegacyCollectionError carrying the migrate command;
         - nothing exists: bootstrap ``__v1`` (collection + payload indexes +
@@ -291,10 +296,16 @@ class BlueGreen:
             return target
         state = BgState.load(self.bg_path)
         if state is not None:
-            raise BlueGreenError(
-                f"blue-green state exists (phase={state.phase}) but the alias "
-                f"'{collection}' is missing: resolve it manually (rollback, "
-                "or remove bluegreen.json and rebuild)")
+            known = (collection in state.active
+                     or collection in state.previous
+                     or collection in (state.building or {}))
+            if known or state.phase == "building":
+                raise BlueGreenError(
+                    f"blue-green state exists (phase={state.phase}) but the "
+                    f"alias '{collection}' is missing: resolve it manually "
+                    "(rollback, or remove bluegreen.json and rebuild)")
+            # the plan grew: the collection is new to the state - fall
+            # through and bootstrap it into the existing state
         if self.client.collection_exists(collection):
             raise LegacyCollectionError(
                 f"collection '{collection}' exists physically but has no alias "
@@ -302,13 +313,20 @@ class BlueGreen:
                 "indexing. Run 'python -m rag.bluegreen migrate' to convert it "
                 "(online copy, then the alias takes over the name).")
         phys = physical_name(collection, 1)
-        self._create_physical(phys, dim)
+        if self.client.collection_exists(phys):
+            # a previous bootstrap died between the create and the state
+            # save: reuse the physical collection, the indexes are idempotent
+            _ensure_indexes(self.client, phys)
+        else:
+            self._create_physical(phys, dim)
         # the alias takes the configured name over the physical one:
         # create_alias(target collection, alias name)
         self.client.create_alias(phys, collection)
-        state = BgState(version=1, phase="idle",
-                        active={collection: phys}, versions=[phys],
-                        keep=self.keep)
+        if state is None:
+            state = BgState(version=1, phase="idle", keep=self.keep)
+        state.active[collection] = phys
+        if phys not in state.versions:
+            state.versions.append(phys)
         state.save(self.bg_path)
         return phys
 
@@ -612,9 +630,15 @@ def _migrate(client: Qdrant, collection: str, batch_size: int,
     client.delete_collection(collection)
     # the alias takes the name over: create_alias(target collection, alias name)
     client.create_alias(target, collection)
-    # 5. state file LAST - everything above succeeded, nothing to roll back
-    state = BgState(version=1, phase="idle",
-                    active={collection: target}, versions=[target], keep=keep)
+    # 5. state file LAST - everything above succeeded, nothing to roll back.
+    #    Merge into an existing state when one is present: migrating a second
+    #    collection (the plan grew) must not drop the entries of the first.
+    state = BgState.load(bg_path)
+    if state is None:
+        state = BgState(version=1, phase="idle", keep=keep)
+    state.active[collection] = target
+    if target not in state.versions:
+        state.versions.append(target)
     state.save(bg_path)
     print(f"[bluegreen] migration done: {copied} point(s) copied into {target};")
     print(f"  source '{collection}' deleted, alias '{collection}' -> {target};")
