@@ -11,5 +11,5 @@ against it). Keep in sync with the ``@_tool`` registrations in
 TOOL_NAMES = (
     "search_code", "list_repos", "search", "search_issues", "search_test_cases",
     "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
-    "get_index_status", "get_source_status",
+    "get_index_status", "get_source_status", "get_document", "get_related",
 )

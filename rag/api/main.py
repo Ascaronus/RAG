@@ -21,8 +21,9 @@ in ``rag.api.settings`` + ``rag.config``, process-wide singletons (Qdrant
 client, embedding model, reranker) in ``rag.api.deps``. Started with
 ``uvicorn rag.api.main:app``.
 
-Quotas (epic TB-64, item 4): the authenticated endpoints /search and /status
-go through the ASGI quota middleware below -- a per-principal request rate
+Quotas (epic TB-64, item 4): the authenticated endpoints /search, /status and
+the document surface (/documents, /documents/related) go through the ASGI
+quota middleware below -- a per-principal request rate
 limit (``RAG_RATE_LIMIT_RPM``) and a daily token quota
 (``RAG_QUOTA_TOKENS_PER_DAY``), both off by default. /health carries no key
 and is never limited; /metrics is deliberately left unlimited (monitoring
@@ -35,12 +36,13 @@ from fastapi import FastAPI
 
 from rag import __version__, config, events, quotas
 from rag.api import deps, settings
-from rag.api.routes import health, metrics, search, status
+from rag.api.routes import documents, health, metrics, search, status
 
 app = FastAPI(title="RAG API", version=__version__)
 app.include_router(health.router)
 app.include_router(status.router)
 app.include_router(search.router)
+app.include_router(documents.router)
 app.include_router(metrics.router)
 
 
@@ -53,11 +55,12 @@ app.include_router(metrics.router)
 # query: the byte-for-byte historical behaviour. The settings are read live
 # from rag.config, so a flip is honored without a restart.
 #
-# Scope: /search and /status (the contract's keyed endpoints). /health has no
+# Scope: /search, /status and the document surface /documents +
+# /documents/related (the contract's keyed endpoints). /health has no
 # key (never limited); /metrics is left unlimited on purpose -- monitoring
 # scrapers must not be rate-limited (the contract grants the discretion).
 
-_QUOTA_PATHS = frozenset({"/search", "/status"})
+_QUOTA_PATHS = frozenset({"/search", "/status", "/documents", "/documents/related"})
 
 
 def _seconds_to_utc_midnight() -> int:

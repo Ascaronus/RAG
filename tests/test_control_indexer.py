@@ -1,11 +1,13 @@
 """Indexer side of the control plane (TB-55): pause skips cycles, triggers run once."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
 import rag.events as ev
 from rag import control
 from rag.indexer import sync
+from rag.qdrant import QdrantError
 
 
 @pytest.fixture
@@ -401,3 +403,354 @@ def test_schedule_override_changes_effective_values(tmp_path, monkeypatch):
         control._config_cache.pop(str(control.CONTROL_DIR / "schedule.json"), None)
     eff = indexer_main._effective_schedule()
     assert eff == {"interval_sec": 90, "window": None, "sync_on_start": True}
+
+
+# --- blue-green (phase 3): full-rebuild cycles, resume, rollback ----------------------
+#
+# The controller is the real rag.bluegreen one; only the Qdrant transport is
+# faked (the per-file fake pattern of this repo). The state file, the
+# state.prev.json backup and state.json live in an isolated repos dir, so the
+# real state helpers (state_path/save_state) run against the tmp tree.
+
+class FakeQdrant:
+    """Minimal Qdrant stand-in: records wire calls, serves the alias routes.
+
+    Covers exactly what the blue-green controller touches: GET /aliases, the
+    POST /collections/aliases batch actions, collection existence/creation/
+    deletion and the payload-index PUT. High-level helpers mirror the real
+    ``rag.qdrant.Qdrant`` wire construction, so the tests assert the exact
+    bodies the production code sends. No network anywhere.
+    """
+
+    def __init__(self, aliases=(), collections=()):
+        self.calls: list[tuple[str, str, dict | None]] = []
+        self.aliases = [dict(a) for a in aliases]
+        self.collections = list(collections)
+
+    def request(self, path, method="GET", body=None):
+        self.calls.append((method, path, body))
+        if method == "GET" and path == "/aliases":
+            return {"result": [dict(a) for a in self.aliases]}
+        if method == "POST" and path == "/collections/aliases":
+            for action in (body or {}).get("actions", []):
+                if "create_alias" in action:
+                    spec = action["create_alias"]
+                    self.aliases.append({"alias_name": spec["alias_name"],
+                                         "collection_name": spec["collection_name"]})
+                elif "delete_alias" in action:
+                    name = action["delete_alias"]["alias_name"]
+                    self.aliases = [a for a in self.aliases
+                                    if a["alias_name"] != name]
+                else:
+                    raise AssertionError(f"unknown alias action: {action}")
+            return {"result": True}
+        if path.startswith("/collections/"):
+            name = path[len("/collections/"):]
+            if name.endswith("/index") and method == "PUT":
+                return {"result": True}
+            if "/" not in name:
+                if method == "GET":
+                    if name in self.collections:
+                        return {"result": {"config": {"params": {
+                            "vectors": {"size": 4, "distance": "Cosine"}}}}}
+                    raise QdrantError("GET", path, 404,
+                                      f"Collection {name} does not exist!")
+                if method == "PUT":
+                    self.collections.append(name)
+                    return {"result": True}
+                if method == "DELETE":
+                    self.collections.remove(name)
+                    return {"result": True}
+        raise AssertionError(f"unexpected call: {method} {path}")
+
+    # high-level helpers with the real wire construction (mirror rag.qdrant)
+    def list_aliases(self):
+        return self.request("/aliases", "GET").get("result") or []
+
+    def resolve_alias(self, alias):
+        for entry in self.list_aliases():
+            if entry.get("alias_name") == alias:
+                return entry.get("collection_name")
+        return None
+
+    def collection_exists(self, collection):
+        try:
+            self.request(f"/collections/{collection}", "GET")
+            return True
+        except QdrantError as e:
+            if e.code == 404:
+                return False
+            raise
+
+    def create_alias(self, collection, alias):
+        return self.request("/collections/aliases", "POST",
+                            {"actions": [{"create_alias": {
+                                "collection_name": collection,
+                                "alias_name": alias}}]})
+
+    def delete_collection(self, collection):
+        return self.request(f"/collections/{collection}", "DELETE")
+
+    def switch_aliases(self, actions):
+        return self.request("/collections/aliases", "POST", {"actions": actions})
+
+    def alias_batches(self):
+        """The bodies of every POST /collections/aliases batch sent."""
+        return [body for m, p, body in self.calls
+                if m == "POST" and p == "/collections/aliases"]
+
+
+@pytest.fixture
+def bg_env(tmp_path, monkeypatch):
+    """Blue-green bed: the flag on, isolated dirs, fake client, recording stubs.
+
+    ``RAG_REPOS_DIR`` (read per call by ``bluegreen.default_path``) and the
+    ``state`` module's ``REPOS_DIR`` (read at import by ``state_path``) are
+    pointed at the SAME tmp tree, so the state file, the rollback backup and
+    the blue-green state all live next to each other as in production.
+    """
+    from rag import bluegreen, config
+    from rag.indexer import state as state_mod
+    from rag.indexer import store as indexer_store
+
+    repos = tmp_path / "repos"
+    repos.mkdir()
+    monkeypatch.setenv("RAG_REPOS_DIR", str(repos))
+    monkeypatch.setattr(state_mod, "REPOS_DIR", repos)
+    monkeypatch.setattr(config, "BLUEGREEN_ENABLED", True)
+    monkeypatch.setattr(control, "CONTROL_DIR", tmp_path / "control")
+    monkeypatch.setattr(ev, "EVENTS_DIR", tmp_path / "events")
+    client = FakeQdrant()
+    monkeypatch.setattr(indexer_store, "CLIENT", client)
+    calls = {"repo": [], "external": 0}
+    monkeypatch.setattr(sync, "RAG_REPOS", ["owner/repo"])
+    monkeypatch.setattr(
+        sync, "sync_repo_index",
+        lambda plan, state, slug: calls["repo"].append(slug))
+    monkeypatch.setattr(
+        sync, "sync_external",
+        lambda m, s: calls.__setitem__("external", calls["external"] + 1))
+    # save_state stays REAL: the restore assertions must see the actual files
+    return SimpleNamespace(client=client, repos=repos, calls=calls,
+                           bg_path=repos / "bluegreen.json",
+                           state_file=repos / "state.json",
+                           prev_file=repos / "state.prev.json")
+
+
+def _bg_plan(collection="code", dim=4):
+    """A ModelPlan stand-in: _consume_trigger only reads ``entries``."""
+    entry = {"name": "default", "model": "m", "dim": dim, "default": True,
+             "collection": collection}
+    return SimpleNamespace(entries=[entry])
+
+
+def _write_bg_state(path, **kwargs):
+    from rag.bluegreen import BgState
+    BgState(**kwargs).save(path)
+
+
+def test_issue_trigger_action_field_and_validation(tmp_path, monkeypatch):
+    """The additive ``action`` field: default, validation, audit passthrough."""
+    monkeypatch.setattr(control, "CONTROL_DIR", tmp_path / "control")
+    data = control.issue_trigger(requested_by="admin")
+    assert data["action"] == "sync"                 # additive default
+    assert control.read_trigger()["action"] == "sync"
+    with pytest.raises(ValueError, match="action"):
+        control.issue_trigger(requested_by="admin", action="bogus")
+    data = control.issue_trigger(scope="all", action="bg_rollback",
+                                 requested_by="admin")
+    assert data["action"] == "bg_rollback"
+    records = control.read_audit()
+    assert records[0]["params"]["action"] == "sync"
+    assert records[-1]["params"]["action"] == "bg_rollback"
+
+
+def test_trigger_full_bg_cycle_builds_and_commits(bg_env, monkeypatch):
+    """full+BG: begin -> redirect -> sync -> ONE atomic commit batch."""
+    from rag.bluegreen import BgState
+
+    _write_bg_state(bg_env.bg_path, version=1, phase="idle",
+                    active={"code": "code__v1"}, previous={},
+                    versions=["code__v1"])
+    bg_env.state_file.write_text(json.dumps({"owner/repo": {"commit": "old"}}))
+    bg_env.client.aliases = [{"alias_name": "code",
+                              "collection_name": "code__v1"}]
+    bg_env.client.collections = ["code__v1"]
+    seen = []
+    monkeypatch.setattr(
+        sync, "sync_repo_index",
+        lambda plan, state, slug: seen.append(plan.entries[0]["collection"]))
+    control.issue_trigger(scope="all", full=True, requested_by="admin")
+
+    plan = _bg_plan()
+    assert sync._consume_trigger(plan, {"owner/repo": {"commit": "old"}}) is True
+    ack = control.read_ack()
+    assert ack["result"] == "ok"
+    assert "blue-green cycle v2 committed" in ack["message"]
+    # the sync ran against the physical build collection ...
+    assert seen == ["code__v2"]
+    # ... and the plan was restored in finally (the aliases route again)
+    assert plan.entries[0]["collection"] == "code"
+    # ONE atomic batch: delete then create, per the wire contract
+    batches = bg_env.client.alias_batches()
+    assert len(batches) == 1
+    assert batches[0]["actions"] == [
+        {"delete_alias": {"alias_name": "code"}},
+        {"create_alias": {"collection_name": "code__v2", "alias_name": "code"}}]
+    # the state moved on; the pre-build backup survived next to state.json
+    st = BgState.load(bg_env.bg_path)
+    assert st.phase == "idle" and st.version == 2
+    assert st.active == {"code": "code__v2"}
+    assert st.previous == {"code": "code__v1"}
+    assert json.loads(bg_env.prev_file.read_text()) == {"owner/repo": {"commit": "old"}}
+    assert "code__v2" in bg_env.client.collections
+    assert control.read_trigger() is None
+
+
+def test_trigger_full_bg_resume_keeps_partial_state(bg_env):
+    """phase=building + matching plan: resume, no new backup, no state clear."""
+    from rag.bluegreen import BgState
+
+    _write_bg_state(bg_env.bg_path, version=1, phase="building",
+                    active={"code": "code__v1"}, previous={},
+                    building={"code": "code__v2"}, versions=["code__v1"])
+    partial = {"owner/repo": {"commit": "c1", "files": {"a.py": {"hash": "h"}}}}
+    bg_env.state_file.write_text(json.dumps(partial))
+    bg_env.prev_file.write_text(json.dumps({"SENTINEL": True}))
+    bg_env.client.aliases = [{"alias_name": "code",
+                              "collection_name": "code__v1"}]
+    bg_env.client.collections = ["code__v1", "code__v2"]
+    control.issue_trigger(scope="all", full=True, requested_by="admin")
+
+    plan = _bg_plan()
+    state = dict(partial)   # the process kept the partial state in memory
+    assert sync._consume_trigger(plan, state) is True
+    ack = control.read_ack()
+    assert ack["result"] == "ok" and "committed" in ack["message"]
+    # no new backup and no clear: the partial state IS the resume point
+    assert json.loads(bg_env.prev_file.read_text()) == {"SENTINEL": True}
+    assert "owner/repo" in state
+    # the resumed cycle recreated nothing (begin_cycle was not re-run)
+    assert not [p for m, p, _ in bg_env.client.calls
+                if m == "PUT" and not p.endswith("/index")]
+    st = BgState.load(bg_env.bg_path)
+    assert st.version == 2 and st.active == {"code": "code__v2"}
+    assert plan.entries[0]["collection"] == "code"
+
+
+def test_trigger_full_bg_failure_drops_builds_and_restores(bg_env, monkeypatch):
+    """mid-sync exception: fail_cycle + state.prev restore + ack error."""
+    from rag.bluegreen import BgState
+
+    _write_bg_state(bg_env.bg_path, version=1, phase="idle",
+                    active={"code": "code__v1"}, previous={},
+                    versions=["code__v1"])
+    old_state = {"owner/repo": {"commit": "old", "files": {"a.py": {}}}}
+    bg_env.state_file.write_text(json.dumps(old_state))
+    bg_env.client.aliases = [{"alias_name": "code",
+                              "collection_name": "code__v1"}]
+    bg_env.client.collections = ["code__v1"]
+
+    def boom(plan, state, slug):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sync, "sync_repo_index", boom)
+    control.issue_trigger(scope="all", full=True, requested_by="admin")
+    plan = _bg_plan()
+    state = dict(old_state)
+
+    assert sync._consume_trigger(plan, state) is False
+    ack = control.read_ack()
+    assert ack["result"] == "error" and "boom" in ack["message"]
+    # the build collection is gone and the aliases were never touched
+    assert "code__v2" not in bg_env.client.collections
+    assert bg_env.client.alias_batches() == []
+    st = BgState.load(bg_env.bg_path)
+    assert st.phase == "failed" and st.building is None
+    # the pre-build state is back: on disk AND in the live dict
+    assert json.loads(bg_env.state_file.read_text()) == old_state
+    assert state == old_state
+    # the plan was restored in finally even though the sync raised
+    assert plan.entries[0]["collection"] == "code"
+    assert control.read_trigger() is None
+
+
+def test_trigger_bg_rollback_switches_aliases_and_restores_state(bg_env):
+    """action=bg_rollback: one batch back + state.prev restore, no sync."""
+    from rag.bluegreen import BgState
+
+    _write_bg_state(bg_env.bg_path, version=2, phase="idle",
+                    active={"code": "code__v2"},
+                    previous={"code": "code__v1"},
+                    versions=["code__v1", "code__v2"])
+    bg_env.prev_file.write_text(json.dumps({"old": True}))
+    bg_env.state_file.write_text(json.dumps({"new": True}))
+    bg_env.client.aliases = [{"alias_name": "code",
+                              "collection_name": "code__v2"}]
+    bg_env.client.collections = ["code__v1", "code__v2"]
+    control.issue_trigger(scope="all", action="bg_rollback", requested_by="admin")
+
+    state = {"new": True}
+    assert sync._consume_trigger(_bg_plan(), state) is True
+    ack = control.read_ack()
+    assert ack["result"] == "ok" and "rollback" in ack["message"]
+    # ONE atomic batch back to the previous committed version
+    batches = bg_env.client.alias_batches()
+    assert len(batches) == 1
+    assert batches[0]["actions"] == [
+        {"delete_alias": {"alias_name": "code"}},
+        {"create_alias": {"collection_name": "code__v1", "alias_name": "code"}}]
+    st = BgState.load(bg_env.bg_path)
+    assert st.active == {"code": "code__v1"}
+    assert st.previous == {"code": "code__v2"}
+    # the state was restored from the backup: file AND the live dict
+    assert json.loads(bg_env.state_file.read_text()) == {"old": True}
+    assert state == {"old": True}
+    # the backup itself is kept (the next cycle overwrites it)
+    assert bg_env.prev_file.exists()
+    # no sync ran for the rollback command
+    assert bg_env.calls["repo"] == [] and bg_env.calls["external"] == 0
+    assert control.read_trigger() is None
+
+
+def test_trigger_bg_rollback_without_state_acks_error(bg_env):
+    """No blue-green state at all: ack error, nothing touched, no sync."""
+    control.issue_trigger(scope="all", action="bg_rollback", requested_by="admin")
+    assert sync._consume_trigger(_bg_plan(), {}) is True
+    ack = control.read_ack()
+    assert ack["result"] == "error"
+    assert "no rollback available" in ack["message"]
+    assert bg_env.client.calls == []
+    assert bg_env.calls["repo"] == []
+
+
+def test_trigger_bg_rollback_missing_backup_acks_error(bg_env):
+    """previous recorded but no state.prev.json: ack error, aliases untouched."""
+    _write_bg_state(bg_env.bg_path, version=2, phase="idle",
+                    active={"code": "code__v2"},
+                    previous={"code": "code__v1"})
+    control.issue_trigger(scope="all", action="bg_rollback", requested_by="admin")
+    sync._consume_trigger(_bg_plan(), {})
+    ack = control.read_ack()
+    assert ack["result"] == "error"
+    assert "no rollback available" in ack["message"]
+    assert "backup" in ack["message"]
+    assert bg_env.client.alias_batches() == []
+
+
+def test_trigger_full_without_bluegreen_is_legacy(bg_env, monkeypatch):
+    """BG off: the historical full-rebuild path, byte-for-byte (regression)."""
+    from rag import config
+
+    monkeypatch.setattr(config, "BLUEGREEN_ENABLED", False)
+    bg_env.state_file.write_text(json.dumps({"owner/repo": {"commit": "old"}}))
+    control.issue_trigger(scope="all", full=True, requested_by="admin")
+
+    state = {"owner/repo": {"commit": "old"}}
+    assert sync._consume_trigger(_bg_plan(), state) is True
+    assert state == {}                        # cleared, rebuilt from scratch
+    assert json.loads(bg_env.state_file.read_text()) == {}
+    assert not bg_env.bg_path.exists()        # no blue-green state written
+    assert not bg_env.prev_file.exists()      # no backup taken
+    assert control.read_ack()["result"] == "ok"
+    assert bg_env.calls["repo"] == ["owner/repo"]   # the normal loop ran

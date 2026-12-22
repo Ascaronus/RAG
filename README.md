@@ -94,6 +94,7 @@ The search combines meaning-based matching with keyword matching, including file
 | Automatic deduplication | Identical text is not embedded twice; stale copies are cleaned up from the index. |
 | Adaptive text splitting | An optional mode tries to split code and documents at natural boundaries rather than in the middle of a function or section. |
 | Multiple embedding models | Plan several embedding models: the indexer writes every chunk into each model's own Qdrant collection, and a search can query one model or fan out over several and merge the results — without stopping the stack. Details: [docs/INDEXING.md](docs/INDEXING.md). |
+| Zero-downtime reindexing | `RAG_BLUEGREEN` rebuilds the index into a new versioned collection and switches the Qdrant alias atomically: a full re-index or an embedding-model change never stops search, and the previous index is kept for a one-command rollback. Off by default. Details: [docs/INDEXING.md](docs/INDEXING.md). |
 | Context budget | A configurable budget for retrieved excerpts (2,048 tokens by default) is measured with a tokenizer rather than estimated from text length. |
 | Query caching | An optional cache serves repeated requests within a configured lifetime without recomputing embeddings or querying Qdrant again. |
 
@@ -110,7 +111,7 @@ The search combines meaning-based matching with keyword matching, including file
 | Extensible sources | Enable or disable sources through configuration; disabling a source removes its data from the index. Custom connectors share the indexing machinery. |
 | Separate knowledge bases | Group content by project or team and narrow searches using filters. This is not a substitute for access control. |
 | Multi-tenancy and quotas | Per-tenant index isolation behind `RAG_TENANT_ISOLATION` ([ADR-0001](docs/adr/0001-per-tenant-index-isolation.md)), per-principal rate limits and token quotas, and per-tenant backup tooling (`python -m rag.backup`). Off by default. |
-| REST, MCP and SDKs | Connect AI agents and custom applications: the MCP server exposes 11 tools, 2 resources and 2 prompts ([MCP guide](docs/MCP.md)); Python and TypeScript clients and ready-to-use configuration snippets come from the management API. |
+| REST, MCP and SDKs | Connect AI agents and custom applications: the MCP server exposes 13 tools, 2 resources and 2 prompts ([MCP guide](docs/MCP.md)); Python and TypeScript clients and ready-to-use configuration snippets come from the management API. |
 | Qdrant or SQLite | Use Qdrant as the default vector store or choose SQLite for smaller installations, subject to its limitations. |
 | Swappable search components | Embedding backends (the local model or an external OpenAI-compatible API), the reranker and document processors sit behind provider interfaces and a registry, so a component can be replaced without touching the search core. Document formats (ODF, RTF, EPUB, images through an external OCR endpoint) plug in the same way. Details: [docs/PROVIDERS.md](docs/PROVIDERS.md). |
 | Unified document pipeline | PDF, Office (DOCX/XLSX/PPTX), ODF, RTF and EPUB feed one text pipeline: document metadata (title, author, dates) becomes searchable, PDF pages carry markers, and Excel formulas are extracted together with cached values; scanned pages and embedded Word images are recognized through an optional external OCR endpoint. Details: [docs/INDEXING.md](docs/INDEXING.md). |
@@ -206,7 +207,7 @@ RAG supports [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) fo
 | Management API | `http://127.0.0.1:8082` |
 | Python and TypeScript SDKs | [`sdk/`](sdk/) |
 
-The MCP server provides 11 tools, 2 resources and 2 prompts — search over code, issues, test cases, documents and logs, index and source status, knowledge-base overview; the full list is in the [MCP guide](docs/MCP.md) and the tool set is configurable. The management API can return ready-to-use client configuration snippets via `GET /connection`.
+The MCP server provides 13 tools, 2 resources and 2 prompts — search over code, issues, test cases, documents and logs, full document retrieval and related documents, index and source status, knowledge-base overview; the full list is in the [MCP guide](docs/MCP.md) and the tool set is configurable. The management API can return ready-to-use client configuration snippets via `GET /connection`.
 
 Using Ollama, LM Studio or another model provider? Connect RAG through an agent or application that supports MCP or REST. RAG does not replace your model runner.
 

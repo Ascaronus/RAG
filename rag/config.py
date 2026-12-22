@@ -69,6 +69,15 @@ def _non_negative_int(name: str, default: str) -> int:
     return value
 
 
+# Blue-Green indexing (phase 3): the configured collection names become
+# Qdrant aliases and a full rebuild switches them atomically onto freshly
+# built physical collections (rag/bluegreen.py). Off by default: existing
+# deploys keep the byte-for-byte behaviour.
+BLUEGREEN_ENABLED = os.environ.get("RAG_BLUEGREEN", "").strip().lower() in ("1", "true", "yes")
+# Older physical versions kept after a committed cycle (1 = active + previous).
+BG_KEEP = _non_negative_int("RAG_BG_KEEP", "1")
+
+
 # Quotas and limits (epic TB-64, item 4): multi-tenant protection against the
 # "noisy neighbour". Every value is an int parsed fail-fast above, 0 = off
 # (the default for all three): with the values unset the system keeps the

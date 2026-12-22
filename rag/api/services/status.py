@@ -5,6 +5,9 @@ the top-level fields; new sections (freshness, sources) may be appended, but
 existing keys keep their meaning. A facet failure must not fail the whole
 status — the facets are wrapped in their own try/except.
 
+Blue-Green indexing (phase 3) adds a ``bluegreen`` section: the alias-scheme
+state read from ``bluegreen.json`` directly (no Qdrant call, never fatal).
+
 TB-64 (epic TB-64, ADR-0001): with RAG_TENANT_ISOLATION on the status is
 assembled over the principal's OWN tenant collections -- the point counts and
 facets are aggregated across them, the ``collection`` field lists the dense
@@ -57,6 +60,39 @@ def _embed_models_section() -> dict:
         if entry["default"]:
             section["default"] = entry["name"]
     return section
+
+
+def _bluegreen_section() -> dict:
+    """The additive ``bluegreen`` section (phase 3); never raises.
+
+    Reads ``bluegreen.json`` through ``BgState.load`` directly -- the status
+    must work WITHOUT touching Qdrant, so no controller/client is created
+    here (the module import is cheap and pulls no indexer settings). The
+    three shapes:
+
+    - a readable state file: the state dict (phase/version/active/previous/
+      building/keep/versions) with ``enabled: true``;
+    - no file: ``{"enabled": false, "phase": "none"}`` -- the mode was never
+      bootstrapped on this deploy;
+    - a present-but-unreadable file (``load`` swallows corruption with a
+      warning) or any other error: ``{"enabled": false, "phase": "unknown",
+      "error": ...}`` -- the section never fails the response.
+    """
+    try:
+        from rag import bluegreen
+
+        path = bluegreen.default_path()
+        state = bluegreen.BgState.load(path)
+        if state is not None:
+            data = state.to_dict()
+            data["enabled"] = True
+            return data
+        if path.exists():
+            return {"enabled": False, "phase": "unknown",
+                    "error": "bluegreen.json is present but unreadable"}
+        return {"enabled": False, "phase": "none"}
+    except Exception as e:
+        return {"enabled": False, "phase": "unknown", "error": str(e)[:200]}
 
 
 def build_status(principal=None) -> dict:
@@ -240,6 +276,10 @@ def build_status(principal=None) -> dict:
     # point counts. Additive: existing keys keep their meaning, and the
     # section never fails the status (a counting error leaves points null).
     out["embed_models"] = _embed_models_section()
+    # Blue-Green indexing (phase 3): the alias-scheme state. Additive and a
+    # pure file read -- no Qdrant call, so the section works even when the
+    # vector store is down; readers that do not know it ignore it.
+    out["bluegreen"] = _bluegreen_section()
     # TB-59 phase 1: the key configuration. Names only -- secrets never leave
     # the store; unscoped (full-access) keys are listed per the key lifecycle.
     # TB-62 phase 3: a ``scoped`` list of the scoped key names mirrors it, so

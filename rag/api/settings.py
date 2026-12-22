@@ -125,6 +125,17 @@ SYNONYMS = os.environ.get("RAG_SYNONYMS", "")
 GRAPH_ENABLED = os.environ.get("RAG_GRAPH_ENABLED", "1").strip().lower() not in ("0", "off", "false")
 GRAPH_BONUS = float(os.environ.get("RAG_GRAPH_BONUS", "0.05"))
 
+# ---------------- document surface (phase 3) ----------------
+# Full-document extraction (POST /documents) and its related-documents
+# companion (POST /documents/related). DOCUMENT_MAX_CHARS is the hard cap of
+# one document answer: a request max_chars is clamped into [1, cap], and
+# without a request value the cap itself is the effective limit (the same
+# max(1, int(...)) pattern as the fetch widths above). The related limit is
+# clamped into [1, DOCUMENT_RELATED_LIMIT_MAX]; the same constant caps the
+# graph-edges section of the related answer.
+DOCUMENT_MAX_CHARS = max(1, int(os.environ.get("RAG_DOCUMENT_MAX_CHARS", "200000")))
+DOCUMENT_RELATED_LIMIT_MAX = 50
+
 # Suspicious paths (substrings, case-insensitive) that are dropped from the results before
 # Top-K. Corpus audit (eval/): 312 chunks (2.6%) are agent artifacts (.opencode/,
 # */skills/*), not product knowledge; yet they regularly take the top places for

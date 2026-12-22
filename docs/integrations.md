@@ -53,12 +53,12 @@ RAG — **retrieval-only**: внутри нет LLM, только поиск п�
 `tokens`.
 
 MCP-сервер (порт `8081`, streamable HTTP, endpoint `/mcp`) предоставляет
-**11 инструментов** (`search`, `search_code`, `search_documents`,
-`search_issues`, `search_logs`, `search_test_cases`, `list_repos`,
-`list_sources`, `list_knowledge_bases`, `get_index_status`,
-`get_source_status`), 2 ресурса и 2 промпта. Полный список и сигнатуры —
-в [MCP.md](MCP.md); набор инструментов настраивается переменной
-`RAG_MCP_TOOLS` ([CONFIGURATION.md](CONFIGURATION.md)).
+**13 инструментов** (`search`, `search_code`, `search_documents`,
+`search_issues`, `search_logs`, `search_test_cases`, `get_document`,
+`get_related`, `list_repos`, `list_sources`, `list_knowledge_bases`,
+`get_index_status`, `get_source_status`), 2 ресурса и 2 промпта. Полный
+список и сигнатуры — в [MCP.md](MCP.md); набор инструментов настраивается
+переменной `RAG_MCP_TOOLS` ([CONFIGURATION.md](CONFIGURATION.md)).
 
 Аутентификация MCP: клиент предъявляет ключ заголовком
 `Authorization: Bearer <key>` (или `X-API-Key: <key>`) на запросах сессии;
@@ -761,7 +761,7 @@ async def main() -> None:
             "url": "http://host.docker.internal:8081/mcp",
         }
     })
-    tools = await client.get_tools()          # 11 tools from the RAG server
+    tools = await client.get_tools()          # 13 tools from the RAG server
     search_code = next(t for t in tools if t.name == "search_code")
     result = await search_code.ainvoke({"query": "backup restore", "limit": 2})
     print(result)

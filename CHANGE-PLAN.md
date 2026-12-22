@@ -2613,6 +2613,80 @@ Google Drive (файлы папок). С этого инкремента все 
 - Бамп версии 0.8.3a13 -> 0.8.3a14 (VERSION, `rag.__version__`, appVersion
   чарта).
 
+## RAG-5 (фаза 3, инкремент 15): Blue-Green индексация + документная поверхность (get_document/get_related)
+
+- Ядро фазы 3 роадмапа RAG-5: Blue-Green индексация (закрыта задокументированная
+  точка роста ARCHITECTURE.md — механизм алиасов Qdrant ранее не использовался)
+  и MCP-инструменты `get_document`/`get_related` с новой REST-поверхностью
+  (в роадмапе перенесены из раздела 5 в фазу 3: требовали гарантированного
+  извлечения документа и механизма связанных документов). Ноль новых
+  runtime-зависимостей (только stdlib + внутренние модули).
+- Blue-Green-схема (`rag/bluegreen.py` + аддитивные алиас-методы `rag/qdrant.py`:
+  list_aliases/resolve_alias/create_alias/delete_alias/switch_aliases): имя из
+  конфига (RAG_COLLECTION и коллекции плана) становится АЛИАСОМ; физические
+  коллекции версионируются `<collection>__v<N>` (N монотонно). Чтение и обычная
+  запись идут через алиас (Qdrant маршрутизирует прозрачно); полная
+  переиндексация пишет в новую физическую `__v(N+1)`, после чего ОДИН атомарный
+  батч `POST /collections/aliases` ([delete_alias, create_alias] × N коллекций в
+  одном запросе; атомарность батча подтверждена документацией Qdrant) переключает
+  алиасы. Состояние — `REPOS_DIR/bluegreen.json` (phase/version/active/previous/
+  building/versions/keep), атомарная запись tmp+replace (паттерн graph_store).
+- Флаги: `RAG_BLUEGREEN` (default off — существующие деплои байт-в-байт старые),
+  `RAG_BG_KEEP` (default 1: помимо активной хранится предыдущая версия, старше —
+  удаляются после commit; 0 — удаляется сразу). Несовместимости fail-fast:
+  RAG_TENANT_ISOLATION и RAG_DISTRIBUTED — отказ старта (паттерн sys.exit
+  существующих гейтов); sqlite-бэкенд — warning + флаг выключен (алиасов там нет).
+- Индексатор (`rag/indexer/main.py`, `rag/indexer/sync.py`): на старте — alias-
+  bootstrap каждой коллекции плана (ensure_entry: физическая v1 + алиас при
+  отсутствии); легаси-коллекция без алиаса → отказ старта с командой миграции;
+  phase=building на старте: план совпадает → auto-resume (повторный full-sync по
+  частичному state.json досинхронизирует), не совпадает → отказ с инструкцией;
+  phase=failed → warning + сброс в idle. Полная переиндексация при BG on:
+  begin_cycle → бэкап state.prev.json → state.clear → временная перезапись
+  записей плана на build-имена (восстановление в finally) → обычный sync →
+  commit одним батчем; ошибка → fail_cycle (build-коллекции удалены, алиасы не
+  тронуты) + восстановление state из бэкапа. Триггер `action: "bg_rollback"`
+  (`rag/control.py`; default "sync" — обратная совместимость): атомарное
+  переключение алиасов назад на previous + восстановление state.json; семантика
+  отката — «к состоянию на момент последнего commit». Пауза mid-build —
+  существующие safe points, цикл остаётся открытым (resume следующим
+  full-триггером). Лексическое зеркало (code_lex) остаётся физическим: mirror-
+  записи идемпотентны (id content-addressed), stale-точки чистит существующий
+  lex_reconcile/sweep.
+- CLI миграции `python -m rag.bluegreen migrate`: онлайн-копия points из
+  физической коллекции в `__v1` (scroll+upsert, offset = id последней точки,
+  батч 256), payload-индексы на цели, удаление источника, создание алиаса,
+  запись состояния в самом конце; dry-run без `--yes`; идемпотентно (существующая
+  цель переиспользуется); окно delete→create алиаса при миграции субсекундное
+  (задокументировано честно).
+- `/status`: аддитивная секция `bluegreen` (прямое чтение bluegreen.json без
+  сети: состояние / none / unknown+error; секция не роняет ответ).
+- Документная поверхность: `POST /documents` — гарантированное извлечение
+  документа ЦЕЛИКОМ (scroll-пагинация по дефолтной коллекции, чанки сортируются
+  по номеру, склеенный текст, token_count-сумма, метаданные первого чанка; кап
+  `RAG_DOCUMENT_MAX_CHARS` default 200000 с флагом truncated; не найден →
+  found=false). `POST /documents/related` — граф связей (только git: рёбра out/in
+  из graph.json, общий TTL-кэш с граф-бонусом поиска) + похожие документы через
+  ПЕРЕИСПОЛЬЗОВАНИЕ `run_search` (query = title или первые 500 символов текста,
+  self исключён, группировка по path; сбой поиска → similar_error, граф
+  выживает — fail-safe). Оба эндпоинта под API-ключом и квотами.
+- MCP: инструменты `get_document`/`get_related` (TOOL_NAMES 11 → 13; drift-guard
+  зелёный; рендер полного текста с untrusted-обёрткой и токен-футером; фильтрация
+  RAG_MCP_TOOLS/mcp_tools.json работает как у остальных).
+- Доки (на русском, обезличенно): INDEXING.md — раздел «Blue-Green индексация»
+  (схема, цикл, откат, миграция, resume, ограничения); CONTROL.md — поле action
+  + bg_rollback; SEARCH.md — смена плана без остановки поиска; ARCHITECTURE.md —
+  точка роста переписана как «реализовано»; CONFIGURATION.md, API.md, MCP.md,
+  FAQ.md (новый вопрос + дополнение про полную переиндексацию),
+  TROUBLESHOOTING.md (миграция/откат/отказ старта), README.md/README.ru.md
+  (строка фичи + 13 инструментов), .env.example (три блока).
+- Тесты: +116 новых офлайн-тестов (фундамент bluegreen 42; интеграция
+  индексатора/startup/control 23; documents API 32; MCP 19; фейки — паттерны
+  FakeTransport/FakeStore, без сети и реальных секретов). Полный набор:
+  2267 passed, 3 skipped, 1 deselected (+116 к 0.8.3a14).
+- Бамп версии 0.8.3a14 -> 0.8.3a15 (VERSION, `rag.__version__`, appVersion
+  чарта).
+
 ## Релиз: 0.8.3a12 (21 дек 2026)
 
 - **0.8.3a12** — тег v0.8.3a12 на релизном коммите ``chore(release): record

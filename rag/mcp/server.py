@@ -6,9 +6,9 @@ Transport:
   stdio — MCP_TRANSPORT=stdio, the process is launched by the client agent and talks
           to the API over the network, exposing nothing externally.
 
-Tools: 11 read-only retrieval/status tools (RAG_MCP_TOOLS selects a subset),
-two resources (rag://status, rag://sources) and two prompts (investigate_issue,
-explore_repo). No generation: only fragments.
+Tools: 13 read-only retrieval/status/document tools (RAG_MCP_TOOLS selects a
+subset), two resources (rag://status, rag://sources) and two prompts
+(investigate_issue, explore_repo). No generation: only fragments.
 
 Client identity (TB-59 phase 2): the client presents its own RAG API key
 (Authorization: Bearer <key> or X-API-Key on streamable-http requests,
@@ -276,11 +276,11 @@ def _wrap_untrusted(hits: list[dict], res: dict) -> str:
 
 
 # Annotations rationale (explicit booleans, every tool alike): the tools only
-# read the index (POST /search and /status are read operations), so they are
-# read-only and non-destructive; repeated identical calls add no new side
-# effects (index state changes only via the indexer); the interaction domain
-# is closed: they touch nothing beyond the internal RAG API and its index —
-# no web, LLM or third-party services are involved at call time.
+# read the index (POST /search, /status and /documents are read operations),
+# so they are read-only and non-destructive; repeated identical calls add no
+# new side effects (index state changes only via the indexer); the interaction
+# domain is closed: they touch nothing beyond the internal RAG API and its
+# index -- no web, LLM or third-party services are involved at call time.
 # Docstrings stay short on purpose: they land in the context of every
 # connected agent; the full parameter reference lives in docs/MCP.md.
 @_tool("Search indexed sources")
@@ -610,6 +610,138 @@ def get_source_status(source: str = "") -> str:
                 f"Available keys: {available}")
     return "\n".join("  " + _fmt_freshness(key, sources[key] or {})
                      for key in keys)
+
+
+# ---------------- document surface ---------------------------------------------
+# The two document tools (phase 3): the full document by source+path and its
+# related documents. Both answer with a readable text render; a REST failure
+# becomes a plain text line, never an exception in the MCP client -- the tool
+# surface degrades honestly (the resources keep their propagate-on-error
+# contract, which is a different one).
+
+# The related-limit cap mirrors the API constant (rag.api.settings.
+# DOCUMENT_RELATED_LIMIT_MAX); the MCP server is a separate deployment and
+# must not import the api settings, so the value is repeated here.
+_RELATED_LIMIT_MAX = 50
+
+
+def _wrap_document_untrusted(rendered: str, doc: dict) -> str:
+    """Wrap one document render for untrusted-context marking.
+
+    The same mechanics as the search wrapper (warning preamble, one delimited
+    block with metadata, sanitized body), adapted to a single full document.
+    """
+    meta = (f"[source={_meta_value(doc, 'source')} repo={_meta_value(doc, 'repo')} "
+            f"path={_meta_value(doc, 'path')} title={_meta_value(doc, 'title')}]")
+    body = _sanitize_untrusted_text(rendered)
+    return (UNTRUSTED_PREAMBLE + "\n\n"
+            f"--- document 1/1 {meta} ---\n{body}\n--- end document 1 ---")
+
+
+def _render_document(res: dict) -> str:
+    """Render a /documents response: header, metadata, text, token footer."""
+    res = res or {}
+    doc = res.get("document") or {}
+    if not res.get("found") or not doc:
+        return "Document not found"
+    where = doc.get("repo") or doc.get("source") or "?"
+    bits: list[str] = []
+    if doc.get("source"):
+        bits.append(doc["source"])
+    if doc.get("kind"):
+        bits.append(doc["kind"])
+    bits.append(f"{doc.get('chunk_count', 0)} chunks")
+    bits.append(f"{doc.get('tokens', 0)} tokens")
+    out = [f"### {where}  {doc.get('path', '')}  ({', '.join(bits)})"]
+    if doc.get("title"):
+        out.append(doc["title"])
+    if (doc.get("url") or "").strip():
+        out.append(doc["url"].strip())
+    text = (doc.get("text") or "").strip()
+    if text:
+        out.append(text)
+    footer = f"[context: {doc.get('tokens', 0)} tokens]"
+    if doc.get("truncated"):
+        footer += " (truncated)"
+    out.append(footer)
+    rendered = "\n".join(x for x in out if x)
+    if UNTRUSTED_MARK:
+        rendered = _wrap_document_untrusted(rendered, doc)
+    return rendered
+
+
+@_tool("Get full document")
+def get_document(source: str, path: str, repo: str = "") -> str:
+    """The full indexed document by source and path (all chunks joined).
+
+    ``repo`` narrows a git document (optional). Returns the assembled
+    document with its metadata and a token footer, or "Document not found".
+    """
+    payload: dict = {"source": (source or "").strip(),
+                     "path": (path or "").strip()}
+    if (repo or "").strip():
+        payload["repo"] = repo.strip()
+    try:
+        res = _api("/documents", payload)
+    except RuntimeError as e:
+        return f"Document lookup failed: {e}"
+    return _render_document(res)
+
+
+def _render_related(res: dict) -> str:
+    """Render a /documents/related response: two optional sections.
+
+    Empty sections are not printed; a found document with neither section
+    gets the honest empty line; ``similar_error`` (the fail-safe of the
+    similar lookup) is reported as a note, never hidden.
+    """
+    res = res or {}
+    if not res.get("found"):
+        return "Document not found"
+    lines: list[str] = []
+    graph = res.get("graph") or []
+    if graph:
+        lines.append("Linked files:")
+        for edge in graph:
+            lines.append(f"  {edge.get('path', '?')}  ({edge.get('direction', '?')})")
+    similar = res.get("similar") or []
+    if similar:
+        lines.append("Similar documents:")
+        for item in similar:
+            line = f"  {item.get('title') or item.get('path') or '?'}"
+            if item.get("source"):
+                line += f"  [{item['source']}]"
+            line += f"  score={item.get('score', 0):.3f}"
+            if (item.get("url") or "").strip():
+                line += f"  {item['url'].strip()}"
+            lines.append(line)
+    if res.get("similar_error"):
+        lines.append(f"Similar lookup failed: {res['similar_error']}")
+    if not lines:
+        return "No related documents."
+    return "\n".join(lines)
+
+
+@_tool("Get related documents")
+def get_related(source: str, path: str, repo: str = "", limit: int = 8) -> str:
+    """Documents related to one indexed document: link-graph neighbours and
+    search-similar documents.
+
+    ``limit`` (1..50) caps both sections. Git documents get the "Linked
+    files" section; every found document gets the "Similar documents"
+    section (the search pipeline). "Document not found" when the document
+    does not exist.
+    """
+    payload: dict = {"source": (source or "").strip(),
+                     "path": (path or "").strip(),
+                     "limit": max(1, min(int(limit), _RELATED_LIMIT_MAX))}
+    if (repo or "").strip():
+        payload["repo"] = repo.strip()
+    try:
+        res = _api("/documents/related", payload)
+    except RuntimeError as e:
+        return f"Related lookup failed: {e}"
+    return _render_related(res)
 
 
 # Runtime tool-set filter (panel-managed mcp_tools.json): tools/list hides
