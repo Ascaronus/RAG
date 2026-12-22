@@ -75,7 +75,9 @@ class FakeQdrant(Qdrant):
         # alias listing and the batch actions (before the generic /collections
         # routes: "aliases" would otherwise parse as a collection name)
         if method == "GET" and path == "/aliases":
-            return {"result": [dict(a) for a in self.aliases]}
+            # the real server shape (observed on Qdrant 1.16): the entries
+            # are wrapped in {"aliases": [...]}
+            return {"result": {"aliases": [dict(a) for a in self.aliases]}}
         if method == "POST" and path == "/collections/aliases":
             for action in (body or {}).get("actions", []):
                 if "create_alias" in action:
@@ -268,6 +270,21 @@ def test_list_aliases_wire():
     assert client.list_aliases() == [{"alias_name": "code",
                                       "collection_name": "code__v1"}]
     assert client.calls == [("GET", "/aliases", None)]
+
+
+def test_list_aliases_accepts_both_response_shapes():
+    # regression (found on a real stand): Qdrant 1.16 answers
+    # {"result": {"aliases": [...]}} while the bare-list assumption made the
+    # indexer refuse to start right after a successful migration. The fake
+    # now serves the wrapped shape; a canned bare-list answer pins the
+    # older-server compatibility; an unrelated object degrades to [].
+    entries = [{"alias_name": "code", "collection_name": "code__v1"}]
+    wrapped = FakeQdrant(aliases=entries)  # the fake serves the 1.16 shape
+    assert wrapped.list_aliases() == entries
+    bare = FakeQdrant(responses={("GET", "/aliases"): {"result": entries}})
+    assert bare.list_aliases() == entries
+    junk = FakeQdrant(responses={("GET", "/aliases"): {"result": {"nope": 1}}})
+    assert junk.list_aliases() == []
 
 
 def test_resolve_alias_found_and_missing():

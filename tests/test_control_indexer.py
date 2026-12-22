@@ -430,7 +430,8 @@ class FakeQdrant:
     def request(self, path, method="GET", body=None):
         self.calls.append((method, path, body))
         if method == "GET" and path == "/aliases":
-            return {"result": [dict(a) for a in self.aliases]}
+            # the real server shape (observed on Qdrant 1.16)
+            return {"result": {"aliases": [dict(a) for a in self.aliases]}}
         if method == "POST" and path == "/collections/aliases":
             for action in (body or {}).get("actions", []):
                 if "create_alias" in action:
@@ -465,7 +466,10 @@ class FakeQdrant:
 
     # high-level helpers with the real wire construction (mirror rag.qdrant)
     def list_aliases(self):
-        return self.request("/aliases", "GET").get("result") or []
+        result = self.request("/aliases", "GET").get("result")
+        if isinstance(result, dict):
+            result = result.get("aliases")
+        return result or []
 
     def resolve_alias(self, alias):
         for entry in self.list_aliases():

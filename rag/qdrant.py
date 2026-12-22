@@ -94,10 +94,16 @@ class Qdrant:
         """``GET /aliases``: every alias as ``{"alias_name", "collection_name"}``.
 
         The way to tell an alias from a physical collection: a name absent
-        from this list is a collection (or nothing at all).
+        from this list is a collection (or nothing at all). The server wraps
+        the entries: Qdrant 1.16 answers ``{"result": {"aliases": [...]}}``
+        (observed on a real stand while the bare-list assumption made the
+        indexer refuse to start after a migration); older builds answer a
+        bare list - both shapes are accepted.
         """
         resp = self.request("/aliases", "GET")
         result = resp.get("result")
+        if isinstance(result, dict):
+            result = result.get("aliases")
         return result if isinstance(result, list) else []
 
     def resolve_alias(self, alias: str) -> str | None:
