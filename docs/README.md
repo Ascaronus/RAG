@@ -65,4 +65,4 @@
 
 ## Технические ресурсы
 
-[Пример конфигурации](../.env.example) · [Ресурсы Grafana](../deploy/grafana/) · [Бенчмарки](../bench/README.md) · [Оценка качества поиска](../eval/README.md)
+[Пример конфигурации](../.env.example) · [Бенчмарки и оценка качества](BENCHMARKS.md) · [Ресурсы Grafana](../deploy/grafana/) · [Бенчмарки](../bench/README.md) · [Оценка качества поиска](../eval/README.md)
