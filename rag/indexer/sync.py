@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -119,11 +120,19 @@ def _journal_duplicate(source: str, path: str, duplicate_of: str):
 
 
 def _journal_progress(phase: str, processed: int, added: int, updated: int,
-                      skipped: int, errors: int, total: int | None):
+                      skipped: int, errors: int, total: int | None,
+                      duration_ms: int | None = None):
     """Progress of the current cycle. ``total`` is null when the volume of work
     was not known up front (external document streams) — no percentage is invented.
+
+    ``duration_ms`` (int, wall milliseconds) is carried by the TERMINAL progress
+    event of a source only: the write that happens after the source's last
+    document is processed. Mid-cycle batch and pause events keep the historical
+    shape without the field. A source whose cycle crashed with an exception
+    never reaches the terminal write, so its journal carries no duration: a
+    missing measurement is never reported as zero.
     """
-    events.append_event("indexing", {
+    event = {
         "type": "run_progress",
         "run_id": events.current_run(),
         "phase": phase,
@@ -133,7 +142,10 @@ def _journal_progress(phase: str, processed: int, added: int, updated: int,
         "skipped": skipped,
         "errors": errors,
         "total": total,
-    })
+    }
+    if duration_ms is not None:
+        event["duration_ms"] = duration_ms
+    events.append_event("indexing", event)
 
 
 def _flush_graph(slug: str, commit: str, links: dict[str, set[str]]):
@@ -167,6 +179,9 @@ def _distrib_claim(key: str) -> bool:
 
 
 def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
+    # cycle duration boundary (metrics): the terminal run_progress event of
+    # this source carries the wall time of the whole sync phase
+    started = time.monotonic()
     # control plane (TB-55): pause is checked between files, not only between
     # cycles: a paused cycle stops at a saved batch boundary
     from rag import control
@@ -371,7 +386,8 @@ def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
                 f"{cycle_failures} file(s) failed in this cycle" if cycle_failures else None)
     _journal_progress(slug, len(changed) + len(stale_files), added_count, updated_count,
                       len(tracked) - len(changed), cycle_failures,
-                      len(changed) + len(stale_files))
+                      len(changed) + len(stale_files),
+                      duration_ms=int((time.monotonic() - started) * 1000))
     # link graph (plan item 41): persist the cycle's links before the state is
     # committed, so the graph and state.json never diverge on a restart
     _flush_graph(slug, commit, indexed_links)
@@ -385,6 +401,9 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
     there are no deletions of vanished documents until the document walk completes successfully
     (a network error halfway — the points are intact, their state is not touched).
     """
+    # cycle duration boundary (metrics): the terminal run_progress event of
+    # this source carries the wall time of the whole sync phase
+    started = time.monotonic()
     # control plane (TB-55): pause is checked between documents, not only
     # between sources: a paused walk stops at a saved batch boundary
     from rag import control
@@ -513,7 +532,8 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
         mark_result(state, key, "ok")
     # the document stream has no known volume up front: total stays null
     _journal_progress(key, len(seen), added_count, updated_count,
-                      skipped, cycle_failures, None)
+                      skipped, cycle_failures, None,
+                      duration_ms=int((time.monotonic() - started) * 1000))
     save_state(state)
 
 
