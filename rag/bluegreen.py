@@ -94,6 +94,29 @@ def _parse_version(phys: str) -> int | None:
     return int(tail)
 
 
+def _vector_size(info: dict) -> int | None:
+    """Vector size from a collection-info response; None when unparseable.
+
+    Qdrant 1.16 reports the default (unnamed) vector as a direct config:
+    ``config.params.vectors == {"size": N, "distance": ...}`` (observed on
+    the stand). Named-vector layouts map names to the same shape, so the
+    first entry with an integer ``size`` wins. ``None`` means "shape
+    unknown": callers treat that as "cannot verify" and never block on it -
+    a future Qdrant shape change must not brick startup.
+    """
+    result = info.get("result", info) if isinstance(info, dict) else {}
+    params = (result.get("config") or {}).get("params") or {}
+    vectors = params.get("vectors")
+    if not isinstance(vectors, dict):
+        return None
+    if isinstance(vectors.get("size"), int):
+        return vectors["size"]
+    for inner in vectors.values():
+        if isinstance(inner, dict) and isinstance(inner.get("size"), int):
+            return inner["size"]
+    return None
+
+
 def _ensure_indexes(client: Qdrant, phys: str) -> None:
     """PUT every payload index on a collection; idempotent by contract.
 
@@ -273,10 +296,43 @@ class BlueGreen:
             {"vectors": {"size": dim, "distance": "Cosine"}})
         _ensure_indexes(self.client, phys)
 
+    def check_dim(self, collection: str, dim: int, what: str = "") -> None:
+        """Fail fast when a collection's vector size differs from the plan.
+
+        Qdrant accepts an upsert whose vector size mismatches the collection
+        with HTTP 200 "acknowledged" and declines the write asynchronously
+        (a server-log warning the client never sees), so a stale collection
+        silently swallows every indexed write while the indexer reports
+        success - field-observed: a 384-dim collection surviving a plan
+        change to 1024 dropped 538 chunks with zero errors. Every collection
+        about to receive writes is therefore verified against the plan.
+        ``what`` adds context to the error (e.g. " behind alias 'code_e5'").
+        """
+        try:
+            info = self.client.request(f"/collections/{collection}")
+        except QdrantError as e:
+            if e.code == 404:
+                raise BlueGreenError(
+                    f"collection '{collection}'{what} does not exist: the "
+                    "alias or blue-green state points at a missing "
+                    "collection - resolve it manually") from None
+            raise
+        actual = _vector_size(info)
+        if actual is not None and actual != dim:
+            raise BlueGreenError(
+                f"collection '{collection}'{what} has vector size {actual}, "
+                f"but the model plan requires {dim}: Qdrant accepts writes of "
+                "a mismatched size and declines them asynchronously, so "
+                "running like this would silently drop every indexed write. "
+                "Recycle the collection at the planned size - drop it (and "
+                "its alias), remove its entry from bluegreen.json, restart "
+                "and run a full rebuild (full: true) - see docs/INDEXING.md")
+
     def ensure_entry(self, collection: str, dim: int) -> str:
         """Startup contract for one plan collection: return its physical name.
 
-        - alias exists: return its target unchanged;
+        - alias exists: verify the target's vector size against the plan
+          (a stale size would silently drop every write), then return it;
         - no alias, a state file exists and knows the collection
           (active/previous/building), or the state is mid-build: state and
           cluster disagree - BlueGreenError; the caller (indexer startup)
@@ -293,6 +349,7 @@ class BlueGreen:
         """
         target = self.client.resolve_alias(collection)
         if target:
+            self.check_dim(target, dim, f" behind alias '{collection}'")
             return target
         state = BgState.load(self.bg_path)
         if state is not None:
@@ -315,7 +372,10 @@ class BlueGreen:
         phys = physical_name(collection, 1)
         if self.client.collection_exists(phys):
             # a previous bootstrap died between the create and the state
-            # save: reuse the physical collection, the indexes are idempotent
+            # save: reuse the physical collection (the indexes are
+            # idempotent), but only after its size matches the plan
+            self.check_dim(phys, dim,
+                           " left over from an interrupted bootstrap")
             _ensure_indexes(self.client, phys)
         else:
             self._create_physical(phys, dim)
@@ -337,9 +397,10 @@ class BlueGreen:
 
         ``entries`` are the model plan entries (``name``/``dim``/
         ``collection``); N = state.version + 1 (1 without a state file).
-        Existing physicals are reused as-is (crash-resume), the payload
-        indexes are re-PUT (idempotent). A second begin while phase=building
-        raises BlueGreenError - one cycle at a time.
+        Existing physicals are reused as-is (crash-resume) once their vector
+        size is verified against the plan, the payload indexes are re-PUT
+        (idempotent). A second begin while phase=building raises
+        BlueGreenError - one cycle at a time.
         """
         state = BgState.load(self.bg_path)
         if state is not None and state.phase == "building":
@@ -351,14 +412,19 @@ class BlueGreen:
         for entry in entries:
             collection = entry["collection"]
             phys = physical_name(collection, n)
+            dim = entry.get("dim")
+            if not isinstance(dim, int) or dim <= 0:
+                raise BlueGreenError(
+                    f"plan entry '{collection}': missing dim, cannot "
+                    f"create {phys}")
             if not self.client.collection_exists(phys):
-                dim = entry.get("dim")
-                if not isinstance(dim, int) or dim <= 0:
-                    raise BlueGreenError(
-                        f"plan entry '{collection}': missing dim, cannot "
-                        f"create {phys}")
                 self._create_physical(phys, dim)
             else:
+                # reused as-is (crash-resume): a physical left over from an
+                # interrupted cycle must still match the plan, or Qdrant
+                # would silently decline its writes
+                self.check_dim(phys, dim,
+                               " reused from an interrupted cycle")
                 _ensure_indexes(self.client, phys)
             building[collection] = phys
         state.phase = "building"

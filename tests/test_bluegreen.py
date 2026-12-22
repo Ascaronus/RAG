@@ -339,13 +339,62 @@ def test_alias_error_contract_propagates():
 
 def test_ensure_entry_alias_exists_returns_target(tmp_path):
     client = FakeQdrant(collections=["code__v1"],
+                        vectors={"size": 384, "distance": "Cosine"},
                         aliases=[{"alias_name": "code",
                                   "collection_name": "code__v1"}])
     bg = BlueGreen(client, tmp_path / BG_NAME)
     assert bg.ensure_entry("code", 384) == "code__v1"
-    # nothing was changed: a single alias listing, no writes
-    assert client.calls == [("GET", "/aliases", None)]
+    # nothing was changed: the alias listing plus the size verification,
+    # no writes
+    assert client.calls == [("GET", "/aliases", None),
+                            ("GET", "/collections/code__v1", None)]
     assert not (tmp_path / BG_NAME).exists()
+
+
+def test_ensure_entry_dim_mismatch_raises(tmp_path):
+    # field-observed: a stale collection behind the alias (its plan entry
+    # changed size) survives a restart and silently swallows every write -
+    # Qdrant accepts the upserts (HTTP 200) and declines them asynchronously
+    client = FakeQdrant(collections=["code__v1"],
+                        aliases=[{"alias_name": "code",
+                                  "collection_name": "code__v1"}])
+    bg = BlueGreen(client, tmp_path / BG_NAME)
+    with pytest.raises(BlueGreenError) as ei:
+        bg.ensure_entry("code", 1024)
+    text = str(ei.value)
+    assert "size 4" in text and "requires 1024" in text
+    assert "silently drop" in text
+    # diagnosis only: no state written, nothing mutated on the wire
+    assert not (tmp_path / BG_NAME).exists()
+    assert all(c[0] == "GET" for c in client.calls)
+
+
+def test_ensure_entry_bootstrap_reuse_dim_mismatch_raises(tmp_path):
+    # the interrupted-bootstrap leftover physical must match the plan too
+    client = FakeQdrant(collections=["code__v1"])
+    bg = BlueGreen(client, tmp_path / BG_NAME)
+    with pytest.raises(BlueGreenError, match="vector size"):
+        bg.ensure_entry("code", 384)
+    assert not (tmp_path / BG_NAME).exists()
+
+
+def test_check_dim_missing_collection_raises(tmp_path):
+    # a 404 is a deterministic disagreement, not a transient failure
+    client = FakeQdrant()
+    bg = BlueGreen(client, tmp_path / BG_NAME)
+    with pytest.raises(BlueGreenError, match="does not exist"):
+        bg.check_dim("code__v1", 4)
+
+
+def test_check_dim_unknown_shape_does_not_block(tmp_path):
+    # an unparseable info shape means "cannot verify": never block startup
+    client = FakeQdrant(
+        aliases=[{"alias_name": "code", "collection_name": "code__v1"}],
+        collections=["code__v1"],
+        responses={("GET", "/collections/code__v1"):
+                   {"result": {"config": {"params": {}}}}})
+    bg = BlueGreen(client, tmp_path / BG_NAME)
+    assert bg.ensure_entry("code", 384) == "code__v1"
 
 
 def test_ensure_entry_legacy_raises_with_migrate_command(tmp_path):
@@ -487,7 +536,8 @@ def test_begin_cycle_reuses_existing_collection(tmp_path):
     bg_path = tmp_path / BG_NAME
     BgState(version=1, phase="idle", active={"code": "code__v1"},
             versions=["code__v1"]).save(bg_path)
-    client = FakeQdrant(collections=["code__v1", "code__v2"])
+    client = FakeQdrant(collections=["code__v1", "code__v2"],
+                        vectors={"size": 384, "distance": "Cosine"})
     bg = BlueGreen(client, bg_path)
     bg.begin_cycle([{"name": "m1", "dim": 384, "collection": "code"}])
     assert not any(c[0] == "PUT" and c[1] == "/collections/code__v2"
@@ -514,6 +564,18 @@ def test_begin_cycle_missing_dim_raises(tmp_path):
     bg = BlueGreen(client, bg_path)
     with pytest.raises(BlueGreenError, match="missing dim"):
         bg.begin_cycle([{"name": "m1", "collection": "code"}])
+
+
+def test_begin_cycle_reuse_dim_mismatch_raises(tmp_path):
+    # a leftover build collection whose size no longer matches the plan
+    # would silently decline the cycle's writes: refuse instead
+    bg_path = tmp_path / BG_NAME
+    BgState(version=1, phase="idle", active={"code": "code__v1"},
+            versions=["code__v1"]).save(bg_path)
+    client = FakeQdrant(collections=["code__v2"])
+    bg = BlueGreen(client, bg_path)
+    with pytest.raises(BlueGreenError, match="vector size"):
+        bg.begin_cycle([{"name": "m1", "dim": 384, "collection": "code"}])
 
 
 # --- commit ------------------------------------------------------------------------------
