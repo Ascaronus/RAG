@@ -231,6 +231,26 @@ def test_startup_state_without_alias_exits(startup_env):
     assert "bluegreen.json" in str(ei.value)
 
 
+def test_startup_plan_growth_merges_new_entry(startup_env, capsys):
+    """State from a smaller plan: the new collection bootstraps and merges
+    instead of exiting (adding a model entry must not kill the indexer)."""
+    bluegreen.BgState(version=1, phase="idle",
+                      active={"code": "code__v1"},
+                      versions=["code__v1"]).save(startup_env.bg_path)
+    startup_env.client.collections = ["code__v1"]
+    startup_env.client.aliases = [{"alias_name": "code",
+                                   "collection_name": "code__v1"}]
+    bg = bluegreen.BlueGreen(startup_env.client, startup_env.bg_path, keep=1)
+    entries = _entries() + [{"name": "e5", "model": "m2", "dim": 4,
+                             "default": False, "collection": "code_e5"}]
+    assert indexer_main._bluegreen_startup(entries, bg) is False
+    state = bluegreen.BgState.load(startup_env.bg_path)
+    assert state.active == {"code": "code__v1", "code_e5": "code_e5__v1"}
+    out = capsys.readouterr().out
+    assert "alias code -> code__v1" in out
+    assert "alias code_e5 -> code_e5__v1" in out
+
+
 def test_startup_building_matching_plan_resumes(startup_env):
     """phase=building + matching plan: resume, no wire calls, state untouched."""
     bluegreen.BgState(version=1, phase="building",
