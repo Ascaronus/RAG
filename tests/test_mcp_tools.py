@@ -5,10 +5,11 @@ client session via create_connected_server_and_client_session, no network),
 tool calls through the protocol with a stubbed server._api, request payload
 construction (nested filters, hybrid flag, limit clamping, max_tokens
 passthrough), the RAG_MCP_TOOLS subset/fail-fast policy (module reload with a
-controlled env — the variable is read at import), resource reads
-(rag://status, rag://sources, error propagation) and prompt rendering. API
-error handling (HTTPError / URLError to RuntimeError) included. The network is
-never touched.
+controlled env — the variable is read at import), the document tools
+(get_document/get_related: payload, rendering, the untrusted wrapper),
+resource reads (rag://status, rag://sources, error propagation) and prompt
+rendering. API error handling (HTTPError / URLError to RuntimeError) included.
+The network is never touched.
 """
 import asyncio
 import importlib
@@ -125,7 +126,7 @@ def _capture_payload(monkeypatch, response=None):
 ALL_TOOL_NAMES = {
     "search_code", "list_repos", "search", "search_issues", "search_test_cases",
     "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
-    "get_index_status", "get_source_status",
+    "get_index_status", "get_source_status", "get_document", "get_related",
 }
 
 # The five search tools added by the universal-interface increment.
@@ -830,3 +831,196 @@ def test_explore_repo_prompt_content():
     assert "list_repos" in text
     assert "search(query=" in text
     assert "hybrid=True" in text
+
+
+# ---------------- k) document tools: get_document / get_related -------------------
+
+# Canned /documents response shaped like the real API payload.
+_DOCUMENT = {
+    "found": True,
+    "document": {
+        "source": "git", "repo": "Ascaronus/RAG", "path": "rag/mcp/server.py",
+        "kind": "code", "title": "server.py", "url": "https://example.com/x",
+        "commit": "abc1234", "chunk_count": 12, "tokens": 4210,
+        "text": "full document text", "text_chars": 18, "truncated": False,
+        "meta": {"kb": "default"},
+    },
+}
+
+# Canned /documents/related response with both sections filled.
+_RELATED = {
+    "found": True,
+    "graph": [{"path": "rag/mcp/toolnames.py", "direction": "out"},
+              {"path": "rag/api/main.py", "direction": "in"}],
+    "similar": [{"path": "rag/api/services/search.py", "title": "search.py",
+                 "source": "git", "kind": "code", "url": "https://example.com/s",
+                 "score": 0.812}],
+    "similar_error": None,
+}
+
+
+def test_get_document_builds_payload(monkeypatch):
+    calls = _capture_payload(monkeypatch, {"found": False, "document": None})
+    server.get_document(source="git", path="rag/mcp/server.py",
+                        repo="Ascaronus/RAG")
+    path, payload = calls[0]
+    assert path == "/documents"
+    assert payload == {"source": "git", "path": "rag/mcp/server.py",
+                       "repo": "Ascaronus/RAG"}
+    # without repo the key is absent: the payload stays minimal
+    server.get_document(source="git", path="x")
+    assert calls[1][1] == {"source": "git", "path": "x"}
+
+
+def test_get_document_renders_found(monkeypatch):
+    monkeypatch.setattr(server, "UNTRUSTED_MARK", False)
+    monkeypatch.setattr(server, "_api", lambda path, payload: _DOCUMENT)
+    text = server.get_document(source="git", path="rag/mcp/server.py")
+    assert text.startswith(
+        "### Ascaronus/RAG  rag/mcp/server.py  (git, code, 12 chunks, 4210 tokens)")
+    assert "server.py" in text
+    assert "https://example.com/x" in text
+    assert "full document text" in text
+    assert text.endswith("[context: 4210 tokens]")
+    assert "truncated" not in text
+
+
+def test_get_document_not_found(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "found": False, "document": None})
+    assert server.get_document(source="git", path="nope") == "Document not found"
+
+
+def test_get_document_truncated_footer(monkeypatch):
+    doc = dict(_DOCUMENT["document"], truncated=True, text="cut")
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "found": True, "document": doc})
+    text = server.get_document(source="git", path="rag/mcp/server.py")
+    assert text.endswith("[context: 4210 tokens] (truncated)")
+
+
+def test_get_document_api_error_is_text_not_exception(monkeypatch):
+    def boom(path, payload):
+        raise RuntimeError(
+            "API http://api:8080/documents unavailable: connection refused.")
+
+    monkeypatch.setattr(server, "_api", boom)
+    text = server.get_document(source="git", path="x")
+    assert text.startswith("Document lookup failed:")
+    assert "unavailable" in text
+
+
+def test_get_document_via_protocol(monkeypatch):
+    monkeypatch.setattr(server, "UNTRUSTED_MARK", False)
+    monkeypatch.setattr(server, "_api", lambda path, payload: _DOCUMENT)
+    result = _call_tool("get_document",
+                        {"source": "git", "path": "rag/mcp/server.py"})
+    assert result.isError is False
+    assert "### Ascaronus/RAG" in _result_text(result)
+
+
+def test_get_document_untrusted_wrap(monkeypatch):
+    # the same marking mechanics as the search results: preamble, one
+    # delimited block with metadata, sanitized body
+    monkeypatch.setattr(server, "UNTRUSTED_MARK", True)
+    monkeypatch.setattr(server, "_api", lambda path, payload: _DOCUMENT)
+    text = server.get_document(source="git", path="rag/mcp/server.py")
+    assert text.startswith(server.UNTRUSTED_PREAMBLE)
+    assert ("--- document 1/1 [source=git repo=Ascaronus/RAG "
+            "path=rag/mcp/server.py title=server.py] ---") in text
+    assert "--- end document 1 ---" in text
+    assert "[context: 4210 tokens]" in text
+    # the not-found line is server-generated: never wrapped
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "found": False, "document": None})
+    assert server.get_document(source="git", path="nope") == "Document not found"
+
+
+def test_get_related_builds_payload(monkeypatch):
+    calls = _capture_payload(monkeypatch, {"found": False})
+    server.get_related(source="git", path="rag/mcp/server.py",
+                       repo="Ascaronus/RAG", limit=5)
+    path, payload = calls[0]
+    assert path == "/documents/related"
+    assert payload == {"source": "git", "path": "rag/mcp/server.py",
+                       "repo": "Ascaronus/RAG", "limit": 5}
+    # the default limit rides along; without repo the key is absent
+    server.get_related(source="git", path="x")
+    assert calls[1][1] == {"source": "git", "path": "x", "limit": 8}
+
+
+@pytest.mark.parametrize("limit,expected", [(0, 1), (999, 50), (8, 8)])
+def test_get_related_clamps_limit(monkeypatch, limit, expected):
+    calls = _capture_payload(monkeypatch, {"found": False})
+    server.get_related(source="git", path="x", limit=limit)
+    assert calls[0][1]["limit"] == expected
+
+
+def test_get_related_renders_sections(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _RELATED)
+    text = server.get_related(source="git", path="rag/mcp/server.py")
+    assert "Linked files:" in text
+    assert "rag/mcp/toolnames.py  (out)" in text
+    assert "rag/api/main.py  (in)" in text
+    assert "Similar documents:" in text
+    assert "search.py  [git]  score=0.812  https://example.com/s" in text
+
+
+def test_get_related_empty_sections_are_omitted(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "found": True, "graph": [], "similar": [], "similar_error": None})
+    assert server.get_related(source="git", path="x") == "No related documents."
+
+
+def test_get_related_not_found(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "found": False, "graph": [], "similar": [], "similar_error": None})
+    assert server.get_related(source="git", path="x") == "Document not found"
+
+
+def test_get_related_similar_error_is_a_note(monkeypatch):
+    # the fail-safe of the similar lookup is reported, never hidden
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "found": True, "graph": [], "similar": [],
+        "similar_error": "qdrant 502: boom"})
+    text = server.get_related(source="git", path="x")
+    assert "Similar lookup failed: qdrant 502: boom" in text
+
+
+def test_get_related_api_error_is_text_not_exception(monkeypatch):
+    def boom(path, payload):
+        raise RuntimeError(
+            "API http://api:8080/documents/related unavailable: refused.")
+
+    monkeypatch.setattr(server, "_api", boom)
+    text = server.get_related(source="git", path="x")
+    assert text.startswith("Related lookup failed:")
+    assert "refused" in text
+
+
+@pytest.mark.parametrize("tool_name,title", [
+    ("get_document", "Get full document"),
+    ("get_related", "Get related documents"),
+])
+def test_document_tool_annotations_and_titles(tool_name, title):
+    tools = {tool.name: tool for tool in _list_tools().tools}
+    ann = tools[tool_name].annotations
+    assert ann is not None
+    assert ann.title == title
+    # All four hints must be explicit booleans, not SDK defaults.
+    assert isinstance(ann.readOnlyHint, bool) and ann.readOnlyHint is True
+    assert isinstance(ann.destructiveHint, bool) and ann.destructiveHint is False
+    assert isinstance(ann.idempotentHint, bool) and ann.idempotentHint is True
+    assert isinstance(ann.openWorldHint, bool) and ann.openWorldHint is False
+
+
+def test_document_tool_input_schemas():
+    tools = {tool.name: tool for tool in _list_tools().tools}
+    schema = tools["get_document"].inputSchema
+    assert schema["type"] == "object"
+    assert set(schema["properties"]) == {"source", "path", "repo"}
+    assert set(schema.get("required") or []) == {"source", "path"}
+    schema = tools["get_related"].inputSchema
+    assert schema["type"] == "object"
+    assert set(schema["properties"]) == {"source", "path", "repo", "limit"}
+    assert set(schema.get("required") or []) == {"source", "path"}

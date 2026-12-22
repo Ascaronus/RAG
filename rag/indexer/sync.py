@@ -9,11 +9,21 @@ each step batch.
 Every entry point receives the resolved ``ModelPlan`` (plan item 34: one
 entry per planned collection) and hands it to the write path, the sweeps and
 the history job; the plan is built once at startup (``rag.indexer.main``).
+
+Blue-Green indexing (phase 3, ``RAG_BLUEGREEN``): a ``full: true`` trigger
+runs as a build cycle -- the plan entries are temporarily redirected onto
+fresh ``__vN`` physical collections, the normal full sync fills them, and one
+atomic alias batch commits the whole switch (or ``fail_cycle`` + state restore
+on error). A ``bg_rollback`` trigger switches the aliases back to the previous
+committed versions and restores the indexer state from ``state.prev.json``.
+With the flag off every path below is the historical one, byte-for-byte.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -28,7 +38,7 @@ from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep
 from rag.indexer.settings import DEDUP_ENABLED, MAX_FILE_KB, RAG_REPOS, REPOS_DIR
 from rag.indexer.sources import create_source, source_names
 from rag.indexer.sources.gitops import commit_timestamp, git, sync_repo
-from rag.indexer.state import mark_attempt, mark_result, save_state
+from rag.indexer.state import mark_attempt, mark_result, save_state, state_path
 from rag.indexer.store import (delete_ids, ensure_lex_collection, lex_reconcile,
                                tenant_enabled)
 from rag.kb import kb_for
@@ -667,6 +677,197 @@ def sync_all(plan: "ModelPlan", state: dict):
         print(f"[lex] channel reconciliation failed (dense channel intact): {str(e)[:200]}", flush=True)
 
 
+# --- blue-green build cycles (phase 3) -------------------------------------------------
+#
+# The cycle owns the full-rebuild trigger path: begin (or resume) the cycle,
+# redirect the plan entries onto the fresh physical collections, run the
+# normal full sync, then commit the atomic alias switch -- or drop the builds
+# and restore the pre-build state on error. Every helper here is inert when
+# ``RAG_BLUEGREEN`` is off: the trigger path then keeps the historical shape.
+
+
+def _bg():
+    """The blue-green controller, or None when the feature flag is off.
+
+    Built per call from the process-wide pieces: the shared indexer Qdrant
+    client (``rag.indexer.store.CLIENT``), the state file next to state.json
+    (``bluegreen.default_path()``, same ``RAG_REPOS_DIR``) and the retention
+    (``config.BG_KEEP``). Tests stand the pieces up by monkeypatching the
+    module attributes these read.
+    """
+    from rag import bluegreen, config
+    if not getattr(config, "BLUEGREEN_ENABLED", False):
+        return None
+    from rag.indexer import store
+    return bluegreen.BlueGreen(store.CLIENT, bluegreen.default_path(),
+                               config.BG_KEEP)
+
+
+def _bg_state_prev_path() -> Path:
+    """``state.prev.json`` next to state.json -- the rollback backup.
+
+    Resolved through ``state.state_path()`` (the same mechanism state.json
+    uses, never a hardcoded path). The build cycle writes it before clearing
+    the state and the ``bg_rollback`` action restores from it; blue-green
+    never runs in distributed mode (the indexer startup refuses that
+    combination), so the single-worker ``state.json`` is the only shape.
+    """
+    return state_path().with_name("state.prev.json")
+
+
+def _bg_begin_cycle(plan: "ModelPlan", bg):
+    """Open (or resume) the build cycle; return ``(building_map, resumed)``.
+
+    A ``phase=building`` state whose building map covers exactly the planned
+    collections is an interrupted cycle: it resumes as-is (the partial
+    ``state.json`` is kept, no new backup is taken) instead of raising
+    "cycle already in progress". Any other in-progress state (a different
+    plan) raises ``BlueGreenError`` -- the trigger is acked with the error
+    and the indexer keeps running. A fresh cycle goes through
+    ``begin_cycle`` and re-reads the state file for the building map.
+    """
+    from rag.bluegreen import BgState, BlueGreenError
+
+    planned = {e["collection"] for e in plan.entries}
+    current = BgState.load(bg.bg_path)
+    if current is not None and current.phase == "building":
+        building = current.building or {}
+        if set(building) == planned:
+            print(f"[bluegreen] resuming the interrupted build cycle "
+                  f"(version {current.version + 1}): the partial state.json is "
+                  "kept, unchanged files are skipped", flush=True)
+            return building, True
+        raise BlueGreenError(
+            f"a build cycle is in progress with a different plan: built="
+            f"{sorted(building)} planned={sorted(planned)}")
+    bg.begin_cycle(plan.entries)
+    state = BgState.load(bg.bg_path)
+    return (state.building or {}) if state else {}, False
+
+
+def _bg_backup_state():
+    """``state.prev.json`` = a copy of the current state.json (``{}`` when absent).
+
+    Taken right before the state is cleared, so a failed cycle (or an
+    explicit ``bg_rollback``) can put the incremental memory back. The copy
+    preserves the file metadata; a missing state.json means nothing was ever
+    recorded, and the backup is the empty state.
+    """
+    prev = _bg_state_prev_path()
+    sp = state_path()
+    if sp.exists():
+        shutil.copy2(sp, prev)
+    else:
+        prev.write_text("{}", encoding="utf-8")
+
+
+def _bg_redirect_entries(plan: "ModelPlan", building: dict) -> list:
+    """Point the plan entries at the physical build collections; return the restore pairs.
+
+    The write path reads ``entry["collection"]`` per call, so during the
+    cycle every dense write lands in the ``__vN`` collections instead of the
+    live ones (the aliases keep routing reads -- and everything outside the
+    cycle -- to the committed versions). The returned ``[(entry, name)]``
+    pairs restore the original names in the caller's ``finally``: the plan
+    must never keep physical names outside a cycle.
+    """
+    from rag.bluegreen import BlueGreenError
+
+    originals = []
+    for entry in plan.entries:
+        name = entry["collection"]
+        phys = building.get(name)
+        if not phys:
+            raise BlueGreenError(
+                f"collection '{name}' was not built (begin_cycle did not cover it)")
+        originals.append((entry, name))
+        entry["collection"] = phys
+    return originals
+
+
+def _bg_restore_state(state: dict):
+    """state.json <- state.prev.json, and the live dict reloaded in place.
+
+    Both halves matter: the file restore is what the API freshness view and a
+    restart see, the in-place reload is what this process keeps using -- the
+    indexer holds the state in memory across cycles, so a disk-only restore
+    would be overwritten by the next ``save_state``. The JSON is parsed
+    BEFORE the file is copied: a corrupt backup must not clobber the state
+    file (the error propagates to the trigger's ack).
+    """
+    prev = _bg_state_prev_path()
+    data = json.loads(prev.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{prev.name} does not contain a state object")
+    shutil.copy2(prev, state_path())
+    state.clear()
+    state.update(data)
+
+
+def _bg_rollback(trigger, state: dict):
+    """Process a ``bg_rollback`` trigger: aliases back + state restored.
+
+    Requirements (all checked before anything is touched): a blue-green
+    state file, a recorded ``previous`` mapping and the ``state.prev.json``
+    backup the last build cycle made. The switch is ``BlueGreen.rollback``
+    (one atomic batch back to the previous committed versions); the indexer
+    state is restored from the backup (file + live dict). Sync is NOT run --
+    the command is complete after the rollback. Anything missing is an ack
+    error "no rollback available" plus a warning in the log.
+    """
+    from rag import bluegreen, config, control
+    from rag.bluegreen import BgState
+    from rag.indexer import store
+
+    bg = bluegreen.BlueGreen(store.CLIENT, bluegreen.default_path(),
+                             config.BG_KEEP)
+    current = BgState.load(bg.bg_path)
+    prev_file = _bg_state_prev_path()
+    reason = None
+    if current is None or not current.previous:
+        reason = "no previous committed version recorded"
+    elif current.phase == "building":
+        reason = "a build cycle is in progress"
+    elif not prev_file.exists():
+        reason = "the state.prev.json backup is missing"
+    if reason:
+        print(f"[bluegreen] warning: rollback refused ({reason})", flush=True)
+        control.write_ack(trigger, "error", f"no rollback available ({reason})")
+        return
+    info = bg.rollback()
+    _bg_restore_state(state)
+    print(f"[bluegreen] rollback done: active={info['active']} "
+          f"previous={info['previous']}", flush=True)
+    control.write_ack(trigger, "ok",
+                      f"blue-green rollback done (version {info['version']}): "
+                      f"aliases switched back, indexer state restored")
+
+
+def _bg_abort(bg, building: dict, state: dict, resumed: bool, backed_up: bool):
+    """Abort an open build cycle after an error: drop the builds, restore state.
+
+    The aliases are NOT touched (``fail_cycle`` keeps them on the committed
+    versions, so search keeps answering). The state restore runs only when
+    the cycle's starting point is known: a fresh cycle backed up its own
+    state (``backed_up``), a resume relies on the backup the original cycle
+    took (``resumed``); otherwise a stale ``state.prev.json`` from an older
+    cycle must not clobber the current state. Failures here are warnings:
+    the trigger is acked with the original error either way.
+    """
+    try:
+        from rag.bluegreen import BgState
+        st = BgState.load(bg.bg_path)
+        if st is not None and st.phase == "building":
+            bg.fail_cycle(building)
+    except Exception as e:
+        print(f"[bluegreen] warning: fail_cycle failed: {e}", flush=True)
+    if backed_up or resumed:
+        try:
+            _bg_restore_state(state)
+        except Exception as e:
+            print(f"[bluegreen] warning: state restore failed: {e}", flush=True)
+
+
 def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
     """Process one pending sync command from the control volume, if any.
 
@@ -675,6 +876,17 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
     first, so everything is re-embedded; a plain trigger reuses the state
     and only re-checks what changed. The trigger file is removed after
     processing so the next cycle does not see it again.
+
+    Blue-Green (phase 3): ``action`` defaults to ``"sync"`` (older writers
+    never carried the field). ``action="bg_rollback"`` switches the aliases
+    back to the previous committed versions and restores the state from
+    ``state.prev.json`` without running any sync. A ``full`` trigger with
+    ``RAG_BLUEGREEN`` on runs as a build cycle (see the ``_bg_*`` helpers):
+    the plan entries are redirected onto the fresh physical collections for
+    the sync and restored in ``finally``, the commit is one atomic alias
+    batch, and a failure drops the builds and restores the pre-build state.
+    A pause mid-build leaves the cycle open (``phase=building``) and is acked
+    ``partial``: a new full trigger resumes it from the partial state.
 
     Returns True when a scope=all command was fully processed — the caller
     may then skip its own repository/source loop for this cycle.
@@ -687,9 +899,15 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
     scope = trigger.get("scope", "all")
     source = trigger.get("source")
     full = bool(trigger.get("full"))
+    action = trigger.get("action", "sync")
     print(f"[control] sync command {trigger.get('command_id')} (scope={scope}, "
-          f"source={source}, full={full})", flush=True)
+          f"source={source}, full={full}, action={action})", flush=True)
     try:
+        if action == "bg_rollback":
+            # a rollback is a complete command on its own: the aliases switch
+            # back and the state is restored, no sync runs for it
+            _bg_rollback(trigger, state)
+            return True
         if scope == "source" and source:
             if ":" in source:
                 name, slug = source.split(":", 1)
@@ -730,18 +948,63 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
             else:
                 control.write_ack(trigger, "ok")
             return False
-        if full:
-            # full reindex: drop the recorded state so every file is re-embedded
+        bg = _bg() if full else None
+        building: dict = {}
+        originals: list = []
+        bg_open = False        # the cycle was begun/resumed by THIS call
+        bg_backed_up = False   # a fresh backup of this cycle exists
+        resumed = False
+        if bg is not None:
+            building, resumed = _bg_begin_cycle(plan, bg)
+            bg_open = True
+            if resumed:
+                # interrupted cycle: the partial state.json IS the resume
+                # point -- no new backup and no clear (skip-unchanged makes
+                # the repeat cheap)
+                print("[bluegreen] resume: keeping the partial state.json "
+                      "(already-indexed files are skipped)", flush=True)
+            else:
+                _bg_backup_state()
+                bg_backed_up = True
+                # full reindex: drop the recorded state so every file is re-embedded
+                state.clear()
+                save_state(state)
+            originals = _bg_redirect_entries(plan, building)
+        elif full:
+            # full reindex (blue-green off): drop the recorded state so every
+            # file is re-embedded -- the historical path, byte-for-byte
             state.clear()
             save_state(state)
-        for slug in RAG_REPOS:
-            sync_repo_index(plan, state, slug)
-            if settings.HISTORY_ENABLED:
-                try:
-                    history.sync_repo_history(plan, state, slug)
-                except Exception as e:
-                    _journal_error("history_sync", e, source=slug)
-        sync_external(plan, state)
+        try:
+            for slug in RAG_REPOS:
+                sync_repo_index(plan, state, slug)
+                if settings.HISTORY_ENABLED:
+                    try:
+                        history.sync_repo_history(plan, state, slug)
+                    except Exception as e:
+                        _journal_error("history_sync", e, source=slug)
+            sync_external(plan, state)
+        finally:
+            # the plan must never keep physical names outside the cycle:
+            # after the restore the aliases route writes again
+            for entry, name in originals:
+                entry["collection"] = name
+        if bg is not None:
+            if control.is_paused():
+                # paused mid-build: the cycle stays open (phase=building) and
+                # resumes from the partial state on the next full trigger --
+                # no commit and no fail; the aliases still point at the
+                # committed versions, so search is unaffected
+                control.write_ack(trigger, "partial",
+                                  "paused mid-command; issue a new trigger after resume")
+                return True
+            bg.commit(plan.entries)
+            from rag.bluegreen import BgState
+            committed = BgState.load(bg.bg_path)
+            control.write_ack(trigger, "ok",
+                              f"blue-green cycle v{committed.version if committed else '?'} "
+                              "committed")
+            return True
         if control.is_paused():
             control.write_ack(trigger, "partial",
                               "paused mid-command; issue a new trigger after resume")
@@ -749,6 +1012,11 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
             control.write_ack(trigger, "ok")
         return True
     except Exception as e:
+        if bg is not None and bg_open:
+            # the cycle did not complete: drop the build collections and put
+            # the pre-build state back; the aliases stay on the committed
+            # versions, so search never saw the failure
+            _bg_abort(bg, building, state, resumed, bg_backed_up)
         _journal_error("control_sync", e)
         control.write_ack(trigger, "error", str(e))
         return False

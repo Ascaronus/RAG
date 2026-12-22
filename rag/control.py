@@ -11,10 +11,13 @@ Files:
   stops mid-cycle at a safe point (a saved batch boundary), so progress is
   kept and search keeps working over the existing index;
 - ``trigger.json``    — a sync command: {"command_id", "scope": "all"|"source",
-  "source": null|"owner/repo"|"name:slug", "full": bool, ...}. ``full``
-  distinguishes a full rebuild (state entry reset, everything re-embedded)
-  from a change check. The indexer acks by command_id, so a repeated click
-  with the same id is never executed twice;
+  "source": null|"owner/repo"|"name:slug", "full": bool, "action": "sync"
+  |"bg_rollback", ...}. ``full`` distinguishes a full rebuild (state entry
+  reset, everything re-embedded) from a change check; ``action`` (additive,
+  defaults to ``"sync"`` for older writers) selects ``"bg_rollback"`` -- the
+  blue-green alias switch back plus the state restore, no sync. The indexer
+  acks by command_id, so a repeated click with the same id is never executed
+  twice;
 - ``ack.json``        — {"command_id", "result", "message", "finished_at"}:
   the result of the last processed command (the panel shows progress+result);
 - ``rerank.json``     — {"mode": "none"|"blend"|"ce", ...}: the requested
@@ -115,23 +118,36 @@ def clear_trigger():
 
 
 def issue_trigger(scope: str = "all", source: str | None = None, full: bool = False,
-                  requested_by: str = "", command_id: str = "") -> dict:
-    """The panel-side command writer. Scope: "all" or "source" (+ source key)."""
+                  requested_by: str = "", command_id: str = "",
+                  action: str = "sync") -> dict:
+    """The panel-side command writer. Scope: "all" or "source" (+ source key).
+
+    ``action`` (additive, default ``"sync"``) selects what the indexer runs
+    for the command: ``"sync"`` is the historical behaviour (older trigger
+    files never carried the field and readers default it), ``"bg_rollback"``
+    switches the blue-green aliases back to the previous committed versions
+    and restores the indexer state -- no sync runs for it. An unknown action
+    is a ``ValueError`` (the same fail-fast shape as the scope check).
+    """
     if scope not in ("all", "source"):
         raise ValueError(f"scope must be all|source, got {scope!r}")
     if scope == "source" and not source:
         raise ValueError("scope=source requires a source key")
+    if action not in ("sync", "bg_rollback"):
+        raise ValueError(f"action must be sync|bg_rollback, got {action!r}")
     data = {
         "command_id": command_id or new_command_id(),
         "scope": scope,
         "source": source,
         "full": bool(full),
+        "action": action,
         "requested_at": utc_now(),
         "requested_by": requested_by,
     }
     _write_json("trigger.json", data)
     audit({"component": "control", "operation": "sync",
-           "params": {"scope": scope, "source": source, "full": bool(full)},
+           "params": {"scope": scope, "source": source, "full": bool(full),
+                      "action": action},
            "initiator": requested_by, "command_id": data["command_id"]})
     return data
 

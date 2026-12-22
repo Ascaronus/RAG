@@ -35,7 +35,7 @@ flowchart LR
 | Файл | Пишет | Читает | Содержание |
 |---|---|---|---|
 | `pause.json` | web | indexer | `{"paused": bool, "requested_at", "requested_by", "command_id"}` |
-| `trigger.json` | web | indexer | `{"command_id", "scope": "all"\|"source", "source": null\|"owner/repo"\|"name:slug", "full": bool, "requested_at", "requested_by"}` |
+| `trigger.json` | web | indexer | `{"command_id", "scope": "all"\|"source", "source": null\|"owner/repo"\|"name:slug", "full": bool, "action": "sync"\|"bg_rollback", "requested_at", "requested_by"}` (`action` — аддитивное поле, по умолчанию `"sync"`; см. ниже) |
 | `ack.json` | indexer | web | `{"command_id", "result", "message", "finished_at"}` — результат последней обработанной команды |
 | `rerank.json` | web | api | `{"mode": "none"\|"blend"\|"ce", "requested_at", "requested_by", "command_id"}` |
 | `resources.json` | web | web | сохранённые лимиты CPU/RAM: `{"services": {"<имя>": {"cpus", "memory_mb", "updated_at", "by"}}}` |
@@ -141,7 +141,17 @@ paused-циклы независимо от окна (см. [`rag/indexer/main.p
 (роль `manage`). Поля проверяются (`scope=source` требует ключ источника;
 иначе `400`). `full: true` — полная переиндексация: запись state источника
 сбрасывается, все файлы переэмбеддируются заново; обычный trigger переиспользует
-state и перепроверяет только изменения. Ответ панели содержит `command_id`;
+state и перепроверяет только изменения. При включённой blue-green-схеме
+(`RAG_BLUEGREEN=1`) полный trigger выполняется как цикл сборки: индекс
+строится в новую физическую версию и переключается одним атомарным
+батчем, поиск не останавливается (см. [INDEXING.md](INDEXING.md),
+«Blue-Green индексация»). Файл `trigger.json` несёт поле `action`
+(`"sync"` по умолчанию или `"bg_rollback"`; читатели без этого поля
+получают дефолт): команда `"bg_rollback"` откатывает алиасы blue-green
+на предыдущую закоммиченную версию и восстанавливает состояние
+индексатора из резервной копии, синхронизацию не запуская; выдаётся
+записью `trigger.json` (панельный писатель —
+`control.issue_trigger(action=...)`). Ответ панели содержит `command_id`;
 результат — в `ack.json` и `GET /control/state`.
 
 ### Переключение реранкера

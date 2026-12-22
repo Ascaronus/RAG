@@ -84,6 +84,54 @@ class Qdrant:
             detail = e.read().decode(errors="replace")[:2000]
             raise QdrantError(method, path, e.code, detail) from None
 
+    # --- collection aliases (blue-green indexing) ---------------------------------
+    # Collection and alias names share one namespace in Qdrant: an alias with
+    # the name of an existing collection cannot be created. The blue-green
+    # controller (rag/bluegreen.py) routes every configured collection name
+    # through an alias and flips aliases atomically with a single batch.
+
+    def list_aliases(self) -> list[dict]:
+        """``GET /aliases``: every alias as ``{"alias_name", "collection_name"}``.
+
+        The way to tell an alias from a physical collection: a name absent
+        from this list is a collection (or nothing at all).
+        """
+        resp = self.request("/aliases", "GET")
+        result = resp.get("result")
+        return result if isinstance(result, list) else []
+
+    def resolve_alias(self, alias: str) -> str | None:
+        """The collection an alias points at; None when the alias does not exist."""
+        for entry in self.list_aliases():
+            if isinstance(entry, dict) and entry.get("alias_name") == alias:
+                target = entry.get("collection_name")
+                return target if isinstance(target, str) else None
+        return None
+
+    def create_alias(self, collection: str, alias: str) -> dict:
+        """``POST /collections/aliases`` with a single ``create_alias`` action."""
+        return self.request(
+            "/collections/aliases", "POST",
+            {"actions": [{"create_alias": {"collection_name": collection,
+                                           "alias_name": alias}}]})
+
+    def delete_alias(self, alias: str) -> dict:
+        """``POST /collections/aliases`` with a single ``delete_alias`` action."""
+        return self.request(
+            "/collections/aliases", "POST",
+            {"actions": [{"delete_alias": {"alias_name": alias}}]})
+
+    def switch_aliases(self, actions: list[dict]) -> dict:
+        """One ``POST /collections/aliases`` batch - the atomic alias switch.
+
+        Qdrant performs multiple alias actions atomically ("no concurrent
+        requests will be affected"), so one request carrying a
+        ``[delete_alias, create_alias]`` pair per collection flips the whole
+        alias set without a visible intermediate state; the caller builds the
+        actions (see ``rag.bluegreen.BlueGreen.commit``/``rollback``).
+        """
+        return self.request("/collections/aliases", "POST", {"actions": actions})
+
     # --- snapshots and recovery (TB-64 backup/restore) ---------------------------
 
     def _call(self, path: str, method: str = "GET", body: dict | None = None) -> dict:

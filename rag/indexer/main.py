@@ -40,6 +40,14 @@ tenant isolation on (per-kb routing and the per-model fan-out are separate
 plans) and a multi-entry plan with the single-model ``openai`` embedding
 backend (``RAG_EMBED_API_MODEL`` serves exactly one model).
 
+Blue-Green indexing (phase 3, ``RAG_BLUEGREEN``): the configured collection
+names become Qdrant aliases and a full rebuild switches them atomically onto
+freshly built physical collections (``rag/bluegreen.py``). Startup enforces
+the compatibility gates (tenant isolation and distributed indexing are
+refused, the sqlite backend falls back with a warning) and then bootstraps,
+resumes or resets the alias state before the first cycle -- see
+``_bluegreen_controller`` / ``_bluegreen_startup``.
+
 Tenant isolation (epic TB-64, ADR-0001): with ``RAG_TENANT_ISOLATION`` on,
 startup also guarantees every planned kb its dense/lex collection pair and
 prints the kb -> collections map (the multi-model plan pattern); with the
@@ -61,7 +69,7 @@ import sys
 import time
 from datetime import datetime
 
-from rag import control, events, notify, plugins
+from rag import bluegreen, config, control, events, notify, plugins
 from rag.indexer import models as embed_models
 from rag.indexer import schedule
 from rag.indexer.settings import DISTRIBUTED_ENABLED, RAG_REPOS, WORKER_ID
@@ -74,6 +82,101 @@ from rag.providers import get_embedding_provider
 # while window-paused the loop wakes this often: the heartbeat (the liveness
 # signal) must not go stale during a sleep that can last hours
 _WINDOW_WAKE_CHUNK_SEC = 60
+
+
+def _bluegreen_controller():
+    """The blue-green controller for startup, or None when the mode is off.
+
+    Compatibility gates (phase 3 contract), evaluated in this order:
+
+    - ``RAG_TENANT_ISOLATION`` on: refuse -- the alias scheme covers the
+      shared plan collections, not per-kb pairs (fail fast);
+    - ``RAG_DISTRIBUTED`` on: refuse -- the build cycle owns the whole
+      indexer process, claim-workers cannot share it (fail fast);
+    - a non-qdrant vector backend: no aliases exist there, so warn and fall
+      back to the old behaviour (weak hardware keeps running).
+
+    The flag and the backend are read live (module attributes) so tests can
+    flip them; the controller itself is built per call from the shared
+    indexer client, the state file next to state.json and ``RAG_BG_KEEP``.
+    """
+    if not getattr(config, "BLUEGREEN_ENABLED", False):
+        return None
+    if tenant_enabled():
+        sys.exit("RAG_BLUEGREEN: tenant isolation (RAG_TENANT_ISOLATION) is not "
+                 "compatible with blue-green indexing -- the alias scheme covers "
+                 "the shared plan collections, not per-kb pairs; turn "
+                 "RAG_TENANT_ISOLATION off")
+    if DISTRIBUTED_ENABLED:
+        sys.exit("RAG_BLUEGREEN: distributed indexing (RAG_DISTRIBUTED) is not "
+                 "compatible with blue-green indexing -- one build cycle owns "
+                 "the whole indexer process; turn RAG_DISTRIBUTED off")
+    from rag.indexer import store as indexer_store
+    if indexer_store.VECTOR_BACKEND not in ("", "qdrant"):
+        print(f"[bluegreen] warning: the {indexer_store.VECTOR_BACKEND!r} vector "
+              "backend has no aliases; blue-green indexing is DISABLED "
+              "(old behaviour applies)", flush=True)
+        return None
+    return bluegreen.BlueGreen(indexer_store.CLIENT,
+                               bluegreen.default_path(), config.BG_KEEP)
+
+
+def _bluegreen_startup(entries, bg):
+    """Blue-Green state at startup: resume, reset or bootstrap. True = resume.
+
+    - ``phase=building``: the plan must match the recorded building map (the
+      collection names are compared). A match auto-resumes the interrupted
+      cycle: state.json is partial, the next full reindex trigger continues
+      it (skip-unchanged makes the repeat cheap) and the commit follows the
+      successful sync. A mismatch refuses to start -- the built collections
+      belong to a plan that no longer exists; the operator rolls back or
+      removes the state file and rebuilds.
+    - ``phase=failed``: warn and reset to idle. The aliases already point at
+      committed versions and ``fail_cycle`` dropped the build collections;
+      orphans (if the drop failed) are left alone with a warning.
+    - idle / no state file: bootstrap every plan entry through
+      ``ensure_entry`` (a legacy physical collection fails fast carrying the
+      migrate command; a state/cluster disagreement exits the same way).
+
+    Runs inside the startup retry loop, so a transient Qdrant failure during
+    the bootstrap is retried; the ``sys.exit`` paths are deterministic and
+    are not (SystemExit is not an ``Exception``).
+    """
+    from rag.bluegreen import BgState, BlueGreenError
+
+    planned = {e["collection"] for e in entries}
+    state = BgState.load(bg.bg_path)
+    if state is not None and state.phase == "building":
+        building = state.building or {}
+        if set(building) == planned:
+            print(f"[bluegreen] interrupted build cycle detected "
+                  f"(phase=building, version {state.version + 1}): resuming -- "
+                  "state.json is partial; a pending full reindex trigger "
+                  "continues it, otherwise issue a new one", flush=True)
+            return True
+        sys.exit(
+            "RAG_BLUEGREEN: a build cycle is in progress (phase=building) but "
+            "the model plan changed since it started: built="
+            f"{sorted(building)} planned={sorted(planned)}. Roll back with a "
+            "control trigger (action=bg_rollback), or remove bluegreen.json "
+            "and run a full reindex (full: true)")
+    if state is not None and state.phase == "failed":
+        print("[bluegreen] warning: the previous build cycle failed; resetting "
+              "phase to idle (aliases point at the committed versions; build "
+              "collections were dropped by the failure handler, any orphans "
+              "are not touched)", flush=True)
+        state.phase = "idle"
+        state.building = None
+        state.save(bg.bg_path)
+    try:
+        for entry in entries:
+            target = bg.ensure_entry(entry["collection"], entry["dim"])
+            print(f"[bluegreen] alias {entry['collection']} -> {target}",
+                  flush=True)
+    except BlueGreenError as e:
+        # LegacyCollectionError (a subclass) carries the migrate command
+        sys.exit(str(e))
+    return False
 
 
 def _write_heartbeat(info: dict):
@@ -159,15 +262,26 @@ def main():
                      "(RAG_EMBED_API_MODEL)")
     default = next(e for e in entries if e["default"])
     plan = ", ".join(f"{e['name']}->{e['collection']}" for e in entries)
+    # blue-green gates (phase 3): refuse incompatible combinations before any
+    # collection work; None when the mode is off (or the backend has no aliases)
+    bg = _bluegreen_controller()
     print(f"indexer start: repos={RAG_REPOS} model={default['model']} "
           f"models=[{plan}] sources={source_names()}", flush=True)
     for _ in range(60):
         try:
-            # every planned collection exists before the first cycle (item 34):
-            # with the default single-model config this is exactly the old
-            # ensure_collection() call
-            for e in entries:
-                ensure_collection(e["collection"], e["dim"])
+            if bg is not None:
+                # blue-green mode: the alias bootstrap (or the resume/reset
+                # decision) replaces the ensure_collection loop below --
+                # ensure_entry already creates/verifies the physical collection
+                # behind every plan alias; the lexical mirror is ensured per
+                # cycle by sync_all exactly as before
+                _bluegreen_startup(entries, bg)
+            else:
+                # every planned collection exists before the first cycle (item 34):
+                # with the default single-model config this is exactly the old
+                # ensure_collection() call
+                for e in entries:
+                    ensure_collection(e["collection"], e["dim"])
             # tenant isolation (ADR-0001): every planned kb pair (dense + lex
             # mirror) exists before the first cycle; the kb -> collections map
             # is printed inside. No-op when the feature is off.
