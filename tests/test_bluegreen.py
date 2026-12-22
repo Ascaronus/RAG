@@ -40,8 +40,9 @@ class FakeQdrant(Qdrant):
 
     Dynamic routes serve the configured state: ``aliases`` (the GET /aliases
     list), ``collections`` (the existing collection names) and ``points``
-    (per-collection point lists; scroll paginates with an exclusive offset,
-    the documented next_page_offset recipe). ``responses``/``errors`` map
+    (per-collection point lists; scroll mimics the real server: an INCLUSIVE
+    offset and a next_page_offset that is null only on the last page).
+    ``responses``/``errors`` map
     ``(method, path_prefix)`` to a canned answer / exception and take
     precedence - the test_store.py FakeTransport pattern.
 
@@ -61,6 +62,7 @@ class FakeQdrant(Qdrant):
         self.vectors = vectors or {"size": 4, "distance": "Cosine"}
         self.responses = responses or {}
         self.errors = errors or {}
+        self.scroll_calls = 0  # runaway guard: a pagination bug must fail fast
 
     def request(self, path, method="GET", body=None):
         self.calls.append((method, path, body))
@@ -128,11 +130,20 @@ class FakeQdrant(Qdrant):
         pts = sorted(self.points.get(name, []), key=lambda p: str(p["id"]))
         offset = (body or {}).get("offset")
         if offset is not None:
-            # exclusive: the documented next_page_offset recipe feeds back the
-            # last point id, the server continues AFTER it
-            pts = [p for p in pts if str(p["id"]) > str(offset)]
+            # INCLUSIVE, like the real server (observed on Qdrant 1.16): a
+            # page requested with offset=X may contain X again
+            pts = [p for p in pts if str(p["id"]) >= str(offset)]
         limit = (body or {}).get("limit", 10)
-        return {"result": {"points": pts[:limit], "next_page_offset": None}}
+        page = pts[:limit]
+        rest = pts[limit:]
+        self.scroll_calls += 1
+        if self.scroll_calls > 500:
+            raise AssertionError("scroll pagination did not terminate")
+        # the documented stop signal: null only on the last page; at the end
+        # of a collection the server re-returns the last point (never an
+        # empty page), so callers must not wait for empty pages
+        next_offset = str(rest[0]["id"]) if rest else None
+        return {"result": {"points": page, "next_page_offset": next_offset}}
 
     def _upsert(self, name, body):
         pts = self.points.setdefault(name, [])
@@ -670,15 +681,16 @@ def test_migrate_full_run_copies_and_switches(cli_env, capsys, monkeypatch):
     # target created with the source vectors config
     assert ("PUT", "/collections/code__v1",
             {"vectors": {"size": 4, "distance": "Cosine"}}) in client.calls
-    # scroll pagination: offset = the id of the last point received
+    # scroll pagination: offset = the server's next_page_offset; the null
+    # offset on the last page stops the loop (the tail never yields an
+    # empty page on the real server)
     scrolls = [c for c in client.calls
                if c[1] == "/collections/code/points/scroll"]
-    assert len(scrolls) == 4  # 2 + 2 + 1 + the empty page that stops the loop
+    assert len(scrolls) == 3  # 2 + 2 + 1, stopped by the null next offset
     assert scrolls[0][2] == {"limit": 2, "with_payload": True,
                              "with_vector": True}
-    assert scrolls[1][2]["offset"] == pts[1]["id"]
-    assert scrolls[2][2]["offset"] == pts[3]["id"]
-    assert scrolls[3][2]["offset"] == pts[4]["id"]
+    assert scrolls[1][2]["offset"] == pts[2]["id"]
+    assert scrolls[2][2]["offset"] == pts[4]["id"]
     # batched upserts into the target
     upserts = [c for c in client.calls
                if c[1] == "/collections/code__v1/points"]
@@ -743,6 +755,38 @@ def test_migrate_malformed_scroll_exits_1_without_json(cli_env, capsys, monkeypa
     assert not (cli_env / BG_NAME).exists()
     assert "code" in client.collections
     assert not client.aliases
+
+
+def test_migrate_repeated_offset_aborts(cli_env, capsys, monkeypatch):
+    # regression (found on a real stand): the old pagination fed back the
+    # last point id as the offset; the server's offset is inclusive and its
+    # tail re-returns the last point, so the copy loop never ended. The
+    # current code follows next_page_offset plus a no-progress guard: a
+    # server that repeats an offset must abort, not spin forever.
+    stuck_id = "00000000-0000-0000-0000-000000000001"
+    stuck = {"result": {"points": [{"id": stuck_id}],
+                        "next_page_offset": stuck_id}}
+    client = FakeQdrant(
+        collections=["code"], points={"code": _pts(3)},
+        responses={("POST", "/collections/code/points/scroll"): stuck})
+    monkeypatch.setattr(bluegreen, "Qdrant", lambda url, key="": client)
+    assert bluegreen.main(["migrate", "--yes"]) == 1
+    assert "same offset" in capsys.readouterr().err
+    assert not (cli_env / BG_NAME).exists()
+    assert "code" in client.collections  # the source survived
+
+
+def test_migrate_missing_next_offset_exits_1(cli_env, capsys, monkeypatch):
+    # a page with points but no next_page_offset cannot be paginated; the
+    # copy aborts before any further wire step and leaves no state behind
+    client = FakeQdrant(
+        collections=["code"], points={"code": _pts(3)},
+        responses={("POST", "/collections/code/points/scroll"):
+                   {"result": {"points": [{"id": "x"}]}}})
+    monkeypatch.setattr(bluegreen, "Qdrant", lambda url, key="": client)
+    assert bluegreen.main(["migrate", "--yes"]) == 1
+    assert "next_page_offset" in capsys.readouterr().err
+    assert not (cli_env / BG_NAME).exists()
 
 
 def test_migrate_error_before_state_write_leaves_no_json(cli_env, capsys,

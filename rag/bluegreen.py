@@ -507,8 +507,10 @@ def _migrate(client: Qdrant, collection: str, batch_size: int,
     4. create the target ``__v1`` unless it exists (resume: an existing
        target is reused, the copy upserts over it by point id);
     5. payload indexes on the target (idempotent);
-    6. copy: scroll pages (offset = the id of the last point received) into
-       batched upserts; search keeps answering from the source throughout;
+    6. copy: scroll pages following the server's next_page_offset (the
+       offset is inclusive and the tail re-returns the last point, so the
+       null next offset is the only reliable stop signal) into batched
+       upserts; search keeps answering from the source throughout;
     7. delete the source, then create the alias - names share one namespace,
        so the gap between the two is unavoidable but sub-second;
     8. write bluegreen.json LAST: a failure in any earlier step never touches
@@ -561,9 +563,17 @@ def _migrate(client: Qdrant, collection: str, batch_size: int,
     #    one may already have them)
     _ensure_indexes(client, target)
     # 3. copy: scroll pages -> batched upserts (ids are stable UUIDs, so a
-    #    re-run upserts the same points instead of duplicating them)
+    #    re-run upserts the same points instead of duplicating them).
+    #    Pagination follows the server's next_page_offset, never the last
+    #    point id: the Qdrant scroll offset is INCLUSIVE (a page requested
+    #    with offset=X may contain X again) and at the end of a collection
+    #    the server re-returns the last point with a null next_page_offset
+    #    instead of an empty page - so the null offset is the only reliable
+    #    stop signal. The no-progress guard is the second belt: a server
+    #    repeating an offset must abort, not spin forever.
     copied = 0
     offset = None
+    previous = None
     batches = 0
     while True:
         body = {"limit": batch_size, "with_payload": True, "with_vector": True}
@@ -578,19 +588,25 @@ def _migrate(client: Qdrant, collection: str, batch_size: int,
                 f"malformed scroll response for '{collection}': no points list")
         if not points:
             break
+        if "next_page_offset" not in result:
+            raise BlueGreenError(
+                f"malformed scroll response for '{collection}': no "
+                "next_page_offset; cannot paginate safely")
         client.request(f"/collections/{target}/points", "PUT",
                        {"points": points})
         copied += len(points)
-        last = points[-1]
-        offset = last.get("id") if isinstance(last, dict) else None
-        if offset is None:
-            raise BlueGreenError(
-                f"scroll response for '{collection}' carries a point without "
-                "an id; cannot paginate")
         batches += 1
         if batches % _MIGRATE_PROGRESS_EVERY == 0:
             print(f"[bluegreen] copied {copied} point(s) so far ...",
                   file=sys.stderr, flush=True)
+        offset = result["next_page_offset"]
+        if offset is None:
+            break  # the server says this was the last page
+        if offset == previous:
+            raise BlueGreenError(
+                f"scroll for '{collection}' returned the same offset "
+                f"({offset!r}) twice; refusing to loop forever")
+        previous = offset
     # 4. delete the source, then take the name over with the alias
     #    (one namespace: the alias cannot exist while the collection does)
     client.delete_collection(collection)
