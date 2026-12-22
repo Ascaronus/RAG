@@ -35,6 +35,7 @@ meaning and formulas so older numbers stay comparable.
     RAG_KEY=... python3 gs_eval.py                 # dense (default mode)
     RAG_KEY=... GS_HYBRID=1 python3 gs_eval.py     # hybrid
     RAG_KEY=... GS_TOPK=5 python3 gs_eval.py       # different Top-K
+    RAG_KEY=... GS_MODEL=e5 python3 gs_eval.py     # a specific plan model
 """
 import json
 import math
@@ -46,6 +47,7 @@ KEY = os.environ.get("RAG_KEY", "")
 TOP_K = int(os.environ.get("GS_TOPK", "5"))
 BUDGET = int(os.environ.get("GS_BUDGET", "6000"))
 HYBRID = os.environ.get("GS_HYBRID", "")  # "", "0", "1"
+MODEL = os.environ.get("GS_MODEL", "").strip()  # plan entry name; "" = default
 STRICT = os.environ.get("GS_STRICT", "0") == "1"
 SET_PATH = os.environ.get(
     "GS_SET", os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden-set.json")
@@ -59,6 +61,10 @@ def search(query, source=None):
     body = {"query": query, "top_k": TOP_K, "max_tokens": BUDGET}
     if HYBRID in ("0", "1"):
         body["hybrid"] = HYBRID == "1"
+    if MODEL:
+        # route the dense channel to one planned model collection (the API
+        # validates the name and answers 400 with the known names otherwise)
+        body["model"] = MODEL
     # "any"/None in the golden set = "no filter"; the API filters by exact value
     if source in REAL_SOURCES:
         body["filters"] = {"source": source}

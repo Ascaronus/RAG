@@ -30,6 +30,14 @@ def gs():
     return module
 
 
+def test_gs_model_env(monkeypatch):
+    # GS_MODEL routes the eval at one planned model collection ("" = default)
+    monkeypatch.delenv("GS_MODEL", raising=False)
+    assert _load_gs_eval().MODEL == ""
+    monkeypatch.setenv("GS_MODEL", " e5 ")
+    assert _load_gs_eval().MODEL == "e5"
+
+
 # A four-case fixture with hand-computable metrics (relevant hits never
 # outnumber the expect list, so every nDCG stays within [0, 1]):
 #   A: hits at positions 1 and 3, two expected docs, n=5

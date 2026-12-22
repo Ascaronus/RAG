@@ -82,9 +82,10 @@ python -m bench.bench_resources --interval 1 --seconds 120 --out resources.json
 ### `gs_eval.py` — метрики против живого API
 
 Контракт: `POST /search` с заголовком `x-api-key`, тело
-`{query, top_k, max_tokens, hybrid?}`. Наборы и параметры — через переменные
-(`GS_SET`, `GS_TOPK`, `GS_BUDGET`, `GS_HYBRID`, `GS_STRICT`, `GS_OUT`,
-`GS_VERBOSE`, `GS_DUMP`). Скрипт single-file: в контейнер копируется целиком
+`{query, top_k, max_tokens, hybrid?, model?}`. Наборы и параметры — через переменные
+(`GS_SET`, `GS_TOPK`, `GS_BUDGET`, `GS_HYBRID`, `GS_MODEL`, `GS_STRICT`, `GS_OUT`,
+`GS_VERBOSE`, `GS_DUMP`); `GS_MODEL` — имя записи плана для параметра `model`
+запроса (сравнение embedding-моделей при мультиплане). Скрипт single-file: в контейнер копируется целиком
 (`docker cp`), импортов из `bench/` и `rag/` не имеет.
 
 Метрики на прогон (бинарная релевантность: hit релевантен, если спарился с
