@@ -171,6 +171,54 @@ def percentile(sorted_vals: list[float], p: float) -> float:
     return sorted_vals[k]
 
 
+def latency_summary(values_ms: list[float]) -> dict:
+    """min/p50/p95/p99/mean/max plus the sample count for latency values.
+
+    Percentiles are nearest-rank over the sorted sample (same estimator as
+    ``percentile`` above and the server-side metrics service), so client-side
+    and server-side numbers stay comparable. An empty sample yields an
+    all-zero summary with ``samples`` equal to 0.
+    """
+    if not values_ms:
+        return {"samples": 0, "min_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0,
+                "p99_ms": 0.0, "mean_ms": 0.0, "max_ms": 0.0}
+    vals = sorted(values_ms)
+    return {
+        "samples": len(vals),
+        "min_ms": round(vals[0], 3),
+        "p50_ms": round(percentile(vals, 50), 3),
+        "p95_ms": round(percentile(vals, 95), 3),
+        "p99_ms": round(percentile(vals, 99), 3),
+        "mean_ms": round(sum(vals) / len(vals), 3),
+        "max_ms": round(vals[-1], 3),
+    }
+
+
+def qps(requests: int, seconds: float) -> float:
+    """Queries per second over the wall time of a run (0 when seconds <= 0)."""
+    if seconds <= 0:
+        return 0.0
+    return round(requests / seconds, 3)
+
+
+def synthetic_queries(n: int, seed: int = 0) -> list[str]:
+    """Deterministic synthetic question queries built from the word lists.
+
+    Same seed always yields the same query list (seeded ``random.Random``,
+    never the global RNG), which makes live-API latency/QPS runs comparable
+    between invocations. Used by the live bench harnesses when no golden-set
+    file is provided.
+    """
+    rng = random.Random(seed)
+    out: list[str] = []
+    for _ in range(max(0, n)):
+        ident = rng.choice(_IDENTS)
+        w1 = rng.choice(_WORDS)
+        w2 = rng.choice(_WORDS)
+        out.append(f"how does the {ident} handle {w1} and {w2}")
+    return out
+
+
 def cosine(a: list[float], b: list[float]) -> float:
     """Dot product of L2-normalized vectors (fake vectors are normalized)."""
     return sum(x * y for x, y in zip(a, b))

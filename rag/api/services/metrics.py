@@ -1,13 +1,15 @@
 """Metrics aggregation over the event journal (TB-55).
 
-Request metrics per period (1h / 24h / 7d): count, error rate, median and
-p95 of the search duration. A missing measurement is never reported as zero:
+Request metrics per period (1h / 24h / 7d): count, error rate, and the
+median/p95/p99 of the search duration. A missing measurement is never reported as zero:
 with no samples the rate and the percentiles are ``null`` (the count is a
 true zero — no calls happened).
 
 The indexer section carries the heartbeat (liveness) and the last recorded
 run progress (processed/added/updated/skipped/errors; ``total`` is null when
 the volume of work was not known up front — no percentage is invented).
+The terminal progress event may carry ``duration_ms`` (wall milliseconds of
+the source's sync phase); events journaled before the field existed omit it.
 """
 import math
 from datetime import datetime, timedelta, timezone
@@ -23,11 +25,14 @@ def _iso_since(seconds: int) -> str:
     return since.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _p95(sorted_values: list[float]) -> float | None:
-    """Nearest-rank 95th percentile of a sorted sample."""
+def _percentile(sorted_values: list[float], p: float) -> float | None:
+    """Nearest-rank percentile of a sorted sample (``p`` as a percentage,
+    e.g. 95 or 99). Same estimator as ``bench/common.py::percentile``;
+    duplicated here on purpose so the API service stays stdlib-only."""
     if not sorted_values:
         return None
-    k = max(0, math.ceil(0.95 * len(sorted_values)) - 1)
+    k = max(0, min(len(sorted_values) - 1,
+                   math.ceil(p / 100.0 * len(sorted_values)) - 1))
     return sorted_values[k]
 
 
@@ -46,7 +51,8 @@ def search_metrics() -> dict:
             "count": len(evs),
             "error_rate": round(failed / len(evs), 4) if evs else None,
             "median_ms": round(median(durs), 1) if durs else None,
-            "p95_ms": round(_p95(durs), 1) if durs else None,
+            "p95_ms": round(_percentile(durs, 95), 1) if durs else None,
+            "p99_ms": round(_percentile(durs, 99), 1) if durs else None,
             "tokens_delivered": sum(toks) if toks else None,
             "tokens_avg": round(sum(toks) / len(toks), 1) if toks else None,
             "cached_hits": sum(1 for e in evs if e.get("cached")),
@@ -92,6 +98,8 @@ def to_prometheus() -> str:
             samples.append((f"rag_search_duration_ms{{period=\"{period}\",quantile=\"0.5\"}}", p["median_ms"]))
         if p["p95_ms"] is not None:
             samples.append((f"rag_search_duration_ms{{period=\"{period}\",quantile=\"0.95\"}}", p["p95_ms"]))
+        if p["p99_ms"] is not None:
+            samples.append((f"rag_search_duration_ms{{period=\"{period}\",quantile=\"0.99\"}}", p["p99_ms"]))
         if p.get("tokens_delivered") is not None:
             samples.append((f"rag_search_tokens_delivered{{period=\"{period}\"}}", p["tokens_delivered"]))
         if p.get("tokens_avg") is not None:
@@ -130,6 +138,13 @@ def to_prometheus() -> str:
             lines.append(f"# HELP rag_indexer_last_run_{field} Documents {field} in the last indexer run")
             lines.append(f"# TYPE rag_indexer_last_run_{field} gauge")
             lines.append(f"rag_indexer_last_run_{field} {value}")
+    # cycle duration: only the terminal run_progress event carries it, so an
+    # older journal simply has no gauge (missing != zero)
+    duration = run.get("duration_ms")
+    if isinstance(duration, (int, float)):
+        lines.append("# HELP rag_indexer_last_run_duration_ms Wall time of the last indexer run (milliseconds)")
+        lines.append("# TYPE rag_indexer_last_run_duration_ms gauge")
+        lines.append(f"rag_indexer_last_run_duration_ms {duration}")
 
     lines.append("")
     return "\n".join(lines)

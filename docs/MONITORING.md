@@ -19,7 +19,7 @@ RAG не имеет генеративной модели — «монитори
 | слой | что даёт | где смотреть |
 |---|---|---|
 | Журнал событий | append-only JSONL: поиски, upsert'ы, прогресс циклов, ошибки | том `rag-events`, эндпоинты панели, файлы |
-| Метрики | агрегация журнала: count, error rate, median/p95, токены, cache hits | `GET /metrics`, `GET /metrics/prometheus` |
+| Метрики | агрегация журнала: count, error rate, median/p95/p99, токены, cache hits | `GET /metrics`, `GET /metrics/prometheus` |
 | Здоровье | готовность API и Qdrant, состояние коллекции | `GET /health`, `POST /status` |
 | Живость индексатора | heartbeat-файл с фазой цикла | `heartbeat.json` на томе `rag-events`, раздел `indexer` в `/metrics` |
 | Уведомления | анонс каждого цикла индексации наружу | webhooks, Telegram ([`rag/notify.py`](../rag/notify.py)) |
@@ -126,21 +126,22 @@ docker exec rag-indexer tail -n 20 /events/indexing-$(date -u +%Y%m%d).jsonl
   "search": {
     "generated_at": "2026-12-11T09:00:00Z",
     "1h":  {"count": 42, "error_rate": 0.0238, "median_ms": 118.4, "p95_ms": 310.2,
-            "tokens_delivered": 51200, "tokens_avg": 1219.0, "cached_hits": 3},
+            "p99_ms": 402.7, "tokens_delivered": 51200, "tokens_avg": 1219.0,
+            "cached_hits": 3},
     "24h": { "…": "…" },
     "7d":  { "…": "…" }
   },
   "indexer": {
     "heartbeat": {"ts": "…", "cycle": 123, "phase": "idle", "run_id": "run-…", "sleep_seconds": 300},
     "last_run":  {"type": "run_progress", "processed": 10, "added": 2, "updated": 1,
-                  "skipped": 7, "errors": 0, "total": 10}
+                  "skipped": 7, "errors": 0, "total": 10, "duration_ms": 8421}
   }
 }
 ```
 
 - периоды — `1h` / `24h` / `7d` (`PERIODS_SECONDS`);
-- `error_rate` — доля событий `search` с `ok: false`; `median_ms`/`p95_ms` —
-  перцентили `duration_ms` (p95 — nearest-rank);
+- `error_rate` — доля событий `search` с `ok: false`; `median_ms`/`p95_ms`/
+  `p99_ms` — перцентили `duration_ms` (nearest-rank);
 - `tokens_delivered`/`tokens_avg` — токены контекста, фактически выданные
   клиентам; `cached_hits` — выдачи из кэша поиска;
 - **нет измерений — нет нулей**: при отсутствии выборок rate и перцентили
@@ -157,12 +158,13 @@ docker exec rag-indexer tail -n 20 /events/indexing-$(date -u +%Y%m%d).jsonl
 |---|---|---|
 | `rag_search_requests_total{period}` | gauge | число поисковых запросов в окне |
 | `rag_search_errors_total{period}` | gauge | число ошибок поиска в окне |
-| `rag_search_duration_ms{period,quantile}` | gauge | перцентили латентности (`quantile="0.5"` / `"0.95"`) |
+| `rag_search_duration_ms{period,quantile}` | gauge | перцентили латентности (`quantile="0.5"` / `"0.95"` / `"0.99"`) |
 | `rag_search_tokens_delivered{period}` | gauge | доставленные токены контекста |
 | `rag_search_tokens_avg{period}` | gauge | средний размер контекста на запрос |
 | `rag_search_cache_hits_total{period}` | gauge | попадания кэша поиска |
 | `rag_indexer_last_heartbeat_unix_seconds` | gauge | unix-время последнего heartbeat индексатора |
 | `rag_indexer_last_run_{processed,added,updated,skipped,errors}` | gauge | показатели последнего прогона индексатора |
+| `rag_indexer_last_run_duration_ms` | gauge | длительность синхронизации источника терминального события `run_progress` (у журналов до появления поля гейджа нет: отсутствие измерения — не ноль) |
 
 ## Prometheus и Grafana
 
