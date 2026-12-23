@@ -19,8 +19,9 @@
   обычный процесс (`MCP_TRANSPORT=stdio`), клиент держит его у себя и ходит в API
   по сети. Ничего не публикуется, ключ живёт в окружении процесса.
 - HTTP API: `http://127.0.0.1:8080`, обязательный заголовок `x-api-key`.
-  `/search` и `/status` — **только POST**; `GET /health` — без ключа;
-  `GET /metrics` — метрики запросов и живость индексатора (за ключом).
+  `/search`, `/status`, `/documents` и `/documents/related` — **только POST**;
+  `GET /health` — без ключа; `GET /metrics` — метрики запросов и живость
+  индексатора (за ключом).
 - Ответ всегда ≤ 2048 токенов, посчитанных реальным токенайзером на стороне API.
 
 ## 2. Инструменты MCP
@@ -38,6 +39,8 @@
 | `list_knowledge_bases` | — | базы знаний и их число чанков |
 | `get_index_status` | — | состояние индекса: коллекция, размер, модель, история, lexical |
 | `get_source_status` | `source=""` | свежесть по источникам (фильтр подстрокой по ключу) |
+| `get_document` | `source`, `path`, `repo=""` | полный документ целиком: все чанки, склеенные в порядке чанков |
+| `get_related` | `source`, `path`, `repo=""`, `limit=8` | связанные документы: соседи по графу связей (git) + похожие через поисковый конвейер |
 
 Все инструменты объявляют MCP-аннотации read-only/idempotent — клиенты могут
 опираться на них при автоодобрении вызовов. Набор инструментов настраивается
@@ -82,6 +85,24 @@
 | `slack` | сообщения каналов Slack (kind `message`) | `slack` | `channel:YYYY-MM-DD` (канал-день) |
 | `gdrive` | файлы Google Drive (kind `document`) | `drive` | id файла |
 | `web` | страницы белого списка URL | хост первого URL из списка | нормализованный URL страницы |
+| `bitbucket` | код репозиториев и pull requests (kind `code`, `pull_request`) | netloc хоста API (`api.bitbucket.org`) | файлы: `{workspace}/{repo}/src/{path}`; PR: `{workspace}/{repo}/pullrequests/{pr_id}` |
+| `azure-devops` | work items и pull requests (kind `issue`, `pull_request`) | netloc хоста (`dev.azure.com`) | work items: `{org}/{project}/workitems/{id}`; PR: `{org}/{project}/pullrequests/{pr_id}@{repo}` |
+| `linear` | issues воркспейса (kind `issue`) | `linear` | идентификатор задачи (`ENG-123`) |
+| `sentry` | issues организации (kind `issue`) | `sentry` | `SEN-{issue_id}` |
+| `qase` | тест-кейсы Qase (kind `testcase`) | `qase` | `QC-{case_id}` |
+| `testrail` | тест-кейсы TestRail (kind `testcase`) | `testrail` | `TR-{case_id}` |
+| `loki` | чанки логов по LogQL (kind `log`) | `loki` | `{index-запроса}:{хеш-потока}:{первый-timestamp-нс}` |
+| `elasticsearch` | документы сконфигурированных индексов (kind `document`) | netloc хоста (`ELASTICSEARCH_URL`) | `{index}:{doc_id}` |
+| `opensearch` | тот же коннектор, что `elasticsearch`, переменные `OPENSEARCH_*` (kind `document`) | netloc хоста (`OPENSEARCH_URL`) | `{index}:{doc_id}` |
+| `postgres` | схема БД: карточки на таблицы (kind `document`) | хост `POSTGRES_HOST` | `pg:{schema}.{table}` |
+| `mysql` | схема сервера: карточки на таблицы (kind `document`) | хост `MYSQL_HOST` | `mysql:{schema}.{table}` |
+| `obsidian` | заметки vault (kind `document`) | `obsidian` | абсолютный путь файла |
+| `nextcloud` | файлы по WebDAV (kind `document`) | netloc хоста (`NEXTCLOUD_URL`) | путь относительно files-рута пользователя (`/Documents/notes/file.md`) |
+| `sharepoint` | файлы библиотек документов (kind `document`) | `sharepoint` | `{drive_id}:{item_id}` (путь файла — в `meta.path`) |
+| `teams` | сообщения каналов (kind `message`) | `teams` | `{team_id}:{channel_id}:YYYY-MM-DD` (канал-день) |
+| `discord` | сообщения каналов (kind `message`) | `discord` | `{channel_id}:YYYY-MM-DD` (канал-день) |
+| `telegram` | сообщения чатов (kind `message`) | `telegram` | `{chat_id}:YYYY-MM-DD` (чат-день) |
+| `rss` | элементы лент (kind `page`) | `rss` | id элемента ленты (или ссылка, или sha1) |
 
 Разделителей между источниками **нет**: один запрос смешивает код, тикеты и
 тест-кейсы. Если нужны только тикеты или только код — фильтруйте `source`.
@@ -918,6 +939,12 @@ ACL-файл и `.env` держите с правами `600`. Модель до
 например только ночь), вне окна индексация ставится на паузу (`window-paused`) —
 свежесть тогда ограничена окном. `list_repos()` / `POST /status` — единственный
 способ убедиться, что индекс свежий.
+
+Полная переиндексация при включённом `RAG_BLUEGREEN` выполняется
+blue-green-циклом: новый индекс строится в версионную коллекцию, алиасы
+переключаются атомарным батчем — поиск не останавливается, предыдущая
+версия сохраняется для отката. Подробности — в [INDEXING.md](INDEXING.md)
+(раздел «Blue-Green индексация»).
 
 `POST /status` содержит также секцию `sources`: по каждому источнику — время и
 результат последней попытки (`last_attempt_at`, `last_attempt_result`:

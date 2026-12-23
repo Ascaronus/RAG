@@ -142,7 +142,7 @@ TypeScript-вариант — [`sdk/typescript/`](../sdk/typescript/).
 | 13 | LM Studio | OpenAI-compatible API + нативный MCP-хост | 🟡 | MCP-хост с версии 0.3.17 |
 | 14 | OpenAI-compatible API | REST `/search` + `/v1/chat/completions` | 🟡 | паттерн universal |
 | 15 | Open WebUI | MCP (Streamable HTTP, с v0.6.31) | 🟡 | добавляет админ; URL из бэкенда |
-| 16 | LangChain | MCP (`langchain-mcp-adapters`) | ✅ | 11 инструментов получены, вызов проверен |
+| 16 | LangChain | MCP (`langchain-mcp-adapters`) | ✅ | инструменты получены через `tools/list`, вызов проверен |
 | 17 | LlamaIndex | MCP (`llama-index-tools-mcp`) | 🟡 | `BasicMCPClient` + `McpToolSpec` |
 | 18 | CrewAI | MCP (поле `mcps` / `MCPServerHTTP`) | 🟡 | adapter — через `crewai-tools[mcp]` |
 | 19 | AutoGen | MCP (`autogen_ext.tools.mcp`) | 🟡 | `StreamableHttpServerParams` |
@@ -743,8 +743,8 @@ function calling (по умолчанию начиная с v0.10.0); при OAu
 ### LangChain — ✅ проверено
 
 Официальный пакет `langchain-mcp-adapters` превращает MCP-сервер в набор
-инструментов LangChain. Проверено фактически: контейнер с Python получил все
-11 инструментов RAG и вызвал `search_code`.
+инструментов LangChain. Проверено фактически: контейнер с Python получил
+инструменты RAG через `tools/list` и вызвал `search_code`.
 
 ```python
 # pip install langchain-mcp-adapters

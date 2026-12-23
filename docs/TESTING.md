@@ -278,7 +278,7 @@ selection по golden set; см. [DEVELOPMENT.md](DEVELOPMENT.md) и
   (или дополняется) с этими артефактами;
 - [`../.github/workflows/publish.yml`](../.github/workflows/publish.yml):
   четыре образа сервисов собираются и пушатся в GHCR
-  (`ghcr.io/<owner>/rag-<service>`), теги — версия (`v0.8.2b1` → `0.8.2b1`) и
+  (`ghcr.io/<owner>/rag-<service>`), теги — версия (`v0.8.3a15` → `0.8.3a15`) и
   `latest`.
 
 ## Как добавить тесты и кейсы оценки
