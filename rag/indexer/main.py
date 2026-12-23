@@ -125,7 +125,9 @@ def _bluegreen_startup(entries, bg):
     """Blue-Green state at startup: resume, reset or bootstrap. True = resume.
 
     - ``phase=building``: the plan must match the recorded building map (the
-      collection names are compared). A match auto-resumes the interrupted
+      collection names are compared) and every building physical's vector
+      size must match the plan (a silent Qdrant decline would otherwise eat
+      the resumed cycle's writes). A match auto-resumes the interrupted
       cycle: state.json is partial, the next full reindex trigger continues
       it (skip-unchanged makes the repeat cheap) and the commit follows the
       successful sync. A mismatch refuses to start -- the built collections
@@ -136,7 +138,9 @@ def _bluegreen_startup(entries, bg):
       orphans (if the drop failed) are left alone with a warning.
     - idle / no state file: bootstrap every plan entry through
       ``ensure_entry`` (a legacy physical collection fails fast carrying the
-      migrate command; a state/cluster disagreement exits the same way).
+      migrate command; a state/cluster disagreement exits the same way; an
+      alias target or bootstrap leftover whose vector size differs from the
+      plan fails fast too - Qdrant would silently decline its writes).
 
     Runs inside the startup retry loop, so a transient Qdrant failure during
     the bootstrap is retried; the ``sys.exit`` paths are deterministic and
@@ -149,6 +153,15 @@ def _bluegreen_startup(entries, bg):
     if state is not None and state.phase == "building":
         building = state.building or {}
         if set(building) == planned:
+            # the interrupted cycle's physicals must still match the plan:
+            # a size change since the cycle started would have Qdrant
+            # silently decline every write of the resumed cycle
+            try:
+                for entry in entries:
+                    bg.check_dim(building[entry["collection"]], entry["dim"],
+                                 " in the interrupted build cycle")
+            except BlueGreenError as e:
+                sys.exit(str(e))
             print(f"[bluegreen] interrupted build cycle detected "
                   f"(phase=building, version {state.version + 1}): resuming -- "
                   "state.json is partial; a pending full reindex trigger "

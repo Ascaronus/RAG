@@ -9,9 +9,10 @@ Covers the contract's startup cases:
 - ``_bluegreen_startup``: fresh bootstrap (ensure_entry per plan entry),
   legacy physical collection -> exit carrying the migrate command,
   state/cluster disagreement -> exit, ``phase=building`` with a matching
-  plan -> resume (True, nothing decided on the wire), ``phase=building``
-  with a changed plan -> exit with the recovery instructions,
-  ``phase=failed`` -> warn + reset to idle;
+  plan -> resume (True; the wire only reads the building collections'
+  vector sizes), ``phase=building`` with a changed plan or a stale size
+  -> exit with the recovery instructions, ``phase=failed`` -> warn +
+  reset to idle;
 - the additive /status ``bluegreen`` section through ``build_status``:
   state file present / absent / corrupt -- the section never fails the
   status and never touches the vector store (a pure file read).
@@ -37,10 +38,11 @@ class FakeQdrant:
     ``rag.qdrant.Qdrant`` wire construction. No network anywhere.
     """
 
-    def __init__(self, aliases=(), collections=()):
+    def __init__(self, aliases=(), collections=(), vectors=None):
         self.calls: list[tuple[str, str, dict | None]] = []
         self.aliases = [dict(a) for a in aliases]
         self.collections = list(collections)
+        self.vectors = vectors or {"size": 4, "distance": "Cosine"}
 
     def request(self, path, method="GET", body=None):
         self.calls.append((method, path, body))
@@ -68,7 +70,7 @@ class FakeQdrant:
                 if method == "GET":
                     if name in self.collections:
                         return {"result": {"config": {"params": {
-                            "vectors": {"size": 4, "distance": "Cosine"}}}}}
+                            "vectors": dict(self.vectors)}}}}
                     raise QdrantError("GET", path, 404,
                                       f"Collection {name} does not exist!")
                 if method == "PUT":
@@ -252,17 +254,35 @@ def test_startup_plan_growth_merges_new_entry(startup_env, capsys):
 
 
 def test_startup_building_matching_plan_resumes(startup_env):
-    """phase=building + matching plan: resume, no wire calls, state untouched."""
+    """phase=building + matching plan: resume; the wire only reads the
+    building collection's vector size, state untouched."""
     bluegreen.BgState(version=1, phase="building",
                       active={"code": "code__v1"},
                       building={"code": "code__v2"}).save(startup_env.bg_path)
+    startup_env.client.collections = ["code__v2"]
     bg = bluegreen.BlueGreen(startup_env.client, startup_env.bg_path, keep=1)
     assert indexer_main._bluegreen_startup(_entries(), bg) is True
-    # the resume decision happens before any wire call and changes nothing
-    assert startup_env.client.calls == []
+    # the resume decision verifies the building physical's size, writes nothing
+    assert startup_env.client.calls == [("GET", "/collections/code__v2", None)]
     state = bluegreen.BgState.load(startup_env.bg_path)
     assert state.phase == "building"
     assert state.building == {"code": "code__v2"}
+
+
+def test_startup_resume_dim_mismatch_exits(startup_env):
+    """phase=building + matching names but a stale size: exit -- the resumed
+    cycle's writes would be silently declined by Qdrant."""
+    bluegreen.BgState(version=1, phase="building",
+                      active={"code": "code__v1"},
+                      building={"code": "code__v2"}).save(startup_env.bg_path)
+    startup_env.client.collections = ["code__v2"]
+    startup_env.client.vectors = {"size": 384, "distance": "Cosine"}
+    bg = bluegreen.BlueGreen(startup_env.client, startup_env.bg_path, keep=1)
+    with pytest.raises(SystemExit) as ei:
+        indexer_main._bluegreen_startup(_entries(), bg)
+    text = str(ei.value)
+    assert "size 384" in text and "requires 4" in text
+    assert "silently drop" in text
 
 
 def test_startup_building_changed_plan_exits(startup_env):
