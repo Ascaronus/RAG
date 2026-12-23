@@ -50,21 +50,16 @@ These are example queries, not preloaded content or generated answers. The resul
 
 | Source | Searchable content |
 |---|---|
-| GitHub / GitLab | Code, configuration files and repository documentation |
-| GitHub Issues and Pull Requests | Issues and pull requests via the GitHub REST API (enable with `GITHUB_REPOS`) |
-| YouTrack | Issues and optional PDF/Office attachments |
-| Jira | Issues and requirements recorded in them |
-| Confluence | Pages and technical documentation |
-| Kiwi TCMS | Test cases |
-| Log files | Configured local application and service logs |
-| Web pages | Content from explicitly configured URLs |
-| Local files | Text/code files and PDF/Office documents on the indexer host (enable with `RAG_LOCAL_PATHS`) |
-| Notion | Page content of explicitly configured Notion pages (enable with `NOTION_PAGES`) |
-| S3 / MinIO | Text/code objects and PDF/Office documents of configured buckets (enable with `RAG_S3_BUCKETS`) |
-| Slack | Messages of configured channels, one document per channel-day (enable with `SLACK_CHANNELS`) |
-| Google Drive | Files of configured Drive folders: Google-native files exported, regular files via the extractors layer (enable with `GDRIVE_FOLDERS`) |
+| **Development platforms** | GitHub, GitLab, Bitbucket, Azure DevOps — repository code and configuration files, issues and pull requests |
+| **Trackers and knowledge bases** | YouTrack (including PDF/Office attachments), Jira, Confluence, Linear, Notion — issues, pages and technical documentation |
+| **Test management** | Kiwi TCMS, Qase, TestRail — test cases and test runs |
+| **Logs and incidents** | Configured local log files, Grafana Loki, Sentry — log entries and error reports |
+| **Search and databases** | Elasticsearch, OpenSearch, PostgreSQL, MySQL — index documents and database schemas |
+| **Files and storage** | Local files, Obsidian, S3 / MinIO, Nextcloud, SharePoint, Google Drive — text/code files, PDF and Office documents |
+| **Messaging** | Slack, Microsoft Teams, Discord, Telegram — channel and chat messages (one document per channel- or chat-day) |
+| **Web** | Web pages from an allowlist and RSS / Atom — page text and feed items |
 
-Only configured sources are indexed. You can add your own connector without rewriting the search engine. You can also group sources into separate knowledge bases and filter searches by project or knowledge base.
+Each source is enabled with its own environment variables; the full source list with per-source configuration details is in [docs/SOURCES.md](docs/SOURCES.md). Only configured sources are indexed. You can add your own connector without rewriting the search engine. You can also group sources into separate knowledge bases and filter searches by project or knowledge base.
 
 ## How it works
 
@@ -259,6 +254,7 @@ Guides for installing, configuring, operating and extending RAG.
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Diagnose and resolve common problems |
 | [Development](docs/DEVELOPMENT.md) | Repository structure and local development |
 | [Testing](docs/TESTING.md) | Automated tests, benchmarks and search evaluation |
+| [Benchmarks and measurements](docs/BENCHMARKS.md) | Methods and results of performance and search-quality measurements |
 | [Agent guide](docs/AGENTS.md) | Instructions for AI agents |
 | [FAQ](docs/FAQ.md) | Frequently asked questions |
 | [Integrations](docs/integrations.md) | 21 integrations: MCP clients, model runtimes, frameworks, status matrix and automated checks |
