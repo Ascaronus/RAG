@@ -1,13 +1,20 @@
-"""Offline tests for eval/gs_eval.py: metric arithmetic and breakdowns.
+"""Offline tests for eval/gs_eval.py: metric arithmetic, breakdowns and
+the GS_OUT provenance block.
 
 The harness is a single-file script, loaded via importlib (it is not a
-package). Everything here is pure arithmetic on synthetic per-structures -
-no network, no API. evaluate() is exercised only with a monkeypatched
-search(); the HTTP path is deliberately not tested.
+package). Metric tests are pure arithmetic on synthetic per-structures -
+no network, no API. evaluate()/main() are exercised only with a
+monkeypatched search(); the HTTP path is deliberately not tested. The
+provenance tests pin the run identity written to GS_OUT: the set-md5
+convention, env-derived parameters, and that the API key never reaches the
+output file or the console log.
 """
+import hashlib
 import importlib.util
+import json
 import math
 import os
+from datetime import datetime
 
 import pytest
 
@@ -308,3 +315,103 @@ def test_match_strict_mode_disables_fallbacks(gs):
     assert gs.match({"path": "src/a.py", "source": "git"}, "a.py") is False
     assert gs.match({"path": "x", "source": "kiwi"}, "kiwi") is False
     assert gs.match({"path": "", "url": "https://x/-TB-12"}, "TB-12") is False
+
+
+# ---------------- provenance: run identity in GS_OUT ----------------
+
+def test_provenance_fields_match_module_state(gs):
+    raw = b'{"cases": [{"id": "A", "query": "qa", "expect": ["a.py"]}]}'
+    prov = gs._provenance("/tmp/sets/golden-set.json", raw, "http://api:8080")
+    assert prov["set_path"] == "/tmp/sets/golden-set.json"
+    assert prov["set_md5"] == hashlib.md5(raw).hexdigest()
+    assert prov["base_url"] == "http://api:8080"
+    assert prov["top_k"] == gs.TOP_K
+    assert prov["budget"] == gs.BUDGET
+    assert prov["hybrid"] == gs.HYBRID
+    assert prov["model"] == gs.MODEL
+
+
+def test_provenance_reads_values_from_env(monkeypatch):
+    monkeypatch.setenv("RAG_BASE", "http://external-api:9090")
+    monkeypatch.setenv("RAG_KEY", "sentinel-key-must-not-leak")
+    monkeypatch.setenv("GS_TOPK", "3")
+    monkeypatch.setenv("GS_BUDGET", "2048")
+    monkeypatch.setenv("GS_HYBRID", "1")
+    monkeypatch.setenv("GS_MODEL", "e5")
+    module = _load_gs_eval()
+    prov = module._provenance("/tmp/sets/golden-set.json", b"raw-bytes",
+                              module.BASE)
+    assert prov["base_url"] == "http://external-api:9090"
+    assert prov["top_k"] == 3
+    assert prov["budget"] == 2048
+    assert prov["hybrid"] == "1"
+    assert prov["model"] == "e5"
+    # the API key never lands in provenance, neither as a field nor inside
+    # any value
+    assert "key" not in prov
+    assert "sentinel-key-must-not-leak" not in json.dumps(prov)
+
+
+def test_provenance_generated_at_is_utc_with_seconds(gs):
+    stamp = gs._provenance("set.json", b"raw", "http://base")["generated_at"]
+    assert stamp.endswith("+00:00")
+    parsed = datetime.fromisoformat(stamp)
+    assert parsed.tzinfo is not None
+    assert parsed.utcoffset().total_seconds() == 0
+    assert parsed.microsecond == 0
+
+
+def test_provenance_md5_follows_file_bytes_convention(gs, tmp_path):
+    # same convention as gs_diag.py: md5 hexdigest of the raw file bytes
+    raw = '{"cases": []}'.encode("utf-8")
+    set_file = tmp_path / "golden-set.json"
+    set_file.write_bytes(raw)
+    prov = gs._provenance(str(set_file), raw, "http://base")
+    assert prov["set_md5"] == hashlib.md5(set_file.read_bytes()).hexdigest()
+
+
+def test_main_writes_provenance_into_gs_out(gs, monkeypatch, tmp_path, capsys):
+    set_file = tmp_path / "golden-set.json"
+    raw = json.dumps(
+        {"cases": [{"id": "A", "query": "qa", "expect": ["a.py"]}]}
+    ).encode("utf-8")
+    set_file.write_bytes(raw)
+    out_file = tmp_path / "run.json"
+
+    monkeypatch.setattr(gs, "SET_PATH", str(set_file))
+    monkeypatch.setattr(gs, "BASE", "http://fake-api:8080")
+    monkeypatch.setattr(gs, "KEY", "sentinel-key-must-not-leak")
+    monkeypatch.setattr(gs, "TOP_K", 5)
+    monkeypatch.setattr(gs, "BUDGET", 6000)
+    monkeypatch.setattr(gs, "HYBRID", "1")
+    monkeypatch.setattr(gs, "MODEL", "e5")
+    monkeypatch.setenv("GS_OUT", str(out_file))
+    monkeypatch.setenv("GS_VERBOSE", "0")
+
+    def fake_search(query, source=None):
+        return {"results": [{"path": "a.py", "source": "git"}]}
+
+    monkeypatch.setattr(gs, "search", fake_search)
+    gs.main()
+
+    doc = json.loads(out_file.read_text(encoding="utf-8"))
+    # existing top-level keys keep their historical meaning
+    assert doc["top_k"] == 5
+    assert doc["mode"] == "hybrid"
+    assert "stats" in doc
+    assert "per" in doc
+    prov = doc["provenance"]
+    assert prov["set_path"] == str(set_file)
+    assert prov["set_md5"] == hashlib.md5(raw).hexdigest()
+    assert prov["base_url"] == "http://fake-api:8080"
+    assert prov["top_k"] == 5
+    assert prov["budget"] == 6000
+    assert prov["hybrid"] == "1"
+    assert prov["model"] == "e5"
+    logged = capsys.readouterr().out
+    # the run header identifies itself: set md5 prefix and base url
+    assert f"md5={hashlib.md5(raw).hexdigest()[:8]}" in logged
+    assert "base=http://fake-api:8080" in logged
+    # the API key never reaches the output file nor the console log
+    assert "sentinel-key-must-not-leak" not in out_file.read_text(encoding="utf-8")
+    assert "sentinel-key-must-not-leak" not in logged

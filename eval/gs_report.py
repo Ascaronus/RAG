@@ -6,7 +6,10 @@ Reads the JSON result files produced by gs_eval.py (GS_OUT=...) - one file
 per configuration run - and prints a single markdown table with the shared
 metrics, one row per configuration. Fields that older result files do not
 have (added after the first metric set) render as an em dash, so files
-written by different harness versions stay side by side.
+written by different harness versions stay side by side. The `set` column
+shows which golden set file a run used (basename plus the short md5 from
+its `provenance` block); files written before `provenance` existed render
+an em dash there, like any other missing field.
 
 With --by source|lang an extra set of per-group tables is emitted (cases,
 r@5, miss, MRR per group), for the runs whose stats carry the breakdown.
@@ -68,17 +71,31 @@ def collect_runs(paths, label_specs):
     return runs
 
 
+def set_cell(doc):
+    """Value of the `set` column: basename of the set file plus the short md5
+    from the run's provenance block; em dash for files written before
+    provenance existed (or without a usable set_path)."""
+    prov = doc.get("provenance") or {}
+    set_path = prov.get("set_path")
+    if not set_path:
+        return MISSING
+    name = os.path.basename(set_path)
+    md5 = (prov.get("set_md5") or "")[:8]
+    return f"{name},{md5}" if md5 else name
+
+
 def main_table(runs):
     lines = [
-        "| configuration | cases | errors | r@1 | r@3 | r@5 | miss "
+        "| configuration | set | cases | errors | r@1 | r@3 | r@5 | miss "
         "| MRR | precision@5 | nDCG | irrelevant_ratio |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for label, doc in runs:
         stats = doc.get("stats") or {}
         top_k = doc.get("top_k")
         cells = [
             label,
+            set_cell(doc),
             fmt(stats.get("cases")),
             fmt(stats.get("errors")),
             fmt(stats.get("recall@1")),

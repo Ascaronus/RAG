@@ -32,15 +32,23 @@ Metric definitions (binary relevance: a hit is relevant iff it matches any
 Existing fields (cases/errors/recall@k/miss/mrr) keep their historical
 meaning and formulas so older numbers stay comparable.
 
+The GS_OUT file carries a `provenance` block (generated_at, set_path,
+set_md5, base_url, top_k, budget, hybrid, model) so every result file
+identifies its own run: which set (by md5, same convention as gs_diag.py),
+which API endpoint and which measurement parameters were used. The API key
+is never part of it and is never printed.
+
     RAG_KEY=... python3 gs_eval.py                 # dense (default mode)
     RAG_KEY=... GS_HYBRID=1 python3 gs_eval.py     # hybrid
     RAG_KEY=... GS_TOPK=5 python3 gs_eval.py       # different Top-K
     RAG_KEY=... GS_MODEL=e5 python3 gs_eval.py     # a specific plan model
 """
+import hashlib
 import json
 import math
 import os
 import urllib.request
+from datetime import datetime, timezone
 
 BASE = os.environ.get("RAG_BASE", "http://127.0.0.1:8080")
 KEY = os.environ.get("RAG_KEY", "")
@@ -244,14 +252,38 @@ def print_breakdowns(stats_out):
                   f"{e['precision@5']:>7}{e['ndcg']:>7}")
 
 
+def _provenance(set_path, raw, base_url):
+    """Run identity block for the GS_OUT file: when the run happened, against
+    which set file and API endpoint, and with which measurement parameters.
+
+    The set hash follows the same convention as gs_diag.py (md5 hexdigest of
+    the raw file bytes, computed once from the bytes already read for the
+    parse), so a stale copy of the set is spotted by comparing hashes. The
+    API key is never part of this block.
+    """
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "set_path": set_path,
+        "set_md5": hashlib.md5(raw).hexdigest(),
+        "base_url": base_url,
+        "top_k": TOP_K,
+        "budget": BUDGET,
+        "hybrid": HYBRID,
+        "model": MODEL,
+    }
+
+
 def main():
-    with open(SET_PATH, encoding="utf-8") as f:
-        doc = json.load(f)
+    with open(SET_PATH, "rb") as f:
+        raw = f.read()
+    doc = json.loads(raw)
     cases = doc["cases"] if isinstance(doc, dict) else doc
+    prov = _provenance(SET_PATH, raw, BASE)
     mode = {"1": "hybrid", "0": "dense"}.get(HYBRID, "default")
     if STRICT:
         mode += "+strict"
     print(f"golden set: {os.path.basename(SET_PATH)}, cases {len(cases)}, "
+          f"md5={prov['set_md5'][:8]}, base={BASE}, "
           f"top_k={TOP_K}, mode={mode}, budget={BUDGET}")
     per = evaluate(cases, dump=os.environ.get("GS_DUMP", "0") == "1")
     stats_out = stats(cases, per)
@@ -268,8 +300,9 @@ def main():
                 print(f"        | {t}")
     if os.environ.get("GS_OUT"):
         with open(os.environ["GS_OUT"], "w", encoding="utf-8") as f:
-            json.dump({"top_k": TOP_K, "mode": mode,
-                       "stats": stats(cases, per), "per": per}, f, ensure_ascii=False, indent=1)
+            json.dump({"top_k": TOP_K, "mode": mode, "provenance": prov,
+                       "stats": stats(cases, per), "per": per},
+                      f, ensure_ascii=False, indent=1)
 
 
 if __name__ == "__main__":
