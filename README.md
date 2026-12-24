@@ -50,13 +50,13 @@ These are example queries, not preloaded content or generated answers. The resul
 
 | Source | Searchable content |
 |---|---|
-| **Development platforms** | GitHub, GitLab, Bitbucket, Azure DevOps — repository code and configuration files, issues and pull requests |
-| **Trackers and knowledge bases** | YouTrack (including PDF/Office attachments), Jira, Confluence, Linear, Notion — issues, pages and technical documentation |
+| **Development platforms** | GitHub, GitLab, Bitbucket, Azure DevOps, Gitea — repository code and configuration files, issues and pull requests |
+| **Trackers and knowledge bases** | YouTrack (including PDF/Office attachments), Jira, Confluence, Linear, Notion, ServiceNow — issues, pages, technical documentation and knowledge base articles |
 | **Test management** | Kiwi TCMS, Qase, TestRail — test cases and test runs |
 | **Logs and incidents** | Configured local log files, Grafana Loki, Sentry — log entries and error reports |
 | **Search and databases** | Elasticsearch, OpenSearch, PostgreSQL, MySQL — index documents and database schemas |
 | **Files and storage** | Local files, Obsidian, S3 / MinIO, Nextcloud, SharePoint, Google Drive — text/code files, PDF and Office documents |
-| **Messaging** | Slack, Microsoft Teams, Discord, Telegram — channel and chat messages (one document per channel- or chat-day) |
+| **Messaging** | Slack, Microsoft Teams, Discord, Telegram, Mattermost — channel and chat messages (one document per channel- or chat-day; Mattermost — one document per message) |
 | **Web** | Web pages from an allowlist and RSS / Atom — page text and feed items |
 
 Each source is enabled with its own environment variables; the full source list with per-source configuration details is in [docs/SOURCES.md](docs/SOURCES.md). Only configured sources are indexed. You can add your own connector without rewriting the search engine. You can also group sources into separate knowledge bases and filter searches by project or knowledge base.
