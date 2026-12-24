@@ -80,10 +80,12 @@ def test_table_has_both_rows_and_dash_for_old_fields(gs, tmp_path, capsys):
     assert "| 0.55 |" in new_row
     assert "| 0.31 |" in new_row
     # old run: shared fields present, new fields rendered as an em dash
+    # (precision@5, nDCG, irrelevant_ratio + the set column: this file has
+    # no provenance block, so the set is unknown too)
     old_row = next(line for line in out.splitlines() if line.startswith("| run-old "))
     assert "| 48 |" in old_row
     assert "| 0.42 |" in old_row
-    assert old_row.count(MISSING) == 3  # precision@5, nDCG, irrelevant_ratio
+    assert old_row.count(MISSING) == 4
 
 
 def test_default_label_is_file_stem(gs, tmp_path, capsys):
@@ -174,3 +176,76 @@ def test_non_gs_out_file_is_harness_failure(gs, tmp_path):
 
 def test_no_input_is_harness_failure(gs):
     assert gs.main([]) == 2
+
+
+# ---------------- set column (provenance) ----------------
+
+SET_MD5 = "0123456789abcdef0123456789abcdef"
+
+
+def _with_provenance(doc, set_path="/srv/sets/golden-set.json", md5=SET_MD5):
+    """A deep copy of a GS_OUT document plus the provenance block that
+    gs_eval.py writes since the provenance increment."""
+    out = json.loads(json.dumps(doc))
+    out["provenance"] = {
+        "generated_at": "2026-12-24T10:00:00+00:00",
+        "set_path": set_path,
+        "set_md5": md5,
+        "base_url": "http://api:8080",
+        "top_k": doc.get("top_k"), "budget": 6000, "hybrid": "1", "model": "",
+    }
+    return out
+
+
+def _cells(row_line):
+    return [c.strip() for c in row_line.strip().strip("|").split("|")]
+
+
+def test_header_has_set_column_and_matching_separator(gs):
+    lines = gs.main_table([("run", _with_provenance(NEW_OUT))])
+    assert lines[0] == ("| configuration | set | cases | errors | r@1 | r@3 "
+                        "| r@5 | miss | MRR | precision@5 | nDCG "
+                        "| irrelevant_ratio |")
+    # 12 columns -> 13 pipe characters in the separator row
+    assert lines[1].count("|") == 13
+
+
+def test_set_column_is_em_dash_without_provenance(gs):
+    lines = gs.main_table([("run-old", OLD_OUT)])
+    assert _cells(lines[2])[1] == MISSING
+
+
+def test_set_column_renders_basename_and_short_md5(gs):
+    doc = _with_provenance(NEW_OUT, "/data/parts/golden-set-git.json")
+    lines = gs.main_table([("run-new", doc)])
+    assert _cells(lines[2])[1] == "golden-set-git.json,01234567"
+
+
+def test_mixed_pair_old_and_new_side_by_side(gs):
+    lines = gs.main_table([("run-old", OLD_OUT),
+                           ("run-new", _with_provenance(NEW_OUT))])
+    old_cells = _cells(lines[2])
+    new_cells = _cells(lines[3])
+    assert old_cells[1] == MISSING
+    assert new_cells[1] == "golden-set.json,01234567"
+    # both rows are complete regardless of the file generation
+    assert len(old_cells) == len(new_cells) == 12
+
+
+def test_set_column_falls_back_to_basename_without_md5(gs):
+    doc = _with_provenance(NEW_OUT)
+    del doc["provenance"]["set_md5"]
+    lines = gs.main_table([("run", doc)])
+    assert _cells(lines[2])[1] == "golden-set.json"
+
+
+def test_by_source_with_provenance_files(gs, tmp_path, capsys):
+    new_path = tmp_path / "run-new.json"
+    new_path.write_text(json.dumps(_with_provenance(NEW_OUT)), encoding="utf-8")
+    rc = gs.main([str(new_path), "--by", "source"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    # the main table carries the set column, group tables keep their shape
+    assert "| configuration | set |" in out
+    assert "### source: git" in out
+    assert "| configuration | cases | r@5 | miss | MRR |" in out
