@@ -103,6 +103,9 @@
 | `discord` | сообщения каналов (kind `message`) | `discord` | `{channel_id}:YYYY-MM-DD` (канал-день) |
 | `telegram` | сообщения чатов (kind `message`) | `telegram` | `{chat_id}:YYYY-MM-DD` (чат-день) |
 | `rss` | элементы лент (kind `page`) | `rss` | id элемента ленты (или ссылка, или sha1) |
+| `gitea` | issues и pull requests Gitea (kind `issue`, `pull_request`) | хост инстанса | `owner/repo#N` |
+| `mattermost` | корневые сообщения каналов Mattermost (kind `message`) | хост сервера | id сообщения |
+| `servicenow` | статьи базы знаний ServiceNow (kind `kb-article`) | хост инстанса | номер статьи (`KB0000001`; фолбэк `sys_id`) |
 
 Разделителей между источниками **нет**: один запрос смешивает код, тикеты и
 тест-кейсы. Если нужны только тикеты или только код — фильтруйте `source`.
