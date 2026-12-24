@@ -105,11 +105,11 @@ def test_sdk_reexports_are_the_originals():
 def test_sdk_import_is_lightweight_and_side_effect_free():
     """rag.sdk imports cleanly in a fresh process and pulls no heavy stacks in.
 
-    tiktoken is deliberately NOT in the heavy set: the built-in connectors
-    import ``rag.chunking`` (which needs tiktoken) at module level, and
-    tiktoken is pinned in the base images — it belongs to the stack the
-    plugin contract already assumes. Also: importing the SDK must not
-    trigger the plugin loader.
+    The source chain (rag.indexer.sources -> connectors -> rag.chunking ->
+    tiktoken) must NOT be imported either: tiktoken ships with the indexer
+    image but NOT with the web panel image, and plugins load in both — the
+    source-registry names are lazy (PEP 562) precisely for that. Also:
+    importing the SDK must not trigger the plugin loader.
     """
     repo_root = Path(__file__).resolve().parent.parent
     code = (
@@ -117,14 +117,36 @@ def test_sdk_import_is_lightweight_and_side_effect_free():
         "import rag.sdk\n"
         "from rag import plugins\n"
         "heavy = {'fastapi', 'httpx', 'mcp', 'fastembed', 'onnxruntime',\n"
-        "         'pypdf', 'docx', 'openpyxl', 'pptx'}\n"
+        "         'pypdf', 'docx', 'openpyxl', 'pptx', 'tiktoken'}\n"
         "leaked = sorted(heavy & set(sys.modules))\n"
         "assert not leaked, f'rag.sdk pulled in: {leaked}'\n"
+        "assert 'rag.indexer.sources' not in sys.modules, (\n"
+        "    'rag.sdk must not run the sources package init at import time')\n"
         "assert plugins._loaded is False, 'import must not load plugins'\n"
     )
     result = subprocess.run([sys.executable, "-c", code], cwd=repo_root,
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_sdk_lazy_source_names_resolve_and_cache():
+    """The lazy names resolve to the real objects and cache into the module
+    namespace (the from-import shape plugin authors use must work too)."""
+    from rag.indexer.sources import base as source_base
+    from rag.indexer.sources import registry as source_reg
+
+    assert "Source" not in vars(sdk) or vars(sdk)["Source"] is source_base.Source
+    assert sdk.Source is source_base.Source
+    assert sdk.Doc is source_base.Doc
+    assert sdk.register_source is source_reg.register_source
+    # cached: a second access goes through the module dict, not __getattr__
+    assert vars(sdk)["Source"] is source_base.Source
+
+    from rag.sdk import Doc as DocFromImport
+    assert DocFromImport is source_base.Doc
+
+    with pytest.raises(AttributeError):
+        sdk.no_such_name
 
 
 def test_plugin_api_decorator_sets_attribute_and_returns_same_callable():
