@@ -19,7 +19,7 @@ CPU/RAM и docker-операции по allow-list. Каталог эндпои�
 
 ```mermaid
 flowchart LR
-    web[web (rag-web)] -->|pause.json trigger.json rerank.json resources.json users.json schedule.json sources.json mcp_tools.json audit.jsonl| vol[(том rag-control)]
+    web[web (rag-web)] -->|pause.json trigger.json rerank.json resources.json users.json schedule.json sources.json mcp_tools.json models.json audit.jsonl| vol[(том rag-control)]
     vol -->|читает| idx[indexer (rag-indexer)]
     vol -->|читает| api[api (rag-api)]
     vol -->|читает| mcp[mcp (rag-mcp)]
@@ -43,6 +43,7 @@ flowchart LR
 | `schedule.json` | web | indexer | расписание индексации: `{"version": 1, "interval_sec"?, "window"?, "sync_on_start"?, "updated_at", "updated_by"}` |
 | `sources.json` | web | indexer | отключённые источники: `{"version": 1, "disabled": [...], "updated_at", "updated_by"}` |
 | `mcp_tools.json` | web | mcp | набор MCP tools: `{"version": 1, "tools": [...], "updated_at", "updated_by"}` |
+| `models.json` | web | indexer, web | план моделей эмбеддингов: `{"version": 1, "models": [{"name", "model", "dim", "default"?, "collection"?}, ...], "updated_at", "updated_by"}` |
 | `audit.jsonl` | web | web | append-only аудит команд (см. ниже) |
 
 В `docker-compose.yml` том смонтирован так: `web` — на запись, `indexer` — на
@@ -51,10 +52,10 @@ read-only (`rag-control:/control:ro`).
 
 ## Конфигурационные файлы: приоритет и fail-safe
 
-`users.json`, `schedule.json`, `sources.json` и `mcp_tools.json` — не команды, а
-конфигурация: панель (web) единственный писатель, потребители перечитывают
-файлы по stat с TTL 5 секунд (паттерн горячего reload ACL-стора). Правила
-одни для всех файлов:
+`users.json`, `schedule.json`, `sources.json`, `mcp_tools.json` и `models.json` —
+не команды, а конфигурация: панель (web) единственный писатель, потребители
+перечитывают файлы по stat с TTL 5 секунд (паттерн горячего reload ACL-стора).
+Правила одни для всех файлов:
 
 - приоритет значений: control-файл > переменная окружения > дефолт кода;
   отсутствие поля в файле — откат к env/дефолту;
@@ -82,6 +83,12 @@ read-only (`rag-control:/control:ro`).
   вызов инструмента вне набора отклоняется ошибкой `tool disabled by control
   configuration`; неизвестные имена в файле игнорируются с warning; удаление
   файла (`{"all": true}` из панели) возвращает env-базу `RAG_MCP_TOOLS`;
+- `models.json` — `models`: план моделей эмбеддингов (панельный аналог
+  `RAG_EMBED_MODELS`): записи валидируются строгими правилами индексатора
+  (`parse_embed_models`) при записи из панели и при старте индексатора;
+  приоритет control-файла над env; индексатор применяет план только при
+  старте, поэтому смена плана требует перезапуска индексатора и полной
+  переиндексации; чтение состояния — `GET/PUT /control/models` панели;
 - `users.json` — см. [WEB-PANEL.md](WEB-PANEL.md) (раздел «Пользователи в
   панели»): слияние с env `RAG_WEB_USERS`, приоритет env-имён, защита от
   lockout последнего `manage`-пользователя.

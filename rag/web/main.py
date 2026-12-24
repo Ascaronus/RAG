@@ -35,6 +35,11 @@ Endpoint map:
 - ``GET /control/mcp-tools`` / ``PUT /control/mcp-tools`` - the MCP tool
   set (mcp_tools.json on the control volume, runtime-filtered by the
   server; the PUT is manage-only, audited);
+- ``GET /control/models`` / ``PUT /control/models`` - the embedding-model
+  plan (models.json on the control volume; the GET also reports the
+  effective plan from the API and the known-models menu; the PUT is
+  manage-only, audited; applying a plan needs an indexer restart plus a
+  full re-index);
 - ``GET /control/backups`` / ``POST /control/backups`` /
   ``POST /control/backups/{name}/restore`` - backup bundles on the
   rag-backups volume (the writes are manage-only and audited; a restore
@@ -57,8 +62,8 @@ from pydantic import BaseModel
 
 from rag import __version__, control, events, plugins
 from rag.web import (acl_keys, auth, backups, clients, dockerctl, events_view,
-                     mcp_tools_view, progress, processors_view, proxy,
-                     resources, schedule_view, sources_view, users)
+                     mcp_tools_view, models_view, progress, processors_view,
+                     proxy, resources, schedule_view, sources_view, users)
 
 
 @asynccontextmanager
@@ -609,7 +614,7 @@ def control_sources_update(body: SourcesUpdateBody,
     return data
 
 
-# --- MCP tool set, backups, progress and processors --------------------------------------
+# --- MCP tool set, model plan, backups, progress and processors -------------------------
 #
 # The panel edits mcp_tools.json on the control volume — the MCP server
 # re-reads it by stat TTL and restricts tools/list plus the call guard at
@@ -624,6 +629,11 @@ def control_sources_update(body: SourcesUpdateBody,
 class McpToolsBody(BaseModel):
     tools: list[str] | None = None   # a non-empty subset of the known names
     all: bool = False                # true removes mcp_tools.json (env applies)
+
+
+class ModelsUpdateBody(BaseModel):
+    models: list[dict] | None = None  # the full plan (strict-validated)
+    all: bool = False                 # true removes models.json (env applies)
 
 
 class BackupCreateBody(BaseModel):
@@ -651,6 +661,28 @@ def control_mcp_tools_put(body: McpToolsBody,
         _audit(user, "mcp_tools_update", params, result="error")
         raise
     _audit(user, "mcp_tools_update", params)
+    return data
+
+
+@app.get("/control/models")
+def control_models_get(user: dict = Depends(auth.require_user)):
+    """The declared embedding-model plan, its source (control|env|default),
+    the effective plan from the API and the known-models menu."""
+    return models_view.models_state()
+
+
+@app.put("/control/models")
+def control_models_put(body: ModelsUpdateBody,
+                       user: dict = Depends(auth.require_manage)):
+    """Set the model plan ({"models":[...]}) or clear it ({"all":true});
+    a plan change needs an indexer restart plus a full re-index to apply."""
+    params = {"all": True} if body.all else {"models": body.models}
+    try:
+        data = models_view.apply_models(body.models, body.all, user["user"])
+    except HTTPException:
+        _audit(user, "models_update", params, result="error")
+        raise
+    _audit(user, "models_update", params)
     return data
 
 
