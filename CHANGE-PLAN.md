@@ -3206,3 +3206,22 @@ docs/BENCHMARKS.md — контракт внешних сервисов уточ
 **Тесты**: полный набор — 2471 passed, 3 skipped (+19 новых кейсов).
 Бамп версии 0.8.3a18 -> 0.8.3a19 (VERSION, `rag.__version__`, appVersion
 чарта).
+
+## Релиз: 0.8.3a19 (24 дек 2026)
+
+- **0.8.3a19** — тег v0.8.3a19 на релизном коммите ``chore(release): record
+  v0.8.3a19 release`` (поверх squash-слияния PR #85 (04cf056): «RAG-5
+  (фаза 4, инкремент 19): верификация интеграций и экосистема» выше; бамп
+  версии 0.8.3a18 -> 0.8.3a19). Релизный workflow (артефакты tar.gz + deb,
+  GitHub Release), publish workflow (образы api/indexer/mcp/web/ocr в GHCR,
+  теги 0.8.3a19 и latest). CI PR #85 и main: все зелёные.
+- Стенд: /opt/tamir-rag-new обновлён до 0.8.3a19; api health 200; панель
+  /health — version 0.8.3a19; версии-маркеры api/indexer/web — 0.8.3a19.
+- Полевой прогон verify-integrations.py на стенде: **10 PASS / 3 SKIP /
+  0 FAIL** (exit 0): rest_search_contract подтвердил контракт внешних
+  RAG-сервисов вживую (3 результата несут path/source/url);
+  mcp_tools_complete — все 13 канонических инструментов; ресурсы и промпты
+  — по 2; SKIP — Ollama ×2 (не задан) и mcp_auth (гейт `--require-key`;
+  на стенде RAG_MCP_REQUIRE_KEY выключен). Цикл индексатора после деплоя
+  чистый (модели загружены, инкрементальная синхронизация пошла).
+- Полный набор тестов: 2471 passed, 3 skipped (+19 кейсов инкремента).
