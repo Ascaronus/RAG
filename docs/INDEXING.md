@@ -243,8 +243,11 @@ Created, Modified; даты нормализуются в `YYYY-MM-DD`) и пр�
   расширения не предлагаются `available_exts()` и файлы пропускаются
   детерминированно.
 
-Любой локальной OCR-системой (Tesseract и т. п.) можно поднять sidecar-контейнер,
-отдающий этот multipart-контракт.
+В стеке есть собственный sidecar, реализующий этот контракт: Tesseract за
+HTTP-эндпоинтом (`rag/ocr/`, образ `rag-ocr`, compose-профиль `ocr`,
+stdlib-only). Включение — `docker compose --profile ocr up -d` и
+`RAG_OCR_URL=http://rag-ocr:8000/ocr` (подробности — [INSTALLATION.md](INSTALLATION.md)).
+Сторонний OCR-сервис по-прежнему можно использовать вместо него — контракт один.
 
 Эндпоинт настраивается переменными:
 

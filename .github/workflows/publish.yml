@@ -1,6 +1,6 @@
 name: Publish images
 
-# On every version tag: build the four service images and push them to GHCR.
+# On every version tag: build the service images and push them to GHCR.
 # Images are tagged with the version (v0.6.0 -> 0.6.0) and with "latest".
 
 on:
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [api, indexer, mcp, web]
+        service: [api, indexer, mcp, web, ocr]
     steps:
       - uses: actions/checkout@v4
 

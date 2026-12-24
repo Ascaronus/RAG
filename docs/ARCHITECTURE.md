@@ -136,8 +136,10 @@ Kiwi TCMS (JSON-RPC), Confluence, лог-файлы, веб-страницы б�
 (`gitops.py`) лежит в `rag/indexer/sources/` рядом с остальными коннекторами.
 Документы (PDF/Office/ODF/RTF/EPUB/сканы и изображения) проходят через
 экстракторы (`rag/indexer/extractors/`: `pdf.py`, `office.py`, stdlib-экстракторы
-`odf.py`/`rtf.py`/`epub.py`, `images.py` и опциональный внешний OCR —
-`ocr.py` при заданном `RAG_OCR_URL`). Бэкенды заменяемых компонентов поиска
+`odf.py`/`rtf.py`/`epub.py`, `images.py` и опциональный OCR —
+`ocr.py` при заданном `RAG_OCR_URL`; эндпоинтом может служить внешний сервис
+или встроенный локальный sidecar на Tesseract — `rag-ocr`, compose-профиль
+`ocr`). Бэкенды заменяемых компонентов поиска
 (эмбеддинги, реранкер, обработчики документов) создаются через реестр
 провайдеров (`rag/providers/`): см. [PROVIDERS.md](PROVIDERS.md).
 

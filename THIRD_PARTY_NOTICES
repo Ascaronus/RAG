@@ -69,6 +69,13 @@ Base images and external components
 - qdrant/qdrant:v1.16.0 (docker-compose and Helm chart): Apache-2.0
   (https://github.com/qdrant/qdrant). Pulled as an external service image;
   it is not redistributed by this project.
+- Local OCR sidecar (optional image, compose profile ``ocr``): system
+  packages invoked as subprocesses, each under its own license —
+  tesseract-ocr with the eng/rus data packs (Apache-2.0), poppler-utils
+  (GPL-2.0+), webp/dwebp (BSD-3-Clause) and leptonica (Apache-2.0-style, a
+  tesseract dependency). They are separate works, not linked into the
+  project code; source code is available from the respective Debian
+  packages. See docker/ocr.Dockerfile.
 
 Historical note
 ---------------
