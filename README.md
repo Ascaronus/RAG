@@ -84,7 +84,7 @@ The search combines meaning-based matching with keyword matching, including file
 |---|---|
 | Hybrid, multilingual search | Finds both conceptual matches and exact terms (BM25), combines rankings (RRF), and considers file paths and titles. The default model supports English, Russian and Serbian, among other languages. |
 | File relationships and reranking | Search can take relationships between files into account and optionally refine the relevance of retrieved results with a reranker. |
-| Measurable search quality | Ranking parameters were tuned on a labeled set of 172 queries; evaluation tools and benchmarks are included. |
+| Measurable search quality | Ranking parameters are calibrated on a labeled set of 234 queries; evaluation tools and benchmarks are included. |
 | Automatic indexing | Checks for changes every five minutes by default, reprocesses only changed content and preserves progress through failures. The interval and active hours, including overnight windows, are configurable. |
 | Automatic deduplication | Identical text is not embedded twice; stale copies are cleaned up from the index. |
 | Adaptive text splitting | An optional mode tries to split code and documents at natural boundaries rather than in the middle of a function or section. |
