@@ -3,12 +3,18 @@
 
 Runs a sequence of real HTTP checks against a running RAG deployment:
 
-* REST API:   ``GET /health`` and ``POST /search`` (the search check needs
-  an API key; without one it is reported as SKIP, not FAIL);
-* MCP server (streamable HTTP): the full handshake — ``initialize`` ->
+* REST API:   ``GET /health``, ``POST /search`` and the ``/search``
+  response contract - every hit must carry the top-level ``path`` /
+  ``source`` / ``url`` fields that external RAG services implement; the
+  search checks need an API key, without one they are SKIP, not FAIL;
+* MCP server (streamable HTTP): the full handshake - ``initialize`` ->
   ``notifications/initialized`` -> ``tools/list`` -> ``tools/call`` with
-  ``search_code``. Replies may arrive as plain JSON or as Server-Sent
-  Events (``data: {...}`` lines); both are parsed;
+  ``search_code``; the canonical tool set is checked for completeness (a
+  subset selected via ``RAG_MCP_TOOLS`` is a WARN), ``resources/list``
+  and ``prompts/list`` are listed, and with ``--require-key`` the auth
+  enforcement is probed (a keyless ``initialize`` must be rejected).
+  Replies may arrive as plain JSON or as Server-Sent Events (``data:
+  {...}`` lines); both are parsed;
 * Ollama (optional, opt-in): ``GET /api/version`` and a short
   ``POST /api/generate`` round-trip. The checks run only when an Ollama
   base URL is given (``--ollama-url`` / ``OLLAMA_URL``); generation runs
@@ -21,14 +27,15 @@ no check failed. The API key is never printed.
 
 Usage:
     python scripts/verify-integrations.py [--api-url URL] [--mcp-url URL]
-        [--ollama-url URL] [--model NAME] [--timeout SECONDS]
+        [--ollama-url URL] [--model NAME] [--timeout SECONDS] [--require-key]
 
 Environment:
     RAG_API_URL   REST API base URL (default http://127.0.0.1:8080)
     RAG_MCP_URL   streamable-HTTP MCP endpoint (default http://127.0.0.1:8081/mcp)
     OLLAMA_URL    Ollama base URL; when set, the Ollama checks are enabled
                   (typically http://127.0.0.1:11434)
-    RAG_API_KEY   API key sent as ``x-api-key`` (required for /search)
+    RAG_API_KEY   API key sent as ``x-api-key`` (required for /search; the
+                  --require-key auth probe sends it as ``Authorization: Bearer``)
 """
 from __future__ import annotations
 
@@ -47,6 +54,20 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_TIMEOUT = 10.0
 GENERATE_TIMEOUT = 120.0
 MCP_PROTOCOL_VERSION = "2025-06-18"
+
+# Canonical MCP tool list; mirrors rag/mcp/toolnames.py::TOOL_NAMES. The
+# script is standalone (stdlib only, no rag/ import), so the tuple is
+# duplicated here - the drift is guarded by tests/test_verify_integrations.py.
+_EXPECTED_TOOLS = (
+    "search_code", "list_repos", "search", "search_issues", "search_test_cases",
+    "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
+    "get_index_status", "get_source_status", "get_document", "get_related",
+)
+
+# Contract fields every /search hit must carry at the top level: the shape
+# external RAG services implement to plug into the eval harnesses (see the
+# "External RAG services" section of docs/BENCHMARKS.md).
+_CONTRACT_FIELDS = ("path", "source", "url")
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -96,6 +117,7 @@ class Config:
         api_key: str = "",
         timeout: float = DEFAULT_TIMEOUT,
         generate_timeout: float = GENERATE_TIMEOUT,
+        require_key: bool = False,
         mcp_session_id: str = "",
     ) -> None:
         self.api_url = api_url
@@ -105,6 +127,7 @@ class Config:
         self.api_key = api_key
         self.timeout = timeout
         self.generate_timeout = generate_timeout
+        self.require_key = require_key
         self.mcp_session_id = mcp_session_id
 
 
@@ -193,6 +216,13 @@ def _mcp_post(config: Config, payload: dict) -> _RawResponse:
     headers = {"Accept": "application/json, text/event-stream"}
     if config.mcp_session_id:
         headers["mcp-session-id"] = config.mcp_session_id
+    if config.api_key:
+        # MCP client key: rag/mcp/auth.py accepts Authorization: Bearer (the
+        # MCP convention) or X-API-Key and binds it to the session at
+        # initialize time. With RAG_MCP_REQUIRE_KEY=on a keyless server
+        # rejects every request, so the whole MCP check family authenticates
+        # once a key is configured; servers without enforcement ignore it.
+        headers["Authorization"] = f"Bearer {config.api_key}"
     return _request("POST", config.mcp_url, headers=headers, data=payload,
                     timeout=config.timeout)
 
@@ -232,6 +262,45 @@ def check_rest_search(config: Config) -> Result:
     if not results:
         return Result(WARN, name, "index empty: 0 results for 'backup restore'")
     return Result(PASS, name, f"{len(results)} result(s) for 'backup restore'")
+
+
+def check_rest_search_contract(config: Config) -> Result:
+    name = "rest_search_contract"
+    if not config.api_key:
+        return Result(SKIP, name, "no API key: set RAG_API_KEY to run this check")
+    url = config.api_url.rstrip("/") + "/search"
+    # Same body as rest_search: the contract is validated on the same request.
+    payload = {"query": "backup restore", "top_k": 3}
+    try:
+        resp = _request("POST", url, headers={"x-api-key": config.api_key},
+                        data=payload, timeout=config.timeout)
+    except _NetworkError as exc:
+        return Result(FAIL, name, str(exc))
+    if resp.status != 200:
+        return Result(FAIL, name, f"HTTP {resp.status} from {url}")
+    body = _parse_json(resp.text)
+    results = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(results, list):
+        return Result(FAIL, name, f"HTTP 200 but no 'results' list in the body from {url}")
+    if not results:
+        return Result(WARN, name, "cannot validate contract on empty results")
+    # Every hit must carry the contract fields at the top level; the first
+    # offenders are reported so the detail stays readable.
+    problems = []
+    for i, item in enumerate(results):
+        if not isinstance(item, dict):
+            problems.append(f"result[{i}] is not an object")
+        else:
+            missing = [f for f in _CONTRACT_FIELDS if f not in item]
+            if missing:
+                problems.append(f"result[{i}] missing: {', '.join(missing)}")
+        if len(problems) >= 3:
+            break
+    if problems:
+        return Result(FAIL, name, "; ".join(problems))
+    return Result(PASS, name,
+                  f"contract OK: {len(results)} result(s) carry "
+                  f"{'/'.join(_CONTRACT_FIELDS)}")
 
 
 def check_mcp_initialize(config: Config) -> Result:
@@ -306,6 +375,78 @@ def check_mcp_tools_list(config: Config) -> Result:
     return Result(PASS, name, f"{len(tools)} tool(s): {', '.join(sorted(names))}")
 
 
+def check_mcp_tools_complete(config: Config) -> Result:
+    name = "mcp_tools_complete"
+    payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+    try:
+        resp = _mcp_post(config, payload)
+    except _NetworkError as exc:
+        return Result(FAIL, name, str(exc))
+    if resp.status != 200:
+        return Result(FAIL, name, f"HTTP {resp.status} from {config.mcp_url}")
+    body = _parse_mcp_reply(resp.text, _header(resp, "Content-Type"))
+    result = body.get("result") if isinstance(body, dict) else None
+    tools = result.get("tools") if isinstance(result, dict) else None
+    if not isinstance(tools, list):
+        return Result(FAIL, name, "tools/list returned no 'tools' array")
+    names = {t.get("name", "") for t in tools if isinstance(t, dict)}
+    missing = [t for t in _EXPECTED_TOOLS if t not in names]
+    if not missing:
+        return Result(PASS, name, f"all {len(_EXPECTED_TOOLS)} canonical tools present")
+    # A subset is legitimate: RAG_MCP_TOOLS / the control file can narrow the
+    # registered set, so this warns instead of failing. An empty list is
+    # already a FAIL in mcp_tools_list.
+    return Result(WARN, name,
+                  f"{len(missing)} of {len(_EXPECTED_TOOLS)} canonical tools missing "
+                  f"(RAG_MCP_TOOLS subset?): {', '.join(missing)}")
+
+
+def check_mcp_resources_list(config: Config) -> Result:
+    name = "mcp_resources_list"
+    payload = {"jsonrpc": "2.0", "id": 4, "method": "resources/list"}
+    try:
+        resp = _mcp_post(config, payload)
+    except _NetworkError as exc:
+        return Result(FAIL, name, str(exc))
+    if resp.status != 200:
+        return Result(FAIL, name, f"HTTP {resp.status} from {config.mcp_url}")
+    body = _parse_mcp_reply(resp.text, _header(resp, "Content-Type"))
+    if not isinstance(body, dict):
+        return Result(FAIL, name, "empty or unparseable resources/list reply")
+    if body.get("error"):
+        return Result(FAIL, name, f"JSON-RPC error: {body['error']}")
+    result = body.get("result")
+    resources = result.get("resources") if isinstance(result, dict) else None
+    if not isinstance(resources, list):
+        return Result(FAIL, name, "resources/list carries no 'resources' array")
+    if not resources:
+        return Result(WARN, name, "resources/list returned 0 resources")
+    return Result(PASS, name, f"{len(resources)} resource(s)")
+
+
+def check_mcp_prompts_list(config: Config) -> Result:
+    name = "mcp_prompts_list"
+    payload = {"jsonrpc": "2.0", "id": 5, "method": "prompts/list"}
+    try:
+        resp = _mcp_post(config, payload)
+    except _NetworkError as exc:
+        return Result(FAIL, name, str(exc))
+    if resp.status != 200:
+        return Result(FAIL, name, f"HTTP {resp.status} from {config.mcp_url}")
+    body = _parse_mcp_reply(resp.text, _header(resp, "Content-Type"))
+    if not isinstance(body, dict):
+        return Result(FAIL, name, "empty or unparseable prompts/list reply")
+    if body.get("error"):
+        return Result(FAIL, name, f"JSON-RPC error: {body['error']}")
+    result = body.get("result")
+    prompts = result.get("prompts") if isinstance(result, dict) else None
+    if not isinstance(prompts, list):
+        return Result(FAIL, name, "prompts/list carries no 'prompts' array")
+    if not prompts:
+        return Result(WARN, name, "prompts/list returned 0 prompts")
+    return Result(PASS, name, f"{len(prompts)} prompt(s)")
+
+
 def check_mcp_tool_call(config: Config) -> Result:
     name = "mcp_tool_call"
     # The MCP tool parameter is ``limit`` (unlike the REST /search endpoint).
@@ -339,6 +480,59 @@ def check_mcp_tool_call(config: Config) -> Result:
     if not text.strip():
         return Result(WARN, name, "search_code returned empty content (index empty?)")
     return Result(PASS, name, f"search_code returned {len(text)} char(s) of content")
+
+
+def check_mcp_auth(config: Config) -> Result:
+    """Probe the MCP client-key enforcement (opt-in via --require-key).
+
+    While RAG_MCP_REQUIRE_KEY is on the server rejects keyless requests with
+    401 before a session is created (rag/mcp/auth.py, docs/MCP.md); the probe
+    replays both halves: a keyless ``initialize`` must be rejected, and the
+    same ``initialize`` with ``Authorization: Bearer <key>`` must succeed.
+    The session state is left untouched and the key is never printed.
+    """
+    name = "mcp_auth"
+    if not config.require_key:
+        return Result(SKIP, name, "auth check disabled (pass --require-key)")
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "verify-integrations-auth", "version": "1.0.0"},
+        },
+    }
+    headers = {"Accept": "application/json, text/event-stream"}
+    try:
+        resp = _request("POST", config.mcp_url, headers=headers,
+                        data=payload, timeout=config.timeout)
+    except _NetworkError as exc:
+        return Result(FAIL, name, str(exc))
+    if resp.status not in (401, 403):
+        return Result(FAIL, name,
+                      f"auth not enforced: keyless initialize got HTTP {resp.status}")
+    keyless_status = resp.status
+    if not config.api_key:
+        return Result(WARN, name,
+                      f"keyless initialize rejected (HTTP {keyless_status}); "
+                      "set RAG_API_KEY to verify the with-key path")
+    headers["Authorization"] = f"Bearer {config.api_key}"
+    try:
+        resp = _request("POST", config.mcp_url, headers=headers,
+                        data=payload, timeout=config.timeout)
+    except _NetworkError as exc:
+        return Result(FAIL, name, str(exc))
+    if resp.status != 200:
+        return Result(FAIL, name, f"initialize with key rejected: HTTP {resp.status}")
+    body = _parse_mcp_reply(resp.text, _header(resp, "Content-Type"))
+    result = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(result, dict):
+        return Result(FAIL, name, "initialize with key carries no 'result' object")
+    return Result(PASS, name,
+                  f"keyless initialize rejected (HTTP {keyless_status}); "
+                  "with-key initialize succeeded")
 
 
 def check_ollama_version(config: Config) -> Result:
@@ -388,10 +582,15 @@ def check_ollama_generate(config: Config) -> Result:
 CHECKS: tuple[Callable[[Config], Result], ...] = (
     check_rest_health,
     check_rest_search,
+    check_rest_search_contract,
     check_mcp_initialize,
     check_mcp_initialized_notify,
     check_mcp_tools_list,
+    check_mcp_tools_complete,
+    check_mcp_resources_list,
+    check_mcp_prompts_list,
     check_mcp_tool_call,
+    check_mcp_auth,
     check_ollama_version,
     check_ollama_generate,
 )
@@ -432,6 +631,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=None,
                         help=f"per-request timeout in seconds (default {DEFAULT_TIMEOUT:g}; "
                              f"the generation check defaults to {GENERATE_TIMEOUT:g}s)")
+    parser.add_argument("--require-key", action="store_true",
+                        help="probe the MCP auth enforcement: a keyless initialize must "
+                             "be rejected (the server runs with RAG_MCP_REQUIRE_KEY=on); "
+                             "the check is skipped without this flag")
     return parser.parse_args(argv)
 
 
@@ -447,6 +650,7 @@ def build_config(args: argparse.Namespace) -> Config:
         api_key=os.environ.get("RAG_API_KEY", ""),
         timeout=timeout,
         generate_timeout=generate_timeout,
+        require_key=bool(args.require_key),
     )
 
 

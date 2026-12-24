@@ -958,21 +958,35 @@ Dify подключится, импортирует инструменты, и �
 стандартная библиотека Python (urllib/json/argparse) — запускается везде, где
 есть Python 3.10+, включая образ `rag-test`. Ключ API не печатается.
 
-### Что проверяет (8 проверок)
+### Что проверяет (13 проверок)
 
 | Проверка | Что делает | Условия запуска |
 |---|---|---|
 | `rest_health` | `GET /health` → 200 | всегда |
 | `rest_search` | `POST /search` с `x-api-key`, ждёт список `results` | нужен `RAG_API_KEY`, иначе SKIP |
+| `rest_search_contract` | форма каждого элемента `results`: верхнеуровневые поля `path`, `source`, `url` | нужен `RAG_API_KEY`, иначе SKIP; пустой `results` → WARN |
 | `mcp_initialize` | MCP `initialize` → serverInfo `rag`, протокол, заголовок `mcp-session-id` | всегда |
 | `mcp_initialized_notify` | `notifications/initialized` → 200/202/204 | после initialize |
 | `mcp_tools_list` | `tools/list` → непустой набор, обязательны `search_code` и `search` | после initialize |
+| `mcp_tools_complete` | `tools/list` содержит все 13 канонических имён инструментов | подмножество (`RAG_MCP_TOOLS` / control-файл) → WARN |
+| `mcp_resources_list` | `resources/list` → непустой массив (`rag://status`, `rag://sources`) | пустой массив → WARN |
+| `mcp_prompts_list` | `prompts/list` → непустой массив (`investigate_issue`, `explore_repo`) | пустой массив → WARN |
 | `mcp_tool_call` | `tools/call search_code` → контент без ошибки | индекс пуст → WARN |
+| `mcp_auth` | `initialize` без ключа → 401/403; тот же `initialize` с `Authorization: Bearer` → 200 | только с `--require-key`, иначе SKIP |
 | `ollama_version` | `GET /api/version` Ollama | только с `--ollama-url` / `OLLAMA_URL` |
 | `ollama_generate` | короткий `/api/generate` (`think: false`) | только с `--model` |
 
 Ответы MCP парсятся и как plain JSON, и как SSE (`data: {...}` строки) —
-оба варианта streamable HTTP поддерживаются.
+оба варианта streamable HTTP поддерживаются. При заданном `RAG_API_KEY`
+скрипт посылает ключ заголовком `Authorization: Bearer` во всех MCP-запросах
+(сервер привязывает ключ к сессии на `initialize`, см. `rag/mcp/auth.py`),
+поэтому весь MCP-набор проверок проходит и против сервера с включённым
+`RAG_MCP_REQUIRE_KEY=on`.
+
+Проверка `rest_search_contract` машиночно проверяет тот самый контракт, за
+который внешние RAG-сервисы подключаются к харнессам eval: каждый элемент
+массива `results` обязан нести верхнеуровневые поля `path`, `source`, `url`
+(см. [BENCHMARKS.md, раздел «Внешние RAG-сервисы»](BENCHMARKS.md#внешние-rag-сервисы)).
 
 ### Запуск
 
@@ -997,15 +1011,20 @@ docker run --rm \
 
 Переменные окружения: `RAG_API_URL`, `RAG_MCP_URL`, `OLLAMA_URL`,
 `RAG_API_KEY`. Флаги: `--api-url`, `--mcp-url`, `--ollama-url`, `--model`,
-`--timeout` (секунды; для генерации отдельный дефолт 120 с).
+`--timeout` (секунды; для генерации отдельный дефолт 120 с), `--require-key`
+(включает проверку `mcp_auth`: сервер работает с `RAG_MCP_REQUIRE_KEY=on`,
+поэтому `initialize` без ключа обязан получить 401/403).
 
 ### Как читать вывод
 
 Каждая проверка — строка `STATUS  name: detail`, где STATUS — `PASS` / `FAIL`
 / `SKIP` / `WARN`. Код выхода: **0**, если FAIL нет (SKIP и WARN на код
 выхода не влияют), иначе 1. `SKIP` — проверка не запускалась (нет ключа, не
-задан Ollama); `WARN` — сервер жив, но данных нет (пустой индекс) или модель
-молчит.
+задан Ollama, не передан `--require-key`); `WARN` — сервер жив, но данных нет
+(пустой индекс, пустые `results` / `resources` / `prompts`, молчит модель) или
+набор инструментов — подмножество канонического: ограничение через
+control-файл или `RAG_MCP_TOOLS` — легитимная конфигурация, поэтому WARN, а
+не FAIL.
 
 **Пригодность для CI:** скрипт пригоден как smoke-проверка после деплоя —
 детерминированный, без зависимостей, с машинночитаемым кодом выхода; Ollama-
