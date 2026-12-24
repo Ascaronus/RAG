@@ -14,6 +14,7 @@ intermediate is looked up in the graph, its presence in the results is never
 required. A pair with no route in the graph (direct or 1-hop) gets no bonus.
 """
 import json
+import os
 import types
 
 import pytest
@@ -402,6 +403,13 @@ def test_search_graph_reread_after_ttl_expiry(monkeypatch, tmp_path, repos_dir):
     first = search_svc.run_search(_req(), channel="test")
     assert _scores(first)["b.py"] == pytest.approx(0.15)
     graph_store.update_repo_graph("org/repo", "c1", {"a.py": []})
+    # The mtime shortcut ("unchanged file: keep the parsed graph") must not
+    # hide the change: on coarse-granularity filesystems two fast writes can
+    # land on the same mtime tick, and the stale graph would be served. Bump
+    # the mtime by 1 ms so "the file changed" holds by construction.
+    gp = repos_dir / "graph.json"
+    st = gp.stat()
+    os.utime(gp, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
     second = search_svc.run_search(_req(), channel="test")
     assert _scores(second)["b.py"] == pytest.approx(0.1)
 
