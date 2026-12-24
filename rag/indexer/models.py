@@ -22,12 +22,19 @@ the per-entry collections are only consistent after a complete rebuild.
 Validation is strict and fails fast (``EmbedModelsError``, a ``ValueError``):
 a broken model config must stop the indexer at startup, not silently index
 with the wrong dimension.
+
+The same entries can be declared from the panel instead of the environment:
+``models.json`` on the control volume (``control.get_model_plan``) wins over
+``RAG_EMBED_MODELS``, which wins over the single-model default (the priority
+is applied in :func:`active_models`; a broken declared plan falls back to env
+fail-safe). Applying a panel-declared plan needs an indexer restart plus a
+full re-index, exactly like an env change.
 """
 import json
 import os
 import re
 
-from rag import config
+from rag import config, control
 
 # Qdrant collection names allow [0-9a-zA-Z_-] (and dots/underscores in newer
 # versions); the id is also embedded into "code_<name>", so keep it strict.
@@ -115,11 +122,23 @@ def default_entry() -> dict:
 def active_models() -> list[dict]:
     """The planned model/collection entries.
 
-    ``RAG_EMBED_MODELS`` when set and valid, otherwise the single-model
-    fallback (the historical behaviour, byte-for-byte). Raises
-    ``EmbedModelsError`` on an invalid config — the indexer must not start with
-    a broken model plan.
+    Priority: the panel-declared plan (``models.json`` on the control volume,
+    via ``control.get_model_plan``) > the ``RAG_EMBED_MODELS`` env baseline >
+    the single-model default fallback (the historical behaviour, byte-for-byte).
+    A declared plan that fails semantic validation falls back to env (fail-safe:
+    a broken control file must never stop the indexer). Raises EmbedModelsError
+    only when the env baseline itself is invalid.
+
+    NOTE: the indexer builds providers from this plan ONCE at startup; applying
+    a plan change therefore needs an indexer restart plus a full re-index (the
+    per-entry collections are only consistent after a complete rebuild).
     """
+    controlled = control.get_model_plan()
+    if controlled is not None:
+        try:
+            return parse_embed_models(json.dumps(controlled))
+        except EmbedModelsError:
+            pass  # broken declared plan -> fail safe back to env
     return parse_embed_models(os.environ.get("RAG_EMBED_MODELS", "")) or [default_entry()]
 
 

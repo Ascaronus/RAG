@@ -29,14 +29,19 @@ Files:
 
 Configuration files (state, not one-shot commands; the panel is the only
 writer, consumers re-read them by stat with a TTL — see
-:func:`get_schedule` / :func:`get_disabled_sources` / :func:`get_mcp_tools`
-and ``rag/web/users.py`` for the users store):
+:func:`get_schedule` / :func:`get_disabled_sources` / :func:`get_mcp_tools` /
+:func:`get_model_plan` and ``rag/web/users.py`` for the users store):
 
 - ``users.json``      — panel users: {"version": 1, "users": [...]};
 - ``schedule.json``   — indexer schedule overrides: {"version": 1,
   "interval_sec"?, "window"?, "sync_on_start"?, "updated_at", "updated_by"};
 - ``sources.json``    — disabled sources: {"version": 1, "disabled": [...], ...};
-- ``mcp_tools.json``  — MCP tool set: {"version": 1, "tools": [...], ...}.
+- ``mcp_tools.json``  — MCP tool set: {"version": 1, "tools": [...], ...};
+- ``models.json``     — embedding-model plan: {"version": 1,
+  "models": [{"name", "model", "dim", "default"?, "collection"?}, ...],
+  "updated_at", "updated_by"} — the panel-declared plan the indexer applies
+  at startup (control > env ``RAG_EMBED_MODELS`` > the single-model default;
+  a change needs an indexer restart plus a full re-index).
 
 Hard rule: a command is only ever one of the allow-listed operations
 (``ALLOWED_DOCKER_OPS`` / ``ALLOWED_SERVICES`` for the docker actions the
@@ -209,9 +214,10 @@ def set_rerank(mode: str, requested_by: str, command_id: str = "") -> dict:
 
 # --- panel-managed config files (TTL-cached, fail-safe) ----------------------------------
 #
-# users.json / schedule.json / sources.json / mcp_tools.json are configuration,
-# not one-shot commands: the panel (web) is the only writer, consumers re-read
-# them by stat with a TTL (the get_acl_store pattern in rag/api/deps.py).
+# users.json / schedule.json / sources.json / mcp_tools.json / models.json
+# are configuration, not one-shot commands: the panel (web) is the only writer,
+# consumers re-read them by stat with a TTL (the get_acl_store pattern in
+# rag/api/deps.py).
 # Priority is uniform: control file > environment variable > code default; a
 # missing field falls back to env. A broken file never takes a consumer down:
 # the previous behaviour (env/default) applies and the problem is logged once
@@ -384,6 +390,30 @@ def get_mcp_tools() -> list[str] | None:
         return names
 
     return _read_config_cached("mcp_tools.json", validate)
+
+
+def get_model_plan() -> list | None:
+    """The embedding-model plan declared from the panel (models.json), or None.
+
+    Structural read only (the payload must be a non-empty list); the
+    authoritative semantic validation (names/dims/collections/default) is
+    ``rag.indexer.models.parse_embed_models`` applied by ``active_models()``.
+    An empty list counts as broken (the same fail-safe rule as the MCP tool
+    set: a malformed file must never empty the plan — the env baseline
+    applies instead). A missing/broken file means None (env > default
+    applies). Priority: control file > env > default. Stdlib-only on
+    purpose: control.py is imported by every service and must not pull the
+    indexer package.
+    """
+    def validate(data: dict) -> list:
+        raw = data.get("models")
+        if not isinstance(raw, list):
+            raise ValueError("models must be a list of plan entries")
+        if not raw:
+            raise ValueError("models must not be empty")
+        return raw
+
+    return _read_config_cached("models.json", validate)
 
 
 # --- audit ---------------------------------------------------------------------------

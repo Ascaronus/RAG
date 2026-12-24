@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rag-plugin-echo-source"
+version = "0.1.0"
+description = "Example rag plugin: a demo source connector registered through entry points"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+
+# No runtime dependencies: the rag stack (the SDK module, the registries and
+# the indexer itself) is provided by the host environment — the indexer image
+# or the deployment that runs `python -m rag.indexer`. A plugin must not
+# re-pin the stack; it only extends it.
+
+[project.entry-points."rag.plugins"]
+echo-source = "echo_source.rag_plugin:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]

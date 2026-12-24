@@ -18,7 +18,15 @@ import)::
         @register_source("my-connector")
         def create(env): ...
 
-Supported registration targets (all public, all import-safe):
+Supported registration targets (all public, all import-safe). The recommended
+import point for plugin authors is ``rag.sdk`` — the public SDK layer that
+re-exports the registries, the contracts and the versioning helpers::
+
+    from rag import sdk
+
+    @sdk.plugin_api(sdk.PLUGIN_API_VERSION)
+    def register():
+        ...
 
 - ``rag.indexer.sources.registry.register_source`` — new data sources;
 - ``rag.providers.registry.register_provider`` — embedding/reranker/
@@ -33,13 +41,40 @@ sites are ``rag.indexer.main`` (before the first cycle) and the web panel
 lifespan; the API and MCP images do not use the source/processor registries
 and do not load plugins.
 
-This is the plugin SEAM (discover-and-register), not the Phase-4 plugin SDK:
-there is no plugin catalog, no sandboxing and no version negotiation — the
-trust model is the usual one for installed Python code.
+Version negotiation lives in the SDK layer (``rag.sdk``): plugin authors may
+decorate their register callable with ``@plugin_api(PLUGIN_API_VERSION)``;
+the loader skips a callable that declares a different API version with a
+clear warning, and a callable WITHOUT the declaration keeps the historical
+behaviour (loaded as a version-1 plugin) — the SDK is additive, existing
+entry points are unaffected. There is still no plugin catalog and no
+sandboxing — deliberate: the trust model is the usual one for installed
+Python code. Author guide: docs/PLUGIN-SDK.md; runnable examples:
+examples/plugins/.
 """
 import sys
 
 PLUGIN_GROUP = "rag.plugins"
+
+# The plugin contract version this stack implements. Bumped ONLY on breaking
+# changes to the registration contract (signatures of the public registries,
+# the Source/Doc/DocumentProcessor interfaces, the entry-point protocol);
+# additive changes keep the same number.
+PLUGIN_API_VERSION = 1
+
+
+def plugin_api(version: int):
+    """Decorator: declare the plugin API version a register callable targets.
+
+    The loader compares the declared version with PLUGIN_API_VERSION and
+    skips a mismatch with a clear warning. Callables WITHOUT the attribute
+    keep the historical behaviour (loaded as version-1 plugins): the SDK is
+    additive, existing entry points are unaffected.
+    """
+    def deco(func):
+        func.__rag_plugin_api__ = version
+        return func
+    return deco
+
 
 # loaded at most once per process (the registries are process-global)
 _loaded = False
@@ -57,8 +92,9 @@ def load_plugins() -> list[str]:
     """Load every ``rag.plugins`` entry point once; return the loaded names.
 
     Never raises: a discovery failure returns the empty list, and a failing
-    entry point is reported as a warning and skipped — the stack keeps
-    running with the built-in components only.
+    entry point — or one declaring a different plugin API version — is
+    reported as a warning and skipped, so the stack keeps running with the
+    built-in components only.
     """
     global _loaded
     if _loaded:
@@ -73,7 +109,15 @@ def load_plugins() -> list[str]:
     failed = 0
     for entry in entries:
         try:
-            entry.load()()
+            func = entry.load()
+            declared = getattr(func, "__rag_plugin_api__", None)
+            if declared is not None and declared != PLUGIN_API_VERSION:
+                failed += 1
+                print(f"plugins: entry point {entry.name!r} targets plugin API "
+                      f"v{declared}, this stack implements v{PLUGIN_API_VERSION} "
+                      f"— skipped", file=sys.stderr, flush=True)
+                continue
+            func()
         except Exception as e:
             failed += 1
             print(f"plugins: entry point {entry.name!r} failed: {e}",

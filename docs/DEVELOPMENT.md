@@ -92,6 +92,9 @@ RAG/
 ├── sdk/
 │   ├── python/              # SDK без зависимостей (rag_client.py, stdlib only)
 │   └── typescript/          # SDK на fetch (rag-client.ts, Node 18+)
+├── examples/                # примеры плагинов (src-layout-пакеты с entry points
+│                            #   группы rag.plugins): echo-source, wiki-processor;
+│                            #   гайд — docs/PLUGIN-SDK.md
 ├── scripts/                 # install.sh, install.ps1, backup.sh, restore.sh, package.sh (tar/deb)
 ├── docker/                  # Dockerfile'ы сервисов + закреплённые requirements
 │                            #   (indexer.Dockerfile, api.Dockerfile, mcp.Dockerfile, web.Dockerfile,
@@ -175,6 +178,7 @@ RAG_LIVE_BASE_URL=http://127.0.0.1:8080 pytest -m live
 | свежесть индекса | `test_freshness_api.py`, `test_freshness_state.py` |
 | веб-панель | `test_web.py`, `test_web_overview.py`, `test_web_connection.py`, `test_web_resources.py` |
 | источники | `test_sources_ext.py`, `test_sources_youtrack.py`, `test_github.py`, `test_local_files.py`, `test_notion.py`, `test_s3.py`, `test_slack.py`, `test_gdrive.py` |
+| плагины и SDK | `test_plugins.py` (загрузчик entry points), `test_plugin_sdk.py` (версионирование контракта, `rag.sdk`, примеры из `examples/plugins/`) |
 | распределённая индексация | `test_distributed.py` |
 | изоляция по арендаторам | `test_tenant.py` (имена коллекций, fan-out, гейт ключей), `test_tenant_api.py` (слияние fan-out на границе API), `test_tenant_indexer.py` (маршрутизация write path по kb) |
 | квоты и лимиты | `test_quotas.py` (RPM на principal, токенов в сутки, кап точек) |
@@ -291,6 +295,7 @@ Kubernetes — Helm chart в [`deploy/k8s/`](../deploy/k8s/).
 - [API.md](API.md) · [MCP.md](MCP.md) — эндпоинты и подключение агентов
 - [ARCHITECTURE.md](ARCHITECTURE.md) — компоненты и взаимодействие сервисов
 - [AGENTS.md](AGENTS.md) — детали для ИИ-агентов · [FAQ.md](FAQ.md)
+- [PLUGIN-SDK.md](PLUGIN-SDK.md) — Plugin SDK: сторонние пакеты через entry points
 - Корень: [`CONTRIBUTING.md`](../CONTRIBUTING.md),
   [`CHANGE-PLAN.md`](../CHANGE-PLAN.md), [`pyproject.toml`](../pyproject.toml),
   [`../.env.example`](../.env.example), [`../docker-compose.yml`](../docker-compose.yml)

@@ -127,8 +127,8 @@ env-файла, и `$` в хэше будет съеден. Пример кар�
 
 | Право | Что даёт |
 |---|---|
-| Аутентификация (любая валидная сессия) | Чтение: `/overview`, `/api/status`, `/api/metrics`, `/events/*`, `/connection`, `/resources`, `/control/state`, `/control/progress`, `/control/processors`, `GET /control/schedule`, `GET /control/sources`, `GET /control/mcp-tools`, `GET /control/backups`, `/auth/me` |
-| Роль `manage` | Управляющие действия: `/control/pause`, `/control/sync`, `/control/rerank`, `/control/docker`, `/control/audit`, `POST /resources`, `/control/users*`, `PUT /control/schedule`, `PUT /control/sources`, `PUT /control/mcp-tools`, `POST /control/backups`, `POST /control/backups/{name}/restore` |
+| Аутентификация (любая валидная сессия) | Чтение: `/overview`, `/api/status`, `/api/metrics`, `/events/*`, `/connection`, `/resources`, `/control/state`, `/control/progress`, `/control/processors`, `GET /control/schedule`, `GET /control/sources`, `GET /control/mcp-tools`, `GET /control/models`, `GET /control/backups`, `/auth/me` |
+| Роль `manage` | Управляющие действия: `/control/pause`, `/control/sync`, `/control/rerank`, `/control/docker`, `/control/audit`, `POST /resources`, `/control/users*`, `PUT /control/schedule`, `PUT /control/sources`, `PUT /control/mcp-tools`, `PUT /control/models`, `POST /control/backups`, `POST /control/backups/{name}/restore` |
 | Право `sensitive` (отдельное, не роль) | Полные превью запросов и детали ошибок в журнале событий; полные значения API-ключей и ключ в curl-сниппетах на `/connection` |
 
 Механика:
@@ -181,6 +181,8 @@ env-файла, и `$` в хэше будет съеден. Пример кар�
 | `PUT` | `/control/sources` | manage | Задать отключённые источники (`sources.json`) |
 | `GET` | `/control/mcp-tools` | user | Фактический набор MCP tools + источник (control/env/all) |
 | `PUT` | `/control/mcp-tools` | manage | Задать набор (`mcp_tools.json`) или сброс `{"all": true}` |
+| `GET` | `/control/models` | user | План моделей эмбеддингов + источник (control/env/default), фактический план из `/status`, каталог известных моделей |
+| `PUT` | `/control/models` | manage | Задать план (`models.json`) или сброс `{"all": true}`; применение — рестарт индексатора + полная переиндексация |
 | `GET` | `/control/backups` | user | Бандлы резервных копий (чтение `manifest.json`) |
 | `POST` | `/control/backups` | manage | Снять снапшот-бандл через контейнер api |
 | `POST` | `/control/backups/{name}/restore` | manage | Восстановить бандл (обязателен `{"confirm": true}`) |
@@ -581,6 +583,38 @@ api. Ошибка чтения или парсинга не роняет api: о
 файл на `tools/list` (TTL 5 секунд) и отклоняет вызов отключённого инструмента
 ошибкой `tool disabled by control configuration`; неизвестные имена внутри файла
 игнорируются с warning (fail-safe). Операция аудируется как `mcp_tools_update`.
+
+### План моделей эмбеддингов
+
+`GET /control/models` (чтение) отдаёт:
+
+- `models` — заявленный план (список записей `{"name", "model", "dim",
+  "default"?, "collection"?}`) и `source`, откуда он: `control`
+  (`models.json` на control-томе), `env` (`RAG_EMBED_MODELS`) или `default`
+  (одна модель `EMBED_MODEL`/`EMBED_DIM`);
+- `known` — каталог известных проекту моделей
+  (`rag/model_catalog.py`: minilm/MiniLM-L12 384, mpnet 768,
+  e5-large 1024) как quick-pick меню. Это удобство-справка, а не исчерпывающий
+  список: можно указать любую fastembed-модель;
+- `effective` / `effective_available` — фактический план, который сейчас
+  выполняет REST API (секция `embed_models` `/status`: записи с числом точек
+  в коллекциях), или `null`/`false`, если API недоступен. Расхождение
+  `models` и `effective` означает, что заявленный план ещё не применён.
+
+`PUT /control/models` (роль `manage`) принимает `{"models": [...]}` — план
+проверяется ТЕМИ ЖЕ строгими правилами, что и на старте индексатора
+(`parse_embed_models`: форма записей, имена/размерности/коллекции, уникальность,
+не более одного `default`; ошибка — `400` с сообщением валидатора) — или
+`{"all": true}` для сброса: файл удаляется и снова действует env-база. Приоритет
+единый: control-файл > `RAG_EMBED_MODELS` > дефолт; битый файл не роняет
+потребителя (indexer откатывается на env).
+
+ВАЖНО: индексатор строит провайдеры из плана ОДИН РАЗ при старте, поэтому
+применение смены плана требует перезапуска контейнера `indexer` и полной
+переиндексации (control-триггер `full: true`; при `RAG_BLUEGREEN=1` пересборка
+идёт blue-green-циклом, поиск не останавливается). Операция аудируется как
+`models_update`. Подробности формата и правил — в [CONTROL.md](CONTROL.md) и
+[INDEXING.md](INDEXING.md) (раздел «Несколько моделей»).
 
 ### Резервные копии
 

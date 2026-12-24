@@ -362,7 +362,9 @@ from rag.indexer.extractors import (
   отдельном пакете с entry point'ом в группе `rag.plugins`: загрузчик
   (`rag/plugins.py`) регистрирует его на старте индексатора, сбой плагина
   цикл не роняет. Контракт регистрации — [PROVIDERS.md](PROVIDERS.md),
-  раздел «Сторонние плагины (entry points)».
+  раздел «Сторонние плагины (entry points)». SDK и полный гайд —
+  [PLUGIN-SDK.md](PLUGIN-SDK.md), готовый пример пакета-коннектора —
+  [`examples/plugins/echo-source`](../examples/plugins/echo-source).
 
 ## Связанные документы
 
