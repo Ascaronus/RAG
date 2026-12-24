@@ -264,6 +264,35 @@ curl -s http://127.0.0.1:8080/health
 Подробности и полный список ограничений — в
 [AGENTS.md](AGENTS.md) (раздел «Второй бэкенд векторного хранилища: sqlite»).
 
+## 7. Опциональный локальный OCR
+
+Сканированные PDF и файлы-изображения можно распознавать без сторонних
+сервисов: в комплекте идёт опциональный sidecar на Tesseract (образ
+`rag-ocr`, compose-профиль `ocr`), говорящий тем же контрактом, что и
+внешний OCR-эндпоинт ([INDEXING.md](INDEXING.md), раздел «Опциональный
+внешний OCR»).
+
+1. В `.env` задайте эндпоинт и запас таймаута (скан 300 dpi может не
+   уложиться в дефолтные 30 секунд):
+
+   ```bash
+   RAG_OCR_URL=http://rag-ocr:8000/ocr
+   RAG_OCR_TIMEOUT=120
+   ```
+
+2. Поднимите стек с профилем:
+
+   ```bash
+   docker compose --profile ocr up -d --build
+   ```
+
+Sidecar доступен только внутри сети стека (как `rag-qdrant`, наружу порты
+не публикуются) и ограничен 0.5 CPU / 512 MiB. Языки распознавания —
+переменная `OCR_LANG` (по умолчанию `rus+eng`), остальные настройки —
+в [CONFIGURATION.md](CONFIGURATION.md). С профилем всё остаётся как было:
+пустые OCR-переменные выключают распознавание, базовый контракт ресурсов
+не меняется.
+
 ## Проверка установки
 
 После любого из способов:
@@ -306,7 +335,8 @@ docker compose up -d --build
 Workflow [`.github/workflows/publish.yml`](../.github/workflows/publish.yml)
 на каждый тег `v*` собирает образы четырёх сервисов и публикует их в GHCR:
 
-- `ghcr.io/ascaronus/rag-api`, `rag-indexer`, `rag-mcp`, `rag-web`;
+- `ghcr.io/ascaronus/rag-api`, `rag-indexer`, `rag-mcp`, `rag-web`,
+  `rag-ocr` (опциональный профиль `ocr`);
 - теги: версия (`v0.8.3a15` -> `0.8.3a15`) и `latest`.
 
 Эти образы использует Helm-чарт (`imageRegistry`/`imageTag`), а также

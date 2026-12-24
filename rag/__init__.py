@@ -9,10 +9,13 @@ The package is organised as:
 - ``rag.api``     — the search/status HTTP API (FastAPI);
 - ``rag.indexer`` — the incremental indexer (git + external sources);
 - ``rag.mcp``     — the MCP server (thin proxy to the API);
-- ``rag.web``     — the panel server (auth, control, aggregation; API only).
+- ``rag.web``     — the panel server (auth, control, aggregation; API only);
+- ``rag.ocr``     — the optional local OCR sidecar (Tesseract behind a
+  small HTTP endpoint; compose profile ``ocr``).
 
 Every service is started as a module: ``uvicorn rag.api.main:app``,
-``python -m rag.indexer``, ``python -m rag.mcp``, ``uvicorn rag.web.main:app``.
+``python -m rag.indexer``, ``python -m rag.mcp``, ``uvicorn rag.web.main:app``,
+``python -m rag.ocr``.
 """
 
-__version__ = "0.8.3a15"
+__version__ = "0.8.3a16"

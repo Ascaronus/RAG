@@ -3,6 +3,8 @@ name: tamir-rag
 # Resource contract: no more than 2.7 CPU total and no more than 10.5 GiB RAM total
 # (qdrant 2048 + indexer 4096 + api 3584 + mcp 512 + web 256 = 10496 MiB).
 # qdrant 0.8 + api 0.5 + indexer 1.0 + mcp 0.2 + web 0.2 = 2.7 CPU
+# The optional "ocr" profile (local OCR sidecar, see the ocr service below)
+# adds 0.5 CPU / 512 MiB while enabled: 3.2 CPU / 11008 MiB in total.
 # Ceilings raised on 06.12.2026 (previous contract: 2.2 CPU / 7680 MiB) for a measurement
 # of an alternative embedding model; the model itself was not changed after the sweep.
 # The indexer was raised from 0.3 to 0.8: a staging measurement showed it was the only one
@@ -208,6 +210,38 @@ services:
         limits:
           cpus: "0.2"
           memory: 256M
+
+  # Optional local OCR sidecar: Tesseract behind a small stdlib HTTP endpoint
+  # that speaks the same contract as the external OCR client (RAG_OCR_URL),
+  # so scanned PDFs and image attachments are recognized in-stack instead of
+  # via a third-party service. Enable with: docker compose --profile ocr
+  # up -d, and point the indexer at it in .env: RAG_OCR_URL=http://rag-ocr:8000/ocr
+  # (raise RAG_OCR_TIMEOUT for scans, e.g. 120). Internal network only —
+  # no published ports, like qdrant.
+  ocr:
+    build:
+      context: .
+      dockerfile: docker/ocr.Dockerfile
+    container_name: rag-ocr
+    restart: unless-stopped
+    profiles: ["ocr"]
+    environment:
+      # recognized languages (the eng and rus data packs are in the image)
+      OCR_LANG: ${OCR_LANG:-rus+eng}
+      # per-call engine timeout in seconds (scans are slow under the CPU cap)
+      OCR_TIMEOUT: ${OCR_TIMEOUT:-120}
+    networks: [tamir-rag-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
 networks:
   tamir-rag-net:

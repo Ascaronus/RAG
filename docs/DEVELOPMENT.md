@@ -71,18 +71,21 @@ RAG/
 │   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
 │   │   ├── server.py        # FastMCP: 13 tools, 2 resources, 2 prompts (RAG_MCP_TOOLS)
 │   │   └── __main__.py      # transport: streamable-http (default) или stdio
-│   └── web/                 # backend веб-панели (uvicorn rag.web.main:app, :8082 наружу)
-│       ├── main.py          # FastAPI: auth, events, overview, connection, resources, control
-│       ├── auth.py          # сессии (подписанные cookie), роли view/manage, право sensitive
-│       ├── acl_keys.py      # CRUD именованных ключей из панели
-│       ├── settings.py      # RAG_WEB_USERS, имена контейнеров
-│       ├── clients.py       # сниппеты конфигов клиентов (GET /connection)
-│       ├── dockerctl.py     # docker CLI через сокет, allow-list, таймаут
-│       ├── proxy.py         # прокси к RAG API (ключ остаётся серверным)
-│       ├── resources.py     # лимиты CPU/RAM: диапазон, docker update, persistence
-│       ├── events_view.py   # представления журнала (search/recent/errors)
-│       └── tools.py         # генерация password_hash (python -m rag.web.tools <password>)
-├── tests/                   # pytest: 58 файлов тестов (см. «Тесты» ниже)
+│   ├── web/                 # backend веб-панели (uvicorn rag.web.main:app, :8082 наружу)
+│   │   ├── main.py          # FastAPI: auth, events, overview, connection, resources, control
+│   │   ├── auth.py          # сессии (подписанные cookie), роли view/manage, право sensitive
+│   │   ├── acl_keys.py      # CRUD именованных ключей из панели
+│   │   ├── settings.py      # RAG_WEB_USERS, имена контейнеров
+│   │   ├── clients.py       # сниппеты конфигов клиентов (GET /connection)
+│   │   ├── dockerctl.py     # docker CLI через сокет, allow-list, таймаут
+│   │   ├── proxy.py         # прокси к RAG API (ключ остаётся серверным)
+│   │   ├── resources.py     # лимиты CPU/RAM: диапазон, docker update, persistence
+│   │   ├── events_view.py   # представления журнала (search/recent/errors)
+│   │   └── tools.py         # генерация password_hash (python -m rag.web.tools <password>)
+│   └── ocr/                 # локальный OCR-sidecar (python -m rag.ocr, compose-профиль ocr)
+│       ├── server.py        # HTTP-обработчик и пайплайн tesseract/pdftoppm/dwebp (stdlib)
+│       └── __main__.py      # точка входа: OCR_*-переменные окружения → run_server
+├── tests/                   # pytest: автотесты (см. [TESTING.md](TESTING.md))
 ├── bench/                   # бенчмарки: bench_index.py, bench_search.py (режим --fake без стенда)
 ├── eval/                    # оценка качества retrieval: gs_eval.py, cmp_live.py, gs_diag.py
 │                            #   (golden set приватный, в git не коммитится; см. eval/README.md)
