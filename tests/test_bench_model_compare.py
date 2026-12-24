@@ -222,6 +222,30 @@ def test_embed_length_mismatch_is_recorded():
     assert m["embeddings"] == 0
 
 
+def test_generator_embed_result_is_supported():
+    """fastembed returns a generator from embed(); the phase materializes it.
+
+    Regression: len() on the generator raised TypeError on every batch in
+    --real mode, while the list-returning stub loader hid the bug from the
+    tests. A full model name is used so the dim is measured from the first
+    materialized vector.
+    """
+    class _GeneratorModel:
+        def embed(self, batch):
+            def gen():
+                for _ in batch:
+                    yield [0.0] * 6
+            return gen()
+
+    result = run_bench(models=["org/gen-model"], files=2, repo_size_kb=8,
+                       seed=1, loader=lambda name, mode: _GeneratorModel(),
+                       sampler_factory=_sampler_factory([]))
+    m = result["models"][0]
+    assert m["errors"] == []
+    assert m["embeddings"] == m["chunks"] > 0
+    assert m["dim"] == 6, "dim measured from the first materialized vector"
+
+
 # ---------------- sampler stubs: memory and aggregates ----------------
 
 def test_mem_baseline_peak_delta_from_stub_samples():

@@ -16,7 +16,9 @@ from the first vector the model produces.
 
 Phases are strictly sequential (one model loaded, embedded and sampled at
 a time), so each phase sees the same corpus and the same chunking -- the
-model cost is isolated from corpus and chunker cost.
+model cost is isolated from corpus and chunker cost. The loader's ``embed``
+may return any iterable (fastembed returns a generator); the phase
+materializes it before the length check and the dimension measurement.
 
 Modes:
 
@@ -195,7 +197,10 @@ def _run_model_phase(entry: dict, chunks: list[str], mode: str,
             for start in range(0, len(chunks), BATCH):
                 batch = chunks[start:start + BATCH]
                 try:
-                    vectors = model_obj.embed(batch)
+                    # fastembed's embed() returns a generator (not a list):
+                    # materialize it so the length check and the dim
+                    # measurement below work (the fake loader returns a list)
+                    vectors = list(model_obj.embed(batch))
                     if len(vectors) != len(batch):
                         raise RuntimeError(
                             f"embed returned {len(vectors)} != {len(batch)}")
