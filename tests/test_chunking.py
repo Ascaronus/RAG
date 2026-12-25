@@ -56,3 +56,36 @@ def test_indexable_excludes_vendor_and_secret_paths():
 
 def test_chunker_version_is_a_string():
     assert isinstance(CHUNKER_VERSION, str) and CHUNKER_VERSION
+
+
+def test_max_chunks_per_file_default():
+    # 512 covers the largest reference doc in the corpus (docs/CONFIGURATION.md,
+    # ~362 chunks) while still capping pathological files
+    assert chunking.MAX_CHUNKS_PER_FILE == 512
+
+
+def test_chunks_beyond_the_cap_are_trimmed_with_a_warning(monkeypatch, capsys):
+    monkeypatch.setattr(chunking, "MAX_CHUNKS_PER_FILE", 3)
+    text = "\n".join(f"line {i} with some words to make it real" for i in range(200))
+    chunks = chunk_text(text, "big/file.md")
+    assert len(chunks) == 3  # the tail beyond the cap does not enter the index
+    assert "trimmed from" in capsys.readouterr().out
+
+
+def test_chunker_version_carries_the_cap():
+    # changing the cap must invalidate the state (re-chunk without content change)
+    assert CHUNKER_VERSION.startswith(f"4-cap{chunking.MAX_CHUNKS_PER_FILE}")
+
+
+def test_near_cap_warning_before_trim(monkeypatch, capsys):
+    # a file past the warn fraction of the cap is flagged before any tail is trimmed
+    text = "\n".join(f"line {i} with some words to make it real" for i in range(200))
+    baseline = chunk_text(text, "big/file.md")
+    n = len(baseline)
+    assert n > 5
+    assert "approaching the chunk limit" not in capsys.readouterr().out  # default cap: silent
+    # cap ~20% above the chunk count: past the warn threshold, below the trim
+    monkeypatch.setattr(chunking, "MAX_CHUNKS_PER_FILE", n + max(1, n // 5))
+    chunks = chunk_text(text, "big/file.md")
+    assert "approaching the chunk limit" in capsys.readouterr().out
+    assert chunks == baseline  # the heads-up trims nothing
