@@ -58,12 +58,17 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | базы знаний, граф, расширение запросов | `test_kb.py` (`RAG_KB_MAP`, разрешение kb), `test_graph.py` (граф связей файлов), `test_query_expansion.py` (словарное расширение) |
 | кэш запросов | `test_search_cache.py` (`RAG_SEARCH_CACHE_TTL`, поля журнала токен-экономии) |
 | уведомления | `test_notify.py` (webhook-доставка, ретраи) |
-| MCP-сервер | `test_mcp_auth.py` (извлечение ключа клиента, ClientKeyMiddleware, канальность без импорта SDK), `test_mcp_server.py` (проводка ключа клиента и канала в заголовки API, stdio fail-fast), `test_mcp_tools.py` (все 13 tools через протокол MCP: payload и пресеты фильтров, inputSchema и аннотации, рендер и пустые результаты, `RAG_MCP_TOOLS` — парсер/fail-fast/подмножество через reload модуля, ресурсы `rag://status`/`rag://sources`, промпты) |
+| MCP-сервер | `test_mcp_auth.py` (извлечение ключа клиента, ClientKeyMiddleware, канальность без импорта SDK), `test_mcp_server.py` (проводка ключа клиента и канала в заголовки API, stdio fail-fast), `test_mcp_tools.py` (все 13 tools через протокол MCP: payload и пресеты фильтров, прямые `@mcp.tool`/`ToolAnnotations`, индивидуальные `title` и явные hint, inputSchema, рендер и пустые результаты, `RAG_MCP_TOOLS` — парсер/fail-fast/подмножество через reload модуля, ресурсы `rag://status`/`rag://sources`, промпты), `test_mcp_tools_control.py` (динамическое сужение через `mcp_tools.json`, запрет расширения baseline, блокировка disabled `tools/call` до backend, неизменность resources/prompts и прямых Python-вызовов) |
 | OCR | `test_ocr.py` (клиент внешнего OCR-эндпоинта, постраничный OCR-fallback PDF), `test_ocr_service.py` (локальный sidecar `rag/ocr/`: пайплайн `recognize()` на фейковом движке, HTTP-контракт `/ocr` и `/health`, 400/413/503, согласованность multipart-тела с клиентом) |
 | экстракторы | `test_extractors_metadata.py` (канонические ключи метаданных и нормализация дат), `test_extractors_pdf.py` (маркеры страниц, блок метаданных, постраничный OCR на fake pypdf), `test_extractors_odf.py`, `test_extractors_rtf.py`, `test_extractors_epub.py` (фикстуры ODF/RTF/EPUB собираются в памяти, чистая stdlib), `test_extractors_office.py` (реальные python-docx/openpyxl/python-pptx — входят в dev extras; формулы Excel, OCR встроенных изображений DOCX), `test_extractors_images.py` (маршрутизация в OCR, детерминированный пропуск без эндпоинта) |
 | провайдеры | `test_providers_registry.py` (реестр и иерархия ошибок), `test_providers_embeddings.py` (фейковый транспорт: payload, батчи, размерность, отсутствие утечки ключа), `test_providers_rerank.py` (адаптер и ленивый импорт), `test_providers_processors.py` (кастомные хуки в диспетче `extract()`) |
 | тюнинг и бенчмарки | `test_tuning.py` (`rag.tuning`: grid, evaluation, selection, report, CLI), `test_bench.py` (смоук-тесты логики `bench/`) |
-| версионирование | `test_version.py` (согласованность `VERSION` и `rag.__version__`) |
+| версионирование | `test_version.py` (согласованность `VERSION`, `rag.__version__` и `appVersion` в `deploy/k8s/Chart.yaml`) |
+
+Для MCP отдельно проверяются сырые `tools/list`, `resources/list` и
+`prompts/list` для stdio и Streamable HTTP: `tools/list` совпадает с env
+baseline, а `resources/list` и `prompts/list` остаются полными и не
+фильтруются.
 
 Точное число тестовых функций здесь не фиксируется: оно меняется вместе с
 кодом и снимается прогоном `pytest`. Историческая справка: архивный

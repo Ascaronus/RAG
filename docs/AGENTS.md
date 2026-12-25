@@ -42,12 +42,15 @@
 | `get_document` | `source`, `path`, `repo=""` | полный документ целиком: все чанки, склеенные в порядке чанков |
 | `get_related` | `source`, `path`, `repo=""`, `limit=8` | связанные документы: соседи по графу связей (git) + похожие через поисковый конвейер |
 
-Все инструменты объявляют MCP-аннотации read-only/idempotent — клиенты могут
-опираться на них при автоодобрении вызовов. Набор инструментов настраивается
-переменной `RAG_MCP_TOOLS` (пусто/`all` — все; список имён через запятую —
-только они; неизвестное имя — отказ старта). Ресурсы `rag://status` и
-`rag://sources`, а также промпты `investigate_issue` и `explore_repo`
-доступны всегда, независимо от этой переменной. Подробности — в [MCP.md](MCP.md).
+Все 13 инструментов объявляют свой `title` и явные MCP-аннотации:
+`readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=True`,
+`openWorldHint=False`; клиенты могут опираться на них при автоодобрении
+вызовов. Набор инструментов задаётся переменной `RAG_MCP_TOOLS` (пусто/`all` —
+все 13; список имён через запятую — только они; неизвестное имя — отказ
+старта), а `mcp_tools.json` может только дополнительно сужать этот baseline.
+Ресурсы `rag://status` и `rag://sources`, а также промпты `investigate_issue`
+и `explore_repo` доступны всегда, независимо от этих настроек; прямые
+Python-вызовы не фильтруются. Подробности — в [MCP.md](MCP.md).
 
 Порядок действий:
 
@@ -673,9 +676,11 @@ control-файла на томе `rag-control` (каталог `RAG_CONTROL_DIR`
 | `sources.json` | indexer | отключённые источники: `{"version", "disabled": [...], ...}` |
 | `mcp_tools.json` | mcp | набор MCP tools: `{"version", "tools": [...], ...}` |
 
-Правила приоритета и fail-safe едины (подробности —
-[CONTROL.md](CONTROL.md), раздел «Конфигурационные файлы»): control-файл >
-переменная окружения > дефолт кода; отсутствие поля — откат к env; битый файл
+Общие правила приоритета и fail-safe (подробности —
+[CONTROL.md](CONTROL.md), раздел «Конфигурационные файлы»): для обычных полей
+control-файл > переменная окружения > дефолт кода. Для `mcp_tools.json`
+эффективный набор — пересечение контрольного списка с `RAG_MCP_TOOLS`, панель
+может только сужать baseline. Отсутствие поля — откат к env; битый файл
 не роняет потребителя (предыдущее поведение + warning в лог; для `users.json`
 при горячей перезагрузке — событие `users_reload_error` в audit-журнал, при
 старте панели — fail-fast). Потребители перечитывают файлы по stat с TTL 5 c
@@ -689,8 +694,9 @@ control-файла на томе `rag-control` (каталог `RAG_CONTROL_DIR`
 `GET/PUT /control/sources` (имена сверяются с реестром коннекторов
 `rag/source_catalog.py`; отключённый источник пропускается циклом индексации,
 его state и данные сохраняются); `GET/PUT /control/mcp-tools` (набор tools
-или сброс `{"all": true}`; вызов отключённого инструмента MCP-сервер
-отклоняет ошибкой `tool disabled by control configuration`);
+или сброс `{"all": true}`; контрольный список только сужает env baseline,
+вызов отключённого инструмента отклоняется до handler/backend ошибкой
+`tool disabled by control configuration`);
 `GET /control/backups`, `POST /control/backups`,
 `POST /control/backups/{name}/restore` (бандлы `rag.backup` на отдельном томе
 `rag-backups`, команды — фиксированный argv через `docker exec` в контейнере

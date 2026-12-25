@@ -17,7 +17,6 @@ key's scopes (see rag.acl). Without a key the service key is used and the
 call is journaled as channel mcp-anon; RAG_MCP_REQUIRE_KEY=on rejects
 keyless requests instead. See rag.mcp.auth.
 """
-import functools
 import json
 import os
 import re
@@ -25,6 +24,7 @@ import urllib.error
 import urllib.request
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.tools import ToolManager
 from mcp.types import ToolAnnotations
 
 from rag import control
@@ -71,7 +71,7 @@ mcp = FastMCP("rag", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "8081")
 # panel image cannot import this module). On top of the env baseline the
 # panel can restrict the set at RUNTIME through mcp_tools.json on the shared
 # control volume (rag.control.get_mcp_tools, stat TTL) — see _effective_tools
-# and the @_tool guard below. Resources and prompts are NOT filtered by
+# and _ControlledToolManager below. Resources and prompts are NOT filtered by
 # either layer: they always register.
 
 
@@ -109,11 +109,12 @@ _unknown_tools_warned: tuple[str, ...] | None = None
 
 
 def _effective_tools() -> set[str]:
-    """The tool names in force NOW: control file > env baseline > every tool."""
+    """The tool names in force NOW, always intersected with the env baseline."""
     global _unknown_tools_warned
+    baseline = set(TOOL_NAMES) if ENABLED_TOOLS is None else set(ENABLED_TOOLS)
     controlled = control.get_mcp_tools()
     if controlled is None:
-        return set(ENABLED_TOOLS) if ENABLED_TOOLS is not None else set(TOOL_NAMES)
+        return baseline
     known = [name for name in controlled if name in TOOL_NAMES]
     unknown = tuple(name for name in controlled if name not in TOOL_NAMES)
     if unknown and unknown != _unknown_tools_warned:
@@ -122,39 +123,39 @@ def _effective_tools() -> set[str]:
               f"{', '.join(unknown)}", flush=True)
     elif not unknown:
         _unknown_tools_warned = None
-    return set(known)
+    return set(known) & baseline
 
 
-def _tool(title: str):
-    """Decorator: register a tool with the standard read-only annotations.
+class _ControlledToolManager(ToolManager):
+    """Apply the env baseline at registration and the live panel set at use.
 
-    The env baseline (RAG_MCP_TOOLS) decides whether the tool registers at
-    all; the registered function is a guard wrapper that rejects calls when
-    the panel's runtime set (mcp_tools.json) excludes the tool — the SDK
-    turns the error into an isError tool result carrying the message.
-    functools.wraps keeps the name and the input schema identical to the
-    original function. The annotations are explicit booleans on every tool
-    (rationale at search_code below).
+    The direct ``@mcp.tool`` decorators still use the standard FastMCP API.
+    This manager only filters registration, listing, and protocol calls; the
+    original Python functions remain unwrapped and directly callable.
     """
-    def decorator(fn):
-        if ENABLED_TOOLS is None or fn.__name__ in ENABLED_TOOLS:
-            name = fn.__name__
 
-            @functools.wraps(fn)
-            def guarded(*args, **kwargs):
-                if name not in _effective_tools():
-                    raise RuntimeError("tool disabled by control configuration")
-                return fn(*args, **kwargs)
+    def add_tool(self, fn, *args, **kwargs):
+        name = kwargs.get("name") or (args[0] if args else None) or fn.__name__
+        if ENABLED_TOOLS is not None and name not in ENABLED_TOOLS:
+            return None
+        return super().add_tool(fn, *args, **kwargs)
 
-            mcp.tool(annotations=ToolAnnotations(
-                title=title,
-                readOnlyHint=True,
-                destructiveHint=False,
-                idempotentHint=True,
-                openWorldHint=False,
-            ))(guarded)
-        return fn
-    return decorator
+    def list_tools(self):
+        allowed = _effective_tools()
+        return [tool for tool in super().list_tools() if tool.name in allowed]
+
+    async def call_tool(self, name, arguments, *args, **kwargs):
+        if name not in _effective_tools():
+            raise RuntimeError("tool disabled by control configuration")
+        return await super().call_tool(name, arguments, *args, **kwargs)
+
+
+# Replace the manager before any tool decorator runs. FastMCP's protocol
+# handlers resolve this attribute dynamically, so both transports use it.
+_tool_manager = _ControlledToolManager(
+    warn_on_duplicate_tools=mcp.settings.warn_on_duplicate_tools
+)
+mcp._tool_manager = _tool_manager
 
 
 def _api(path: str, payload: dict) -> dict:
@@ -283,7 +284,13 @@ def _wrap_untrusted(hits: list[dict], res: dict) -> str:
 # index -- no web, LLM or third-party services are involved at call time.
 # Docstrings stay short on purpose: they land in the context of every
 # connected agent; the full parameter reference lives in docs/MCP.md.
-@_tool("Search indexed sources")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Search indexed sources",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
                 limit: int = 3, max_tokens: int = 2048, hybrid: bool = False,
                 model: str = "", models: str = "") -> str:
@@ -326,7 +333,13 @@ def search_code(query: str, repo: str = "", source: str = "", kb: str = "",
 
 # Same annotation rationale as search_code: read-only view over the index,
 # no side effects, closed interaction domain (internal RAG API only).
-@_tool("List indexed repositories")
+@mcp.tool(annotations=ToolAnnotations(
+    title="List indexed repositories",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def list_repos() -> str:
     """What is indexed: collection, chunk count by sources and repositories."""
     res = _api("/status", {})
@@ -428,7 +441,13 @@ def _fmt_freshness(key: str, entry: dict) -> str:
 # ---------------- universal search and presets -----------------------------------
 
 
-@_tool("Search indexed sources")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Search indexed sources",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def search(query: str, source: str = "", kind: str = "", repo: str = "",
            kb: str = "", path_prefix: str = "", history: str = "",
            limit: int = 3, max_tokens: int = 2048, hybrid: bool = False,
@@ -459,7 +478,13 @@ def search(query: str, source: str = "", kind: str = "", repo: str = "",
     return _render_search(_api("/search", payload))
 
 
-@_tool("Search issues and defects")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Search issues and defects",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def search_issues(query: str, source: str = "", limit: int = 3,
                   max_tokens: int = 2048, hybrid: bool = False) -> str:
     """Search issue and defect cards (YouTrack, Jira, GitHub): preset kind="issue".
@@ -472,7 +497,13 @@ def search_issues(query: str, source: str = "", limit: int = 3,
     return _search_preset(query, filters, limit, max_tokens, hybrid)
 
 
-@_tool("Search test cases")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Search test cases",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def search_test_cases(query: str, source: str = "", limit: int = 3,
                       max_tokens: int = 2048, hybrid: bool = False) -> str:
     """Search test-case cards (Kiwi TCMS and similar): preset kind="testcase".
@@ -485,7 +516,13 @@ def search_test_cases(query: str, source: str = "", limit: int = 3,
     return _search_preset(query, filters, limit, max_tokens, hybrid)
 
 
-@_tool("Search documents and pages")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Search documents and pages",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def search_documents(query: str, source: str = "", limit: int = 3,
                      max_tokens: int = 2048, hybrid: bool = False) -> str:
     """Search documents and pages (files, Notion, S3, gdrive): preset
@@ -499,7 +536,13 @@ def search_documents(query: str, source: str = "", limit: int = 3,
     return _search_preset(query, filters, limit, max_tokens, hybrid)
 
 
-@_tool("Search logs")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Search logs",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def search_logs(query: str, limit: int = 3, max_tokens: int = 2048,
                 hybrid: bool = False) -> str:
     """Search operational logs: source is preset to "logs".
@@ -513,7 +556,13 @@ def search_logs(query: str, limit: int = 3, max_tokens: int = 2048,
 # ---------------- sources, knowledge bases, status --------------------------------
 
 
-@_tool("List indexed sources")
+@mcp.tool(annotations=ToolAnnotations(
+    title="List indexed sources",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def list_sources() -> str:
     """Indexed sources: chunk counts per source plus per-source freshness
     (last attempt/success, document and chunk stats, errors).
@@ -540,7 +589,13 @@ def list_sources() -> str:
     return "\n".join(lines)
 
 
-@_tool("List knowledge bases")
+@mcp.tool(annotations=ToolAnnotations(
+    title="List knowledge bases",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def list_knowledge_bases() -> str:
     """Knowledge bases (kb facet): names and chunk counts, most chunks first."""
     res = _api("/status", {})
@@ -557,7 +612,13 @@ def list_knowledge_bases() -> str:
     return "\n".join(lines)
 
 
-@_tool("Get index status")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Get index status",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def get_index_status() -> str:
     """Index state: collection, size, embedding model, history and lexical
     channel, context budget.
@@ -588,7 +649,13 @@ def get_index_status() -> str:
     return "\n".join(lines)
 
 
-@_tool("Get source status")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Get source status",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def get_source_status(source: str = "") -> str:
     """Indexer freshness per source; a non-empty source filters the keys by
     substring (case-insensitive), empty lists every key.
@@ -670,7 +737,13 @@ def _render_document(res: dict) -> str:
     return rendered
 
 
-@_tool("Get full document")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Get full document",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def get_document(source: str, path: str, repo: str = "") -> str:
     """The full indexed document by source and path (all chunks joined).
 
@@ -722,7 +795,13 @@ def _render_related(res: dict) -> str:
     return "\n".join(lines)
 
 
-@_tool("Get related documents")
+@mcp.tool(annotations=ToolAnnotations(
+    title="Get related documents",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
 def get_related(source: str, path: str, repo: str = "", limit: int = 8) -> str:
     """Documents related to one indexed document: link-graph neighbours and
     search-similar documents.
@@ -744,22 +823,10 @@ def get_related(source: str, path: str, repo: str = "", limit: int = 8) -> str:
     return _render_related(res)
 
 
-# Runtime tool-set filter (panel-managed mcp_tools.json): tools/list hides
-# every tool outside the effective set, and the guard above rejects calls to
-# hidden tools with the same message. Patched on the instance method so the
-# protocol layer goes through it (verified on mcp 1.13.1 and 1.30.0, where
-# ToolManager.list_tools is synchronous); a future SDK without _tool_manager
-# is a no-op — the call guard still protects.
-_tool_manager = getattr(mcp, "_tool_manager", None)
-if _tool_manager is not None:
-    _original_list_tools = _tool_manager.list_tools
-
-    def _filtered_list_tools(*args, **kwargs):
-        allowed = _effective_tools()
-        return [tool for tool in _original_list_tools(*args, **kwargs)
-                if tool.name in allowed]
-
-    _tool_manager.list_tools = _filtered_list_tools
+# _ControlledToolManager applies the panel filter to tools/list and rejects
+# disabled calls before Tool.run. The env baseline is applied during add_tool,
+# so the panel cannot expand it. Direct Python calls and resources/prompts do
+# not pass through this manager guard.
 
 
 # ---------------- resources and prompts -------------------------------------------
