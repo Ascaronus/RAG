@@ -101,11 +101,18 @@ def _vector_size(info: dict) -> int | None:
     ``config.params.vectors == {"size": N, "distance": ...}`` (observed on
     the stand). Named-vector layouts map names to the same shape, so the
     first entry with an integer ``size`` wins. ``None`` means "shape
-    unknown": callers treat that as "cannot verify" and never block on it -
-    a future Qdrant shape change must not brick startup.
+    unknown": startup callers may treat that as "cannot verify" and continue,
+    while plan-aware rollback refuses it because the target cannot be verified.
     """
     result = info.get("result", info) if isinstance(info, dict) else {}
-    params = (result.get("config") or {}).get("params") or {}
+    if not isinstance(result, dict):
+        return None
+    collection_config = result.get("config")
+    if not isinstance(collection_config, dict):
+        return None
+    params = collection_config.get("params")
+    if not isinstance(params, dict):
+        return None
     vectors = params.get("vectors")
     if not isinstance(vectors, dict):
         return None
@@ -524,15 +531,95 @@ class BlueGreen:
         state.building = None
         state.save(self.bg_path)
 
-    def rollback(self) -> dict:
+    @staticmethod
+    def _rollback_refusal(message: str) -> BlueGreenError:
+        """Build a fail-safe rollback error with the recovery instruction."""
+        return BlueGreenError(
+            f"{message}. Run a full rebuild (full: true) before retrying rollback.")
+
+    def _check_rollback_dimensions(self, previous: dict,
+                                   entries: list[dict]) -> None:
+        """Verify every previous target against the supplied model plan.
+
+        Unlike startup checks, an unknown collection-info shape is not safe
+        here: without a verified size the rollback could activate a stale
+        collection and silently decline subsequent writes.
+        """
+        if not isinstance(entries, list):
+            raise self._rollback_refusal(
+                "rollback plan must be a list of collection entries")
+        planned = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise self._rollback_refusal(
+                    "rollback plan contains a non-object entry")
+            collection = entry.get("collection")
+            if not isinstance(collection, str) or not collection:
+                raise self._rollback_refusal(
+                    "rollback plan contains an entry without a collection")
+            if collection in planned:
+                raise self._rollback_refusal(
+                    f"rollback plan contains duplicate entries for collection "
+                    f"'{collection}'")
+            planned[collection] = entry
+
+        # Validate the plan mapping before doing any collection-info request,
+        # so a missing entry or invalid dim cannot be hidden by a partial check.
+        targets = []
+        for collection, phys in previous.items():
+            entry = planned.get(collection)
+            if entry is None:
+                raise self._rollback_refusal(
+                    f"rollback refused for collection '{collection}': "
+                    "no matching plan entry")
+            dim = entry.get("dim")
+            if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0:
+                raise self._rollback_refusal(
+                    f"rollback refused for collection '{collection}': "
+                    f"invalid plan dim {dim!r}")
+            targets.append((collection, phys, dim))
+
+        for collection, phys, dim in targets:
+            try:
+                info = self.client.request(f"/collections/{phys}")
+            except QdrantError as e:
+                if e.code == 404:
+                    raise self._rollback_refusal(
+                        f"rollback refused for collection '{collection}': "
+                        f"previous collection '{phys}' does not exist") from None
+                raise self._rollback_refusal(
+                    f"rollback refused for collection '{collection}': "
+                    f"could not read previous collection '{phys}': {e}") from None
+            except OSError as e:
+                raise self._rollback_refusal(
+                    f"rollback refused for collection '{collection}': "
+                    f"could not read previous collection '{phys}': {e}") from None
+            actual = _vector_size(info)
+            if (not isinstance(actual, int) or isinstance(actual, bool)
+                    or actual <= 0):
+                raise self._rollback_refusal(
+                    f"rollback refused for collection '{collection}': "
+                    f"previous collection '{phys}' has an unknown or invalid "
+                    "vector size shape")
+            if actual != dim:
+                raise self._rollback_refusal(
+                    f"rollback refused for collection '{collection}': "
+                    f"previous collection '{phys}' has vector size {actual}, "
+                    f"but the model plan requires {dim}")
+
+    def rollback(self, entries: list[dict] | None = None) -> dict:
         """Switch every alias back to the previous committed versions.
 
-        Requires a ``previous`` mapping and phase != building. The switch is
-        the same atomic batch as a commit (delete + create per collection);
-        active and previous swap, so the mapping stays visible for the next
-        operation. The state version follows the rolled-back physical names
-        when they agree (divergent chains keep the current version). Returns
-        a dict for the ack/journal.
+        Requires a ``previous`` mapping and phase != building. When ``entries``
+        is supplied, every previous target is checked against its planned
+        vector dimension before the switch; missing plan entries, invalid
+        dimensions and unknown collection-info shapes are refused. With
+        ``entries=None`` the historical direct-call behaviour is retained.
+        The switch is the same atomic batch as a commit (delete + create per
+        collection); active and previous swap, so the mapping stays visible
+        for the next operation. The state version follows the rolled-back
+        physical names when they agree (divergent chains keep the current
+        version). Returns a dict for the ack/journal.
 
         Semantics: the index returns to its state at the last commit; changes
         made after that commit never reached the old physical collection and
@@ -543,6 +630,8 @@ class BlueGreen:
             raise BlueGreenError("no rollback available")
         if state.phase == "building":
             raise BlueGreenError("cannot rollback: a build cycle is in progress")
+        if entries is not None:
+            self._check_rollback_dimensions(state.previous, entries)
         actions: list[dict] = []
         active: dict[str, str] = {}
         for collection, phys in state.previous.items():

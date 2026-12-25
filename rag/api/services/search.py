@@ -380,6 +380,91 @@ def _journal_error(component: str, operation: str, message: str,
     })
 
 
+def _collection_vector_size(collection: str) -> int | None:
+    """Best-effort dense vector size from a collection-info response."""
+    try:
+        info = deps.STORE.collection_info(collection)
+        if not isinstance(info, dict):
+            return None
+        result = info.get("result", info)
+        if not isinstance(result, dict):
+            return None
+        collection_config = result.get("config")
+        if not isinstance(collection_config, dict):
+            return None
+        params = collection_config.get("params")
+        if not isinstance(params, dict):
+            return None
+        vectors = params.get("vectors")
+        if not isinstance(vectors, dict):
+            return None
+        candidates = [vectors]
+        candidates.extend(value for value in vectors.values()
+                         if isinstance(value, dict))
+        for candidate in candidates:
+            size = candidate.get("size")
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                return size
+    except Exception:
+        # Diagnostics must not replace the original Qdrant failure.
+        return None
+    return None
+
+
+def _is_dimension_mismatch(error: QdrantError) -> bool:
+    """Whether Qdrant explicitly reports a vector dimension mismatch."""
+    text = str(getattr(error, "detail", "") or "").lower()
+    if "dimension" not in text and "vector size" not in text:
+        return False
+    markers = (
+        "mismatch", "doesn't match", "does not match", "not match",
+        "differ", "incompatible", "wrong dimension", "!=",
+    )
+    if any(marker in text for marker in markers):
+        return True
+    return "vector" in text and ("wrong input" in text or " vs " in text)
+
+
+def _raise_dense_search_error(error: QdrantError, collection: str, vector,
+                              model_name: str, model: str, planned_dim: int,
+                              request_id: str | None, principal=None):
+    """Map dense-search failures, adding diagnostics only for dimension errors."""
+    message = deps.qdrant_error(error)
+    status = 502
+    text = str(getattr(error, "detail", "") or "").lower()
+    dimension_related = "dimension" in text or "vector size" in text
+    explicit_mismatch = _is_dimension_mismatch(error)
+    if dimension_related and (explicit_mismatch or error.code == 400):
+        actual_dim = _collection_vector_size(collection)
+        try:
+            query_dim = len(vector)
+        except Exception:
+            query_dim = None
+        if explicit_mismatch or (
+                error.code == 400 and query_dim is not None
+                and actual_dim is not None and query_dim != actual_dim):
+            status = 409
+            if model_name and model:
+                model_label = f"{model_name} ({model})"
+            else:
+                model_label = model_name or model or "unknown"
+            query_text = str(query_dim) if query_dim is not None else "unknown"
+            planned_text = str(planned_dim) if planned_dim is not None else "unknown"
+            actual_text = str(actual_dim) if actual_dim is not None else "unknown"
+            message = (
+                f"vector dimension mismatch: model={model_label}; "
+                f"query vector dimension={query_text}; "
+                f"planned model dimension={planned_text}; "
+                f"collection={collection}; actual collection dimension={actual_text}; "
+                "wait for the rebuild commit or check the model plan / run a full rebuild; "
+                f"Qdrant error: {message}"
+            )
+            message = deps.redact(message)
+    _journal_error("api", "qdrant_search", message, request_id=request_id,
+                   principal=principal)
+    raise HTTPException(status_code=status, detail=message)
+
+
 def run_search(req, channel: str = "api", principal=None) -> dict:
     """Journal wrapper: one search event per call, whatever the outcome."""
     request_id = uuid.uuid4().hex[:12]
@@ -525,10 +610,9 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
                                               [float(x) for x in vector],
                                               flt, fetch)
             except QdrantError as e:
-                message = deps.qdrant_error(e)
-                _journal_error("api", "qdrant_search", message, request_id=request_id,
-                               principal=principal)
-                raise HTTPException(status_code=502, detail=message)
+                _raise_dense_search_error(
+                    e, entry["collection"], vector, entry["name"], entry["model"],
+                    entry["dim"], request_id, principal)
             raw_hits.extend(res.get("result", []))
         # global dense list: concatenate, sort by score desc (stable: ties
         # keep entry order), dedup by point id keeping the first/best,
@@ -554,10 +638,9 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
                 res = deps.STORE.dense_search(dense_coll, [float(x) for x in vector],
                                               flt, fetch)
             except QdrantError as e:
-                message = deps.qdrant_error(e)
-                _journal_error("api", "qdrant_search", message, request_id=request_id,
-                               principal=principal)
-                raise HTTPException(status_code=502, detail=message)
+                _raise_dense_search_error(
+                    e, dense_coll, vector, "default", config.EMBED_MODEL,
+                    config.EMBED_DIM, request_id, principal)
             raw_hits.extend(res.get("result", []))
         # global dense list: concatenate, sort by score desc (stable: ties
         # keep collection order), dedup by point id keeping the first/best,
@@ -577,10 +660,9 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
             res = deps.STORE.dense_search(config.COLLECTION, [float(x) for x in vector],
                                           flt, fetch)
         except QdrantError as e:
-            message = deps.qdrant_error(e)
-            _journal_error("api", "qdrant_search", message, request_id=request_id,
-                           principal=principal)
-            raise HTTPException(status_code=502, detail=message)
+            _raise_dense_search_error(
+                e, config.COLLECTION, vector, "default", config.EMBED_MODEL,
+                config.EMBED_DIM, request_id, principal)
         for rank, h in enumerate(res.get("result", []), start=1):
             pid = str(h.get("id"))
             item = build_hit(pid, h.get("payload"))

@@ -197,6 +197,39 @@ def test_search_default_path_ignores_the_plan(env, monkeypatch):
     assert "model" not in body and "models" not in body
 
 
+def test_search_default_dimension_mismatch_is_409(env, monkeypatch):
+    monkeypatch.setattr(config, "EMBED_DIM", 8)
+    collection = config.COLLECTION
+    env.store.errors[("dense_search", collection)] = QdrantError(
+        "POST", f"/collections/{collection}/points/search", 400,
+        "Wrong input: Vector dimension 4 doesn't match collection vector dimension 12")
+    env.store.info[collection] = {"result": {"config": {"params": {
+        "vectors": {"size": 12, "distance": "Cosine"}}}}}
+    r = env.client.post("/search", json={"query": "config"}, headers=HEADERS)
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert config.EMBED_MODEL in detail
+    assert "query vector dimension=4" in detail
+    assert "planned model dimension=8" in detail
+    assert f"collection={collection}" in detail
+    assert "actual collection dimension=12" in detail
+    assert "rebuild commit" in detail
+    assert "model plan" in detail
+    assert "full rebuild" in detail
+    # collection_info is diagnostic only on the failed dense call.
+    assert env.store.calls_to("collection_info") == [(collection,)]
+
+
+def test_search_default_qdrant_error_remains_502(env):
+    collection = config.COLLECTION
+    env.store.errors[("dense_search", collection)] = QdrantError(
+        "POST", f"/collections/{collection}/points/search", 503, "down")
+    r = env.client.post("/search", json={"query": "config"}, headers=HEADERS)
+    assert r.status_code == 502
+    assert r.json()["detail"] == "qdrant 503: down"
+    assert env.store.calls_to("collection_info") == []
+
+
 # ---------------- model routes to one entry ----------------
 
 def test_search_model_routes_to_the_entry_collection(env, monkeypatch):
@@ -266,6 +299,32 @@ def test_search_models_fanout_merges_dedups_and_ranks(env, monkeypatch):
     assert [e["model"] for e in embeds] == ["m-mini", "m-bge"]
 
 
+def test_search_models_dimension_mismatch_is_409_without_partial_results(env, monkeypatch):
+    monkeypatch.setenv("RAG_EMBED_MODELS", PLAN)
+    env.store.dense["code_minilm"] = [_hit("partial", 0.9)]
+    env.store.errors[("dense_search", "code_bge")] = QdrantError(
+        "POST", "/collections/code_bge/points/search", 400,
+        "Wrong input: Vector dimension 4 doesn't match collection vector dimension 512")
+    env.store.info["code_bge"] = {"result": {"config": {"params": {
+        "vectors": {"size": 512, "distance": "Cosine"}}}}}
+    r = env.client.post("/search", json={"query": "config",
+                                         "models": ["minilm", "bge"]},
+                        headers=HEADERS)
+    assert r.status_code == 409
+    body = r.json()
+    assert "results" not in body
+    detail = body["detail"]
+    assert "bge" in detail and "m-bge" in detail
+    assert "query vector dimension=4" in detail
+    assert "planned model dimension=768" in detail
+    assert "collection=code_bge" in detail
+    assert "actual collection dimension=512" in detail
+    assert "full rebuild" in detail
+    # The first fan-out branch may have run, but its hits are not returned.
+    assert env.store.calls_to("dense_search") == [("code_minilm",), ("code_bge",)]
+    assert env.store.calls_to("collection_info") == [("code_bge",)]
+
+
 def test_search_models_duplicates_collapse_keeping_order(env, monkeypatch):
     monkeypatch.setenv("RAG_EMBED_MODELS", PLAN)
     env.store.dense = {"code_minilm": [_hit("p1", 0.9)], "code_bge": []}
@@ -276,6 +335,29 @@ def test_search_models_duplicates_collapse_keeping_order(env, monkeypatch):
     body = r.json()
     assert body["models"] == ["bge", "minilm"]
     assert env.store.calls_to("dense_search") == [("code_bge",), ("code_minilm",)]
+
+
+def test_search_tenant_dimension_mismatch_uses_tenant_collection(env, monkeypatch):
+    monkeypatch.setattr(config, "TENANT_ISOLATION", True)
+    monkeypatch.setattr(config, "EMBED_DIM", 8)
+    monkeypatch.setattr(search_svc.tenant, "principal_collections",
+                        lambda principal: [("tenant_team-a", "tenant_team-a_lex")])
+    collection = "tenant_team-a"
+    env.store.errors[("dense_search", collection)] = QdrantError(
+        "POST", f"/collections/{collection}/points/search", 400,
+        "Wrong input: Vector dimension 4 doesn't match collection vector dimension 12")
+    env.store.info[collection] = {"result": {"config": {"params": {
+        "vectors": {"size": 12, "distance": "Cosine"}}}}}
+    r = env.client.post("/search", json={"query": "config", "hybrid": False},
+                        headers=HEADERS)
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert config.EMBED_MODEL in detail
+    assert "planned model dimension=8" in detail
+    assert f"collection={collection}" in detail
+    assert "actual collection dimension=12" in detail
+    assert env.store.calls_to("dense_search") == [(collection,)]
+    assert env.store.calls_to("collection_info") == [(collection,)]
 
 
 # ---------------- validation matrix ----------------

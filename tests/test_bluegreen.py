@@ -53,13 +53,15 @@ class FakeQdrant(Qdrant):
     """
 
     def __init__(self, aliases=(), collections=(), points=None, vectors=None,
-                 responses=None, errors=None):
+                 responses=None, errors=None, collection_vectors=None):
         super().__init__("http://fake-qdrant:6333")
         self.calls: list[tuple[str, str, dict | None]] = []
         self.aliases = [dict(a) for a in aliases]
         self.collections = list(collections)
         self.points = {name: list(pts) for name, pts in (points or {}).items()}
-        self.vectors = vectors or {"size": 4, "distance": "Cosine"}
+        self.vectors = (vectors if vectors is not None
+                        else {"size": 4, "distance": "Cosine"})
+        self.collection_vectors = collection_vectors or {}
         self.responses = responses or {}
         self.errors = errors or {}
         self.scroll_calls = 0  # runaway guard: a pagination bug must fail fast
@@ -110,7 +112,8 @@ class FakeQdrant(Qdrant):
     def _collection_call(self, method, path, name):
         if method == "GET":
             if name in self.collections:
-                return {"result": {"config": {"params": {"vectors": self.vectors}}}}
+                vectors = self.collection_vectors.get(name, self.vectors)
+                return {"result": {"config": {"params": {"vectors": vectors}}}}
             raise QdrantError("GET", path, 404,
                               f"Collection {name} does not exist!")
         if method == "PUT":
@@ -636,6 +639,37 @@ def test_commit_prunes_only_older_than_keep_plus_one(tmp_path):
     assert st.active == {"code": "code__v3", "code_x": "code_x__v3"}
 
 
+def test_commit_retention_keeps_stale_previous_by_count(tmp_path):
+    """Count-based retention may keep a stale previous version safely.
+
+    The previous target is retained by keep+1, while older versions are
+    pruned by version number. Rollback performs the dimension check separately.
+    """
+    bg_path = tmp_path / BG_NAME
+    BgState(version=3, phase="building",
+            active={"code": "code__v3"}, building={"code": "code__v4"},
+            previous={"code": "code__v2"},
+            versions=["code__v1", "code__v2", "code__v3", "code__v4"],
+            keep=1).save(bg_path)
+    client = FakeQdrant(
+        collections=["code__v1", "code__v2", "code__v3", "code__v4"],
+        aliases=[{"alias_name": "code", "collection_name": "code__v3"}],
+        collection_vectors={"code__v3": {"size": 3, "distance": "Cosine"}})
+    bg = BlueGreen(client, bg_path, keep=1)
+
+    bg.commit([{"name": "m1", "dim": 4, "collection": "code"}])
+
+    # v3 is the stale previous version and remains; v1/v2 are older than
+    # keep+1 and are removed by the existing count-based policy.
+    assert [c for c in client.calls if c[0] == "DELETE"] == [
+        ("DELETE", "/collections/code__v2", None),
+        ("DELETE", "/collections/code__v1", None)]
+    assert set(client.collections) == {"code__v3", "code__v4"}
+    st = BgState.load(bg_path)
+    assert st.active == {"code": "code__v4"}
+    assert st.previous == {"code": "code__v3"}
+
+
 def test_commit_prune_errors_do_not_fail(tmp_path, capsys):
     bg_path = tmp_path / BG_NAME
     BgState(version=2, phase="building", active={"code": "code__v2"},
@@ -736,6 +770,136 @@ def test_rollback_switches_back_and_swaps(tmp_path):
     assert st.version == 1 and st.phase == "idle"
     assert info == {"active": {"code": "code__v1"},
                     "previous": {"code": "code__v2"}, "version": 1}
+
+
+def test_rollback_plan_dim_mismatch_refuses_without_mutations(tmp_path):
+    bg_path = tmp_path / BG_NAME
+    BgState(version=2, phase="idle", active={"code": "code__v2"},
+            previous={"code": "code__v1"},
+            versions=["code__v1", "code__v2"]).save(bg_path)
+    original_state = bg_path.read_text()
+    active_alias = {"alias_name": "code", "collection_name": "code__v2"}
+    client = FakeQdrant(
+        collections=["code__v1", "code__v2"], aliases=[active_alias],
+        collection_vectors={"code__v1": {"size": 3, "distance": "Cosine"}})
+    bg = BlueGreen(client, bg_path)
+
+    with pytest.raises(BlueGreenError) as ei:
+        bg.rollback([{"name": "m1", "dim": 4, "collection": "code"}])
+
+    text = str(ei.value)
+    assert "vector size 3" in text and "requires 4" in text
+    assert "full rebuild" in text and "full: true" in text
+    assert not [c for c in client.calls if c[0] == "POST"]
+    assert client.aliases == [active_alias]
+    assert bg_path.read_text() == original_state
+
+
+def test_rollback_plan_matching_dims_uses_one_atomic_batch(tmp_path):
+    bg_path = tmp_path / BG_NAME
+    BgState(
+        version=2, phase="idle",
+        active={"code": "code__v2", "code_x": "code_x__v2"},
+        previous={"code": "code__v1", "code_x": "code_x__v1"},
+        versions=["code__v1", "code__v2", "code_x__v1", "code_x__v2"],
+    ).save(bg_path)
+    client = FakeQdrant(
+        collections=["code__v1", "code__v2", "code_x__v1", "code_x__v2"],
+        aliases=[{"alias_name": "code", "collection_name": "code__v2"},
+                 {"alias_name": "code_x", "collection_name": "code_x__v2"}],
+        collection_vectors={
+            "code__v1": {"size": 4, "distance": "Cosine"},
+            "code_x__v1": {"size": 8, "distance": "Cosine"},
+        })
+    bg = BlueGreen(client, bg_path)
+    entries = [{"name": "m1", "dim": 4, "collection": "code"},
+               {"name": "m2", "dim": 8, "collection": "code_x"}]
+
+    info = bg.rollback(entries)
+
+    assert [c[1] for c in client.calls if c[0] == "GET"] == [
+        "/collections/code__v1", "/collections/code_x__v1"]
+    posts = [c for c in client.calls if c[:2] == ("POST", "/collections/aliases")]
+    assert len(posts) == 1
+    assert posts[0][2] == {"actions": [
+        {"delete_alias": {"alias_name": "code"}},
+        {"create_alias": {"collection_name": "code__v1", "alias_name": "code"}},
+        {"delete_alias": {"alias_name": "code_x"}},
+        {"create_alias": {"collection_name": "code_x__v1",
+                          "alias_name": "code_x"}},
+    ]}
+    st = BgState.load(bg_path)
+    assert st.active == {"code": "code__v1", "code_x": "code_x__v1"}
+    assert st.previous == {"code": "code__v2", "code_x": "code_x__v2"}
+    assert info["version"] == 1
+
+
+def test_rollback_plan_unknown_vector_shape_refuses(tmp_path):
+    bg_path = tmp_path / BG_NAME
+    BgState(version=2, phase="idle", active={"code": "code__v2"},
+            previous={"code": "code__v1"},
+            versions=["code__v1", "code__v2"]).save(bg_path)
+    original_state = bg_path.read_text()
+    client = FakeQdrant(
+        collections=["code__v1", "code__v2"],
+        aliases=[{"alias_name": "code", "collection_name": "code__v2"}],
+        responses={("GET", "/collections/code__v1"):
+                   {"result": {"config": {"params": {}}}}})
+    bg = BlueGreen(client, bg_path)
+
+    with pytest.raises(BlueGreenError) as ei:
+        bg.rollback([{"name": "m1", "dim": 4, "collection": "code"}])
+
+    assert "unknown" in str(ei.value)
+    assert "full rebuild" in str(ei.value) and "full: true" in str(ei.value)
+    assert not [c for c in client.calls if c[0] == "POST"]
+    assert bg_path.read_text() == original_state
+
+
+def test_rollback_plan_read_error_refuses_without_mutations(tmp_path):
+    bg_path = tmp_path / BG_NAME
+    BgState(version=2, phase="idle", active={"code": "code__v2"},
+            previous={"code": "code__v1"},
+            versions=["code__v1", "code__v2"]).save(bg_path)
+    original_state = bg_path.read_text()
+    client = FakeQdrant(
+        collections=["code__v1", "code__v2"],
+        aliases=[{"alias_name": "code", "collection_name": "code__v2"}],
+        errors={("GET", "/collections/code__v1"): QdrantError(
+            "GET", "/collections/code__v1", 500, "boom")})
+    bg = BlueGreen(client, bg_path)
+
+    with pytest.raises(BlueGreenError) as ei:
+        bg.rollback([{"name": "m1", "dim": 4, "collection": "code"}])
+
+    assert "could not read previous collection" in str(ei.value)
+    assert "full rebuild" in str(ei.value) and "full: true" in str(ei.value)
+    assert not [c for c in client.calls if c[0] == "POST"]
+    assert bg_path.read_text() == original_state
+
+
+@pytest.mark.parametrize("entries, expected", [
+    ([], "no matching plan entry"),
+    ([{"name": "m1", "collection": "code"}], "invalid plan dim"),
+    ([{"name": "m1", "collection": "code", "dim": 0}], "invalid plan dim"),
+    ([{"name": "m1", "collection": "code", "dim": True}], "invalid plan dim"),
+])
+def test_rollback_plan_missing_or_invalid_dim_refuses(tmp_path, entries, expected):
+    bg_path = tmp_path / BG_NAME
+    BgState(version=2, phase="idle", active={"code": "code__v2"},
+            previous={"code": "code__v1"},
+            versions=["code__v1", "code__v2"]).save(bg_path)
+    original_state = bg_path.read_text()
+    client = FakeQdrant(collections=["code__v1", "code__v2"])
+    bg = BlueGreen(client, bg_path)
+
+    with pytest.raises(BlueGreenError) as ei:
+        bg.rollback(entries)
+
+    assert expected in str(ei.value)
+    assert "full: true" in str(ei.value)
+    assert client.calls == []
+    assert bg_path.read_text() == original_state
 
 
 def test_rollback_without_previous_raises(tmp_path):
