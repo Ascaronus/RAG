@@ -1,5 +1,10 @@
 """Process-wide singletons: the Qdrant client, the embedding model, the reranker.
 
+The lazy singletons (embedding model, reranker) are created under per-object
+locks (RAG-7): concurrent first calls share one fully-initialized instance, a
+failed creation leaves the global unset for a clean retry, and the warm path
+stays a lock-free read.
+
 Also the API-facing error helpers: Qdrant error texts may reach a response and
 may contain URLs, so they are redacted against the known secret values
 (``rag.settings.SECRET_ENV``) before leaving the process.
@@ -197,6 +202,15 @@ def get_acl_store() -> acl.AclStore:
 
 
 _model = None
+# Creation lock for the lazy default model (RAG-7): the warm path is a plain
+# global read (requests to an already-loaded model must not serialize), only
+# the first creation takes the lock -- with a re-check inside, so concurrent
+# first calls share one instance and a failed creation leaves ``_model``
+# unset (the next call retries). Lock order: ``get_model`` may hold this lock
+# while ``get_embedding_provider`` takes the provider-cache lock (deps ->
+# embeddings); the embeddings side never calls back into deps, so there is no
+# reverse order and no deadlock.
+_model_lock = threading.Lock()
 
 
 def get_model(name: str | None = None):
@@ -213,13 +227,23 @@ def get_model(name: str | None = None):
     embedding. The imports stay inside the function: the provider layer is
     lazy like the model itself, and the indexer package is not required to
     import this module.
+
+    Thread safety (RAG-7): the name-less branch creates the default provider
+    under ``_model_lock`` with a re-check -- concurrent first calls share one
+    fully-initialized instance; a failed creation propagates to the caller
+    and leaves ``_model`` unset, so the next call retries. The warm path is a
+    plain global read and takes no lock; the named branch delegates to the
+    provider cache, which guards its own creation.
     """
     global _model
     if name is None:
-        if _model is None:
-            from rag.providers import get_embedding_provider
+        if _model is not None:
+            return _model  # warm path: plain read, no lock
+        with _model_lock:
+            if _model is None:
+                from rag.providers import get_embedding_provider
 
-            _model = get_embedding_provider()
+                _model = get_embedding_provider()
         return _model
     from rag.indexer.models import active_models
     from rag.providers import get_embedding_provider
@@ -233,13 +257,27 @@ def get_model(name: str | None = None):
 
 
 _rerank_model: rerank_mod.CrossEncoder | None = None
+# Creation lock for the lazy ONNX session (RAG-7): same double-checked
+# pattern as ``_model_lock`` -- one session per process under a thread race,
+# warm calls stay a plain global read, a failed construction leaves the
+# global unset so the next call retries.
+_rerank_lock = threading.Lock()
 
 
 def get_reranker() -> rerank_mod.CrossEncoder:
-    """Lazily created cross-encoder session (one per process)."""
+    """Lazily created cross-encoder session (one per process).
+
+    Thread-safe (RAG-7): concurrent first calls build exactly one ONNX
+    session (lock + re-check inside); a failed construction propagates to
+    the caller and leaves ``_rerank_model`` unset, so the next call retries.
+    Warm calls are a plain global read and take no lock.
+    """
     global _rerank_model
-    if _rerank_model is None:
-        _rerank_model = rerank_mod.CrossEncoder(max_length=settings.RERANK_MAXLEN)
+    if _rerank_model is not None:
+        return _rerank_model  # warm path: plain read, no lock
+    with _rerank_lock:
+        if _rerank_model is None:
+            _rerank_model = rerank_mod.CrossEncoder(max_length=settings.RERANK_MAXLEN)
     return _rerank_model
 
 

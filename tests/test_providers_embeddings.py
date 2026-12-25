@@ -3,13 +3,22 @@
 Offline only: fastembed is NOT in the test image, so every fastembed path
 uses an injected fake (which also proves the library import stayed lazy), and
 the OpenAI path injects a fake transport. No real network call is ever made.
+
+The thread-safety section (RAG-7) races eight threads on the cold cache: the
+provider factory and the deps singletons must build exactly one instance, a
+failed creation must cache nothing and let the next call retry, and the warm
+paths must stay lock-free (requests to a loaded model never serialize).
 """
 import json
 import sys
+import threading
+import time
 
 import pytest
 
 from rag import config
+from rag.api import deps
+from rag.api.services import rerank as rerank_mod
 from rag.providers import embeddings
 from rag.providers.embeddings import (EmbedProviderError, FastEmbedProvider,
                                       OpenAICompatProvider)
@@ -75,6 +84,65 @@ def stub_fastembed(monkeypatch, created: dict):
 
     monkeypatch.setattr(embeddings, "FastEmbedProvider", StubFastEmbed)
     return StubFastEmbed
+
+
+# --- concurrency helpers (the RAG-7 race tests) -------------------------------
+
+class ExplodingLock:
+    """A lock stand-in whose acquisition fails the test: proves a warm path
+    never takes the lock (a warm call must be a plain read)."""
+
+    def __enter__(self):
+        raise AssertionError("warm path took the lock")
+
+    def __exit__(self, *exc):
+        return False
+
+
+def wait_until(predicate, timeout: float = 10.0) -> bool:
+    """Poll ``predicate`` until true; False on timeout. The tests assert on
+    the result, so a stall fails the test instead of hanging the suite."""
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return predicate()
+
+
+def start_racing_threads(fn, n: int = 8):
+    """Start ``n`` threads that meet at a barrier and then call ``fn(index)``.
+
+    The barrier makes the calls overlap as much as the OS allows;
+    ``attempts`` gets one entry per thread BEFORE the ``fn`` call, so the
+    caller can wait for full overlap before releasing whatever ``fn`` blocks
+    on. Returns ``(results, errors, attempts, threads)``: ``results`` and
+    ``errors`` are per thread, ``threads`` is for the join. Daemon threads:
+    a hung worker must never stall the test session forever.
+    """
+    barrier = threading.Barrier(n)
+    results: list = [None] * n
+    errors: list = []
+    attempts: list = []
+
+    def worker(index: int):
+        try:
+            barrier.wait(timeout=10)
+            attempts.append(index)
+            results[index] = fn(index)
+        except Exception as exc:  # collected; the test asserts on them
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True)
+               for i in range(n)]
+    for t in threads:
+        t.start()
+    return results, errors, attempts, threads
+
+
+def join_all(threads, timeout: float = 10.0):
+    """Join every thread; the bound only stops the wait -- the tests then
+    assert the threads are not alive, so a hang fails instead of hanging."""
+    for t in threads:
+        t.join(timeout=timeout)
 
 
 # --- error hierarchy ---------------------------------------------------------
@@ -365,3 +433,235 @@ def test_factory_caches_singleton(monkeypatch, reset_provider):
     embeddings.reset_embedding_provider()
     third = embeddings.get_embedding_provider()
     assert third is not first
+
+
+# --- thread safety: concurrent first calls (RAG-7) ----------------------------
+
+
+def test_factory_concurrent_cold_calls_create_one_instance(monkeypatch,
+                                                           reset_provider):
+    # RAG-7 regression: eight threads racing on the cold cache must build the
+    # provider exactly once, and every thread must receive that same fully-
+    # initialized instance. The factory blocks on an external event until all
+    # eight calls have overlapped, so a check-then-create bug cannot hide
+    # behind serial scheduling.
+    monkeypatch.delenv("RAG_EMBED_PROVIDER", raising=False)
+    key = "race-model"
+    calls: list = []
+    release = threading.Event()
+
+    def slow_factory(*args, **kwargs):
+        calls.append(kwargs)
+        # hold the construction until the main thread releases it: the other
+        # callers must arrive while this one is still inside the factory
+        assert release.wait(timeout=10), "release event was never set"
+        return object()
+
+    monkeypatch.setattr(embeddings, "create_provider", slow_factory)
+
+    results, errors, attempts, threads = start_racing_threads(
+        lambda _index: embeddings.get_embedding_provider(key))
+    assert wait_until(lambda: len(attempts) == 8), "workers never reached the call"
+    release.set()
+    join_all(threads)
+
+    assert not any(t.is_alive() for t in threads), "a worker hung (deadlock?)"
+    assert errors == []
+    assert len(results) == 8
+    assert all(r is results[0] for r in results)
+    assert len(calls) == 1  # one construction, not eight
+    assert embeddings._provider_cache[key] is results[0]
+
+
+def test_factory_warm_calls_skip_factory_and_lock(monkeypatch, reset_provider):
+    # RAG-7 acceptance: after the warm-up the hot path is a plain cache read --
+    # the factory is not consulted again and the lock is never taken, so
+    # requests to an already-loaded model do not serialize behind each other.
+    monkeypatch.delenv("RAG_EMBED_PROVIDER", raising=False)
+    calls: list = []
+
+    def counting_factory(*args, **kwargs):
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(embeddings, "create_provider", counting_factory)
+    first = embeddings.get_embedding_provider("warm-model")
+    assert len(calls) == 1
+
+    # swap the lock for a canary by hand (not via monkeypatch): the
+    # reset_provider fixture teardown calls reset_embedding_provider(), which
+    # takes the lock for real -- the canary must be gone before the teardown.
+    real_lock = getattr(embeddings, "_provider_cache_lock", None)
+    embeddings._provider_cache_lock = ExplodingLock()
+    try:
+        for _ in range(8):
+            assert embeddings.get_embedding_provider("warm-model") is first
+
+        # the same under a thread race: warm calls never touch the lock either
+        results, errors, _attempts, threads = start_racing_threads(
+            lambda _index: embeddings.get_embedding_provider("warm-model"))
+        join_all(threads)
+        assert not any(t.is_alive() for t in threads), "a worker hung"
+        assert errors == []
+        assert len(results) == 8
+        assert all(r is first for r in results)
+    finally:
+        embeddings._provider_cache_lock = real_lock
+    assert len(calls) == 1  # the factory stayed unused after the warm-up
+
+
+def test_factory_failure_caches_nothing_and_retry_succeeds(monkeypatch,
+                                                           reset_provider):
+    # RAG-7 acceptance: a failed creation propagates to the caller, caches
+    # nothing, releases the lock (no hang, no partially published object) and
+    # the next call with a working factory succeeds and caches one instance.
+    monkeypatch.delenv("RAG_EMBED_PROVIDER", raising=False)
+    key = "flaky-model"
+
+    def failing_factory(*args, **kwargs):
+        raise RuntimeError("model load exploded")
+
+    monkeypatch.setattr(embeddings, "create_provider", failing_factory)
+    with pytest.raises(RuntimeError):
+        embeddings.get_embedding_provider(key)
+    assert key not in embeddings._provider_cache
+
+    # concurrent attempts all fail the same way and publish nothing
+    _results, errors, _attempts, threads = start_racing_threads(
+        lambda _index: embeddings.get_embedding_provider(key))
+    join_all(threads)
+    assert not any(t.is_alive() for t in threads), "a worker hung after the failure"
+    assert len(errors) == 8
+    assert all(isinstance(e, RuntimeError) for e in errors)
+    assert key not in embeddings._provider_cache
+
+    calls: list = []
+
+    def working_factory(*args, **kwargs):
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(embeddings, "create_provider", working_factory)
+    provider = embeddings.get_embedding_provider(key)
+    assert len(calls) == 1
+    assert embeddings._provider_cache[key] is provider
+    assert embeddings.get_embedding_provider(key) is provider
+
+
+def test_deps_get_model_default_creates_one_instance_under_race(monkeypatch):
+    # RAG-7 regression: the name-less deps.get_model branch must create the
+    # default provider exactly once under a thread race (its own lock plus
+    # the provider-cache lock; the embeddings side never calls back into
+    # deps, so the nesting order is safe).
+    monkeypatch.setattr(deps, "_model", None)
+    calls: list = []
+    release = threading.Event()
+
+    def fake_provider(model_name=None, dim=None):
+        calls.append((model_name, dim))
+        assert release.wait(timeout=10), "release event was never set"
+        return object()
+
+    monkeypatch.setattr("rag.providers.get_embedding_provider", fake_provider)
+
+    results, errors, attempts, threads = start_racing_threads(
+        lambda _index: deps.get_model())
+    assert wait_until(lambda: len(attempts) == 8), "workers never reached the call"
+    release.set()
+    join_all(threads)
+
+    assert not any(t.is_alive() for t in threads), "a worker hung (deadlock?)"
+    assert errors == []
+    assert len(results) == 8
+    assert all(r is results[0] for r in results)
+    assert len(calls) == 1  # one session, not eight
+    assert deps._model is results[0]
+
+
+def test_deps_get_model_failure_does_not_stick(monkeypatch):
+    # A failed creation leaves deps._model unset: the next call retries and
+    # can succeed (RAG-7: no hang, no partially published model).
+    monkeypatch.setattr(deps, "_model", None)
+
+    def boom(model_name=None, dim=None):
+        raise RuntimeError("model load failed")
+
+    monkeypatch.setattr("rag.providers.get_embedding_provider", boom)
+    with pytest.raises(RuntimeError):
+        deps.get_model()
+    assert deps._model is None
+    assert deps.model_loaded() is False
+
+    marker = object()
+    monkeypatch.setattr("rag.providers.get_embedding_provider",
+                        lambda model_name=None, dim=None: marker)
+    assert deps.get_model() is marker
+    assert deps.model_loaded() is True
+
+
+def test_deps_get_reranker_creates_one_instance_under_race(monkeypatch):
+    # RAG-7 regression: the lazy ONNX reranker session (the rerank stage
+    # flag) is created exactly once under a thread race -- one session per
+    # process, every caller gets the same object.
+    monkeypatch.setattr(deps, "_rerank_model", None)
+    calls: list = []
+    release = threading.Event()
+
+    class FakeCrossEncoder:
+        def __init__(self, model_dir=rerank_mod.DEFAULT_MODEL_DIR,
+                     max_length=256):
+            calls.append(max_length)
+            assert release.wait(timeout=10), "release event was never set"
+
+        def loaded(self):
+            return True
+
+    monkeypatch.setattr(rerank_mod, "CrossEncoder", FakeCrossEncoder)
+
+    results, errors, attempts, threads = start_racing_threads(
+        lambda _index: deps.get_reranker())
+    assert wait_until(lambda: len(attempts) == 8), "workers never reached the call"
+    release.set()
+    join_all(threads)
+
+    assert not any(t.is_alive() for t in threads), "a worker hung (deadlock?)"
+    assert errors == []
+    assert len(results) == 8
+    assert all(r is results[0] for r in results)
+    assert len(calls) == 1  # one ONNX session, not eight
+    assert deps._rerank_model is results[0]
+    assert deps.rerank_loaded() is True
+
+
+def test_deps_get_reranker_failure_does_not_stick(monkeypatch):
+    # A failed session construction leaves deps._rerank_model unset: the next
+    # call retries (RAG-7: no hang, no partially published session).
+    monkeypatch.setattr(deps, "_rerank_model", None)
+
+    class Broken:
+        def __init__(self, model_dir=None, max_length=256):
+            raise RuntimeError("onnx session failed")
+
+    monkeypatch.setattr(rerank_mod, "CrossEncoder", Broken)
+    with pytest.raises(RuntimeError):
+        deps.get_reranker()
+    assert deps._rerank_model is None
+    assert deps.rerank_loaded() is False
+
+    marker = object()
+    monkeypatch.setattr(rerank_mod, "CrossEncoder",
+                        lambda model_dir=None, max_length=256: marker)
+    assert deps.get_reranker() is marker
+
+
+def test_deps_warm_paths_skip_locks(monkeypatch):
+    # RAG-7 acceptance: warm calls are plain global reads -- neither get_model
+    # nor get_reranker takes their lock once the singletons exist.
+    marker_model = object()
+    marker_reranker = object()
+    monkeypatch.setattr(deps, "_model", marker_model)
+    monkeypatch.setattr(deps, "_rerank_model", marker_reranker)
+    monkeypatch.setattr(deps, "_model_lock", ExplodingLock(), raising=False)
+    monkeypatch.setattr(deps, "_rerank_lock", ExplodingLock(), raising=False)
+    assert deps.get_model() is marker_model
+    assert deps.get_reranker() is marker_reranker

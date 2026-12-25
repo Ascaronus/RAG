@@ -29,10 +29,14 @@ Selection: ``get_embedding_provider()`` reads ``RAG_EMBED_PROVIDER``
 (the multi-model plan ``RAG_EMBED_MODELS`` resolves one provider per entry;
 the single-model default keeps the historical one-instance behaviour); a
 bad environment fails fast with ``ProviderConfigError`` (the
-``rag.indexer.models`` / ``rag.config`` pattern).
+``rag.indexer.models`` / ``rag.config`` pattern). The cache is thread-safe
+(RAG-7): concurrent first calls for one model build exactly one provider
+(double-checked locking) and a failed creation caches nothing, while the
+warm path stays a plain lock-free dict read.
 """
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -261,6 +265,15 @@ def _create_openai(url: str, model: str, api_key: str = "", batch: int = 32,
 
 _provider_cache: dict[str, EmbeddingProvider] = {}
 
+# Creation lock (RAG-7): the cache is read WITHOUT the lock first, so the
+# warm path (an already-loaded model) never serializes requests behind each
+# other; creation happens under the lock with a re-check, so concurrent
+# first calls for one model build exactly one provider and every caller
+# gets that fully-initialized instance. A failed construction propagates to
+# the caller and leaves the cache untouched (the ``with`` block releases the
+# lock), so the next call retries cleanly.
+_provider_cache_lock = threading.Lock()
+
 
 def _env_positive_int(name: str, default: int) -> int:
     """Read a positive int env value; malformed/zero/negative fails fast.
@@ -305,10 +318,25 @@ def get_embedding_provider(model_name: str | None = None,
       against a silently wrong endpoint.
 
     Any other value raises ``ProviderConfigError`` listing the known names.
+
+    Thread safety (RAG-7): creation is serialized per process with a
+    double-checked lock -- the warm path (cache hit) is a plain dict read
+    without any lock, the cold path creates under ``_provider_cache_lock``
+    and re-checks the cache inside, so eight racing first calls build
+    exactly one provider and every caller receives that instance. A failed
+    creation propagates to the caller, caches nothing and releases the
+    lock: the next call can succeed.
     """
     key = (model_name or config.EMBED_MODEL).strip()
     provider = _provider_cache.get(key)
-    if provider is None:
+    if provider is not None:
+        return provider  # warm path: plain cache read, no lock
+    with _provider_cache_lock:
+        # re-check under the lock: the losers of a creation race reuse the
+        # winner's instance instead of building a second one
+        provider = _provider_cache.get(key)
+        if provider is not None:
+            return provider
         kind = os.environ.get("RAG_EMBED_PROVIDER", "fastembed").strip().lower()
         resolved_dim = dim or config.EMBED_DIM
         if kind == "fastembed":
@@ -335,5 +363,10 @@ def get_embedding_provider(model_name: str | None = None,
 
 
 def reset_embedding_provider() -> None:
-    """Drop the cached providers (tests: change the environment, then reset)."""
-    _provider_cache.clear()
+    """Drop the cached providers (tests: change the environment, then reset).
+
+    Takes the creation lock so a reset racing an in-flight creation cannot
+    leave the newly built provider behind the already-cleared cache.
+    """
+    with _provider_cache_lock:
+        _provider_cache.clear()

@@ -50,6 +50,19 @@ import hashlib
 import os
 import re
 
+# Vocabulary version of the lexical channel. Bump when tokenization or
+# vocabulary rules change: TOKEN_RE, ID_TOKEN_RE, terms() (unigrams/bigrams/
+# identifier fragments), doc_vector() semantics or the term hashing. Term ids
+# are hashes of term strings, so a rule change silently invalidates the
+# already-indexed sparse vectors. This constant is what the indexer's
+# reconciliation compares against its persisted baseline: a difference
+# triggers the rebuild that applies the new rules to the existing index
+# (see the "persisted reconciliation baselines" block in rag/indexer/store.py
+# and the tokenization-change section of docs/SEARCH.md). Code-level rule
+# changes must bump it manually; environment-driven settings are covered by
+# the settings fingerprint on the indexer side.
+LEX_VOCAB_VERSION = 1
+
 # Term ID = top 8 bytes of sha256(term) mod 2^31: stable across processes
 # and runs (unlike Python's built-in hash(), which is salted).
 TERM_ID_MOD = 2 ** 31
