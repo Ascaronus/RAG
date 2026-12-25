@@ -225,7 +225,7 @@ def test_source_document_matching_a_git_file_is_a_duplicate(source_env):
     text = "the same content everywhere\n"
     state = {
         "owner/repo": {"commit": "c", "files": {
-            "a.py": {"hash": "h", "chunker": "3-scrub", "chunks": 1, "ids": ["g1"],
+            "a.py": {"hash": "h", "chunker": CHUNKER_VERSION, "chunks": 1, "ids": ["g1"],
                      "csum": content_fingerprint(text)},
         }},
     }
@@ -248,7 +248,7 @@ def test_previously_indexed_document_becoming_a_duplicate_drops_its_points(sourc
         "owner/repo": {"files": {"a.py": {"csum": content_fingerprint(text), "ids": ["g1"]}}},
         # d1 was indexed before with different content; now it carries text that
         # duplicates the git file -> its old points must leave the index
-        "demo:host": {"files": {"d1": {"hash": "old-hash", "chunker": "3-scrub",
+        "demo:host": {"files": {"d1": {"hash": "old-hash", "chunker": CHUNKER_VERSION,
                                        "chunks": 2, "ids": ["s1", "s2"]}}},
     }
     src = FakeSource([Doc(id="d1", title="T", url="u", text=text)])
@@ -276,7 +276,7 @@ def test_unchanged_documents_are_not_rescored(source_env):
     text = "stable text\n"
     state = {"demo:host": {"files": {"d1": {
         "hash": hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest(),
-        "chunker": "3-scrub", "chunks": 1, "ids": ["s1"],
+        "chunker": CHUNKER_VERSION, "chunks": 1, "ids": ["s1"],
     }}}}
     src = FakeSource([Doc(id="d1", title="T", url="u", text=text)])
     sync.sync_source_index(None, state, src)

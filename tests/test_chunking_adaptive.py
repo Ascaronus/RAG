@@ -169,5 +169,6 @@ def test_adaptive_drops_nothing_vs_fixed(adaptive):
 
 def test_chunker_version_carries_the_mode():
     # switching RAG_CHUNKING must invalidate the state (re-chunk without content change)
-    expected = "3-scrub" + ("-adaptive" if chunking.CHUNKING_MODE == "adaptive" else "")
+    base = f"4-cap{chunking.MAX_CHUNKS_PER_FILE}"
+    expected = base + ("-adaptive" if chunking.CHUNKING_MODE == "adaptive" else "")
     assert chunking.CHUNKER_VERSION == expected

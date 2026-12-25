@@ -33,9 +33,18 @@ from rag.secrets import is_secret_path
 CHUNK_TOKENS = int(os.environ.get("RAG_CHUNK_TOKENS", "96"))
 # tails shorter than this carry no separate meaning, we glue them to the previous chunk
 MIN_CHUNK_TOKENS = int(os.environ.get("RAG_MIN_CHUNK_TOKENS", "8"))
-# protection against bloat: one file does not emit more chunks per pass
-# (the largest file in our corpus, 184 KB, gives 185 chunks — the limit is well above)
-MAX_CHUNKS_PER_FILE = int(os.environ.get("RAG_MAX_CHUNKS_PER_FILE", "256"))
+# protection against bloat: one file does not emit more chunks per pass.
+# 512 leaves headroom over the largest reference doc in the corpus
+# (docs/CONFIGURATION.md, ~362 chunks); a file past the limit is trimmed
+# with a warning — reference docs that regularly hit the cap should be
+# split, unbounded files (work journals) rotated. Approaching the cap
+# (CAP_WARN_FRACTION) logs a heads-up before any trim happens. The
+# effective cap is part of CHUNKER_VERSION: changing it (default or env)
+# re-chunks the corpus without a content change.
+MAX_CHUNKS_PER_FILE = int(os.environ.get("RAG_MAX_CHUNKS_PER_FILE", "512"))
+# heads-up threshold: once a file emits this fraction of the cap, the log
+# gets a warning to plan the split/rotate — before the cap actually trims
+CAP_WARN_FRACTION = 0.8
 # Chunking mode (plan item 43): "fixed" (default, historical behaviour) or
 # "adaptive" — heading/definition-aware boundary shifts within a tolerance.
 # An unknown value falls back to fixed with a warning (fail-safe, not silent).
@@ -47,8 +56,9 @@ if CHUNKING_MODE not in ("fixed", "adaptive"):
 # move to reach the next preferred boundary (heading / top-level definition)
 ADAPTIVE_MAX_SHIFT = int(os.environ.get("RAG_CHUNK_ADAPTIVE_MAX_SHIFT", "48"))
 # changing the chunker invalidates the state: files are re-chunked without a content change.
-# The mode is part of the version: switching RAG_CHUNKING re-chunks the corpus.
-CHUNKER_VERSION = "3-scrub" + ("-adaptive" if CHUNKING_MODE == "adaptive" else "")
+# The mode and the effective chunk cap are part of the version: switching
+# RAG_CHUNKING or changing RAG_MAX_CHUNKS_PER_FILE re-chunks the corpus.
+CHUNKER_VERSION = f"4-cap{MAX_CHUNKS_PER_FILE}" + ("-adaptive" if CHUNKING_MODE == "adaptive" else "")
 
 _encoding = None
 
@@ -223,10 +233,18 @@ def _merge_and_cap(chunks: list[str], label: str = "") -> list[str]:
     if len(merged) > MAX_CHUNKS_PER_FILE:
         print(
             f"chunker: {label or 'document'} trimmed from {len(merged)} to {MAX_CHUNKS_PER_FILE} chunks"
-            " — the file tail did not enter the index",
+            " — the file tail did not enter the index"
+            " (raise RAG_MAX_CHUNKS_PER_FILE or split the file)",
             flush=True,
         )
         merged = merged[:MAX_CHUNKS_PER_FILE]
+    elif len(merged) >= MAX_CHUNKS_PER_FILE * CAP_WARN_FRACTION:
+        print(
+            f"chunker: {label or 'document'} emits {len(merged)} chunks —"
+            f" over {CAP_WARN_FRACTION:.0%} of the cap ({MAX_CHUNKS_PER_FILE}),"
+            " approaching the chunk limit: plan to split the file or rotate its history",
+            flush=True,
+        )
     return merged
 
 
