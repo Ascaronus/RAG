@@ -161,7 +161,7 @@ Kiwi TCMS (JSON-RPC), Confluence, лог-файлы, веб-страницы б�
 
 ```mermaid
 flowchart LR
-    src["источники<br/>(git, трекеры, TCMS, логи, web)"] --> conn["коннекторы<br/>rag/indexer/sources/"]
+    src["источники<br/>(git, трекеры, TCMS, логи, web, REST API)"] --> conn["коннекторы<br/>rag/indexer/sources/"]
     conn --> extract["извлечение текста<br/>pdf / office / odf / rtf / epub / OCR (опционально)"]
     extract --> scrub["вырезание секретов<br/>rag/secrets.py"]
     scrub --> chunk["чанкинг (96 токенов)<br/>rag/chunking.py"]

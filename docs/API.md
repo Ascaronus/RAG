@@ -113,9 +113,9 @@ curl -sS -H 'x-api-key: <API_KEY>' -H 'Content-Type: application/json' \
 | Ключ | Тип | Назначение |
 |---|---|---|
 | `repo` | строка или список строк | Фильтр по репозиторию. Явный `repo` — жёсткий: внешние источники (YouTrack, Kiwi и т. п.) выпадają |
-| `source` | строка или список строк | Источник: `git`, `gitlab`, `github`, `youtrack`, `youtrack-att`, `jira`, `confluence`, `kiwi`, `logs`, `local`, `notion`, `s3`, `slack`, `gdrive`, `web` |
+| `source` | строка или список строк | Источник: `git`, `gitlab`, `github`, `youtrack`, `youtrack-att`, `jira`, `confluence`, `kiwi`, `logs`, `local`, `notion`, `s3`, `slack`, `gdrive`, `web`, `rest-api` |
 | `kb` | строка или список строк | База знаний из `RAG_KB_MAP` (строится индексатором) |
-| `kind` | строка или список строк | Тип точки: `code` (git/gitlab), `issue` (youtrack, jira, github), `pull_request` (github), `testcase`/`run` (kiwi), `page` (confluence, web, notion), `log` (logs), `attachment` (youtrack-att), `message` (slack), `document` (local, s3, gdrive) |
+| `kind` | строка или список строк | Тип точки: `code` (git/gitlab), `issue` (youtrack, jira, github), `pull_request` (github), `testcase`/`run` (kiwi), `page` (confluence, web, notion), `log` (logs), `attachment` (youtrack-att), `message` (slack), `document` (local, s3, gdrive), `api-record` (rest-api) |
 | `path_prefix` | строка | Префикс пути (полнотекстовое совпадение по payload-полю `path`) |
 | `max_tokens` | число | Ограничение `token_count` точки (`range lte`) |
 | `history` | строка | Область выборки: `current` — по умолчанию, только актуальное состояние; `history` — только точки истории; `all` — и те, и другие. Любое другое значение — `400` |

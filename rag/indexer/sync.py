@@ -731,6 +731,22 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
     save_state(state)
 
 
+def _as_sources(created) -> list:
+    """Normalize a factory result into a list of sources.
+
+    The historical contract is ``factory(env) -> Source | None`` (None: the gate
+    says the source is not configured). Multi-instance connectors (``rest_api``,
+    RAG-12) return a LIST of sources - one per configured instance, each with
+    its own name:slug state key, schedule and access scope. Single-source
+    factories keep working byte-for-byte.
+    """
+    if created is None:
+        return []
+    if isinstance(created, (list, tuple)):
+        return list(created)
+    return [created]
+
+
 def sync_external(plan: "ModelPlan", state: dict):
     """External sources from the registry; without env creds create_source returns None."""
     from rag import control
@@ -738,6 +754,11 @@ def sync_external(plan: "ModelPlan", state: dict):
     # keys claimed by another replica this cycle: they are NOT "disabled"
     # sources, their state entries must survive the pop sweep below
     claim_skipped: set[str] = set()
+    # instances whose per-instance schedule has not elapsed yet (the optional
+    # ``is_due()`` hook, RAG-12): skipped this cycle, but their state entries
+    # and indexed points must survive the pop sweep below exactly like the
+    # claimed ones - "not due" is not "removed"
+    due_skipped: set[str] = set()
     claimed: list[str] = []
     # sources disabled from the panel (sources.json): skipped before any
     # credential check; their state entries must survive the pop sweep below
@@ -751,26 +772,37 @@ def sync_external(plan: "ModelPlan", state: dict):
             print(f"[sources] disabled: {name}", flush=True)
             continue
         try:
-            src = create_source(name, os.environ)
+            created = create_source(name, os.environ)
         except Exception as e:
             print(f"[{name}] not created: {e}", flush=True)
             continue
-        if src is None:
-            continue  # gate: no creds — no source
-        key = f"{src.name}:{src.slug}"
-        if not _distrib_claim(key):
-            claim_skipped.add(key)
-            continue
-        if settings.DISTRIBUTED_ENABLED:
-            claimed.append(key)
-        enabled.append(src)
-        try:
-            sync_source_index(plan, state, src)
-        except Exception as e:
-            mark_result(state, f"{src.name}:{src.slug}", "error", str(e))
-            save_state(state)
-            _journal_error("cycle", e, source=f"{src.name}:{src.slug}")
-            print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
+        for src in _as_sources(created):
+            if control.is_paused():
+                print("[control] indexing paused mid-cycle: stopping at a saved batch boundary", flush=True)
+                return
+            key = f"{src.name}:{src.slug}"
+            # per-instance schedule hook (optional, RAG-12): a source may carry
+            # ``is_due() -> bool``; when the instance interval has not elapsed
+            # the source is skipped WITHOUT touching its state (no prune/sweep
+            # of its points this cycle, and the pop sweep below keeps it)
+            is_due = getattr(src, "is_due", None)
+            if callable(is_due) and not is_due():
+                due_skipped.add(key)
+                print(f"[{key}] sync interval not elapsed — skipped", flush=True)
+                continue
+            if not _distrib_claim(key):
+                claim_skipped.add(key)
+                continue
+            if settings.DISTRIBUTED_ENABLED:
+                claimed.append(key)
+            enabled.append(src)
+            try:
+                sync_source_index(plan, state, src)
+            except Exception as e:
+                mark_result(state, f"{src.name}:{src.slug}", "error", str(e))
+                save_state(state)
+                _journal_error("cycle", e, source=f"{src.name}:{src.slug}")
+                print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
     if settings.DISTRIBUTED_ENABLED and claimed:
         claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
     # sources that were disabled (env removed): we clean their points from the
@@ -779,6 +811,7 @@ def sync_external(plan: "ModelPlan", state: dict):
     active = {f"{s.name}:{s.slug}" for s in enabled}
     for key in [k for k in list(state)
                 if ":" in k and k not in active and k not in claim_skipped
+                and k not in due_skipped
                 and k.split(":", 1)[0] not in panel_disabled]:
         try:
             name, slug = key.split(":", 1)

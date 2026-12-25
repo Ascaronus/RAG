@@ -23,6 +23,7 @@ RAG/
 │   ├── lexical.py           # лексический канал: BM25-sparse, RRF, path bonus (одна копия для api и indexer)
 │   ├── chunking.py          # чанкинг (fixed/adaptive, 96 токенов) + токенайзер бюджета
 │   ├── secrets.py           # анти-утечка: is_secret_path / scrub_secrets / redact
+│   ├── http_client.py       # общий исходящий HTTP-клиент (HttpPolicy: SSRF-валидация, ретраи, редиректы)
 │   ├── kb.py                # базы знаний: парсинг RAG_KB_MAP, kb_for()
 │   ├── graph.py             # граф связей файлов: extract_links / graph_bonus (чистая логика)
 │   ├── events.py            # append-only журнал событий (JSONL, потоки api/indexing, heartbeat)
@@ -65,7 +66,7 @@ RAG/
 │   │   ├── sources/         # коннекторы: base, registry, gitops, gitlab, github,
 │   │   │                    #   youtrack, youtrack_att, jira, kiwi, confluence,
 │   │   │                    #   logs, local_files, notion, s3, slack, gdrive,
-│   │   │                    #   web_pages
+│   │   │                    #   web_pages, rest_api
 │   │   └── extractors/      # извлечение текста: pdf, office, odf, rtf, epub, изображения (внешний OCR)
 │   ├── mcp/                 # MCP-сервер (тонкий прокси к API, python -m rag.mcp)
 │   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
@@ -178,6 +179,7 @@ RAG_LIVE_BASE_URL=http://127.0.0.1:8080 pytest -m live
 | свежесть индекса | `test_freshness_api.py`, `test_freshness_state.py` |
 | веб-панель | `test_web.py`, `test_web_overview.py`, `test_web_connection.py`, `test_web_resources.py` |
 | источники | `test_sources_ext.py`, `test_sources_youtrack.py`, `test_github.py`, `test_local_files.py`, `test_notion.py`, `test_s3.py`, `test_slack.py`, `test_gdrive.py` |
+| универсальный REST-коннектор | `test_rest_api.py`, `test_http_client.py`, `test_sync_multi.py` |
 | плагины и SDK | `test_plugins.py` (загрузчик entry points), `test_plugin_sdk.py` (версионирование контракта, `rag.sdk`, примеры из `examples/plugins/`) |
 | распределённая индексация | `test_distributed.py` |
 | изоляция по арендаторам | `test_tenant.py` (имена коллекций, fan-out, гейт ключей), `test_tenant_api.py` (слияние fan-out на границе API), `test_tenant_indexer.py` (маршрутизация write path по kb) |

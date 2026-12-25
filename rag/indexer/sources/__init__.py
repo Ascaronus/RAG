@@ -39,6 +39,7 @@ register_source("opensearch")(elastic.create_opensearch)
 from . import (  # noqa: F401 — side effect: registration in the registry
     postgres,
     qase,
+    rest_api,
     rss,
     s3,
     sentry,
