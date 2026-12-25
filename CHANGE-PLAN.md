@@ -3468,3 +3468,23 @@ appVersion чарта).
   CI (Linux) — 2520 passed, 3 skipped; локальный прогон (Windows) —
   3 failed (предсуществующие: 2×CRLF в экстракторах + интермиттентный
   timing-тест, падает и на чистом HEAD).
+
+## Реализация: аннотации MCP и фильтрация инструментов (25 дек 2026)
+
+**Исправление**: все 13 инструментов регистрируются напрямую через
+`@mcp.tool(annotations=ToolAnnotations(...))`; у каждого задан `title` и явные
+`readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=True`,
+`openWorldHint=False`. Обёртка `_tool` удалена.
+
+**Фильтрация**: `RAG_MCP_TOOLS` сохраняет baseline, `mcp_tools.json` только
+сужает его. `tools/list` и `tools/call` используют эффективный набор, disabled
+вызов блокируется до handler/backend; Resources/Prompts и прямые Python-вызовы
+не фильтруются.
+
+**Тесты и документация**: `tests/test_mcp_tools.py`,
+`tests/test_mcp_tools_control.py`; обновлены docs/MCP.md, docs/CONTROL.md,
+docs/AGENTS.md, docs/TESTING.md и docs/CONFIGURATION.md. Raw `tools/list`,
+`resources/list`, `prompts/list` для stdio и Streamable HTTP совпали с baseline.
+
+**Бамп версии** 0.8.3a21 -> 0.8.3a22 (VERSION, `rag.__version__`,
+appVersion чарта).
