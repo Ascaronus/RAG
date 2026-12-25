@@ -10,16 +10,23 @@ every knowledge base its own dense/lex collection pair. Covered here:
   kb -> collections map (``rag.indexer.models`` pattern);
 - deletions, the lexical mirror, the reconciliation invariant and the orphan
   sweep run per tenant pair (feature off: exactly one pair);
+- the reconciliation baseline is persisted per pair and survives a restart:
+  a normal restart of a consistent pair does NOT rebuild the lexical channel
+  (RAG-7), while a vocabulary/settings change, a corrupted or missing
+  baseline file, a replaced collection (same point count) and a channel
+  divergence still do; in distributed mode one claim serializes a pair's
+  rebuild across replicas;
 - history points (same ``kb`` field) scroll and delete through their pair.
 
 The contract module ``rag.tenant`` (``planned_kbs`` / ``tenant_collection`` /
 ``tenant_lex_collection``) is exercised against its documented naming rules.
 """
 import hashlib
+import json
 
 import pytest
 
-from rag import config
+from rag import config, lexical
 from rag.indexer import settings
 from rag.indexer import store
 from rag.tenant import tenant_collection, tenant_lex_collection, planned_kbs
@@ -34,6 +41,18 @@ PLANNED = ["default", "team-a", "team-tickets"]
 
 
 # ---------------- fixtures ---------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def isolated_lex_state(monkeypatch, tmp_path):
+    """Hermetic lexical state for every test in this module: the persisted
+    reconciliation baselines go to a temporary ``REPOS_DIR`` (the real
+    ``/repos`` is never touched) and the in-memory caches start empty, so no
+    test can observe -- or pollute -- another test's reconciliation state."""
+    monkeypatch.setattr(settings, "REPOS_DIR", tmp_path)
+    monkeypatch.setattr(store, "_lex_baselines", {})
+    monkeypatch.setattr(store, "_lex_states", {})
+    monkeypatch.setattr(store, "_lex_state", "unknown")
+
 
 @pytest.fixture
 def tenant_off(monkeypatch):
@@ -92,6 +111,33 @@ class FakeQdrant:
 
     def paths(self, method: str | None = None) -> list[str]:
         return [p for p, m, _ in self.calls if method is None or m == method]
+
+
+class SampleQdrant:
+    """``rag.indexer.store.qdrant`` stand-in for the reconciliation tests.
+
+    Answers the identity probe (the payload-less scroll of a collection the
+    baseline keeps a sample of) with the ids currently in ``samples`` per
+    collection -- a test swaps the sample to simulate a replaced or restored
+    collection. Everything else gets the empty result the reconciler never
+    reads.
+    """
+
+    def __init__(self, samples: dict[str, list[str]] | None = None):
+        self.samples: dict[str, list[str]] = samples if samples is not None else {}
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    def __call__(self, path, method="GET", body=None):
+        self.calls.append((path, method, body))
+        parts = path.strip("/").split("/")
+        if method == "POST" and parts[-2:] == ["points", "scroll"]:
+            ids = self.samples.get(parts[1], [])
+            return {"result": {"points": [{"id": i} for i in ids],
+                               "next_page_offset": None}}
+        if method == "GET" and len(parts) == 2:
+            return {"result": {"config": {"params": {"sparse_vectors": {
+                "sparse": {"modifier": "idf"}}}}}}
+        return {"result": {}}
 
 
 def _point(pid: str, kb: str, text: str = "alpha beta gamma token") -> dict:
@@ -235,6 +281,16 @@ def test_ensure_tenant_collections_off_is_noop(tenant_off, monkeypatch, capsys):
 
 # ---------------- 5. lexical mirror and reconciliation per pair --------------------------
 
+def _baseline(dense_n: int, lex_n: int, sample: list[str] | None = None) -> dict:
+    """A reconciliation baseline record as the reconciler stores it:
+    compatible with the current vocabulary version and settings fingerprint,
+    so an in-process consumer trusts it without a re-probe."""
+    return {"dense_n": dense_n, "lex_n": lex_n,
+            "vocab": lexical.LEX_VOCAB_VERSION,
+            "fingerprint": store._lex_settings_fingerprint(),
+            "sample": [] if sample is None else sample}
+
+
 def test_lex_upsert_targets_the_given_collection(tenant_on, monkeypatch):
     """The generalized mirror helper writes to the collection it is given
     (default: the configured LEX_COLLECTION)."""
@@ -254,6 +310,7 @@ def test_lex_reconcile_off_single_pair(tenant_off, monkeypatch):
     monkeypatch.setattr(store, "lex_rebuild",
                         lambda dense=None, lex=None: rebuilt.append((dense, lex)))
     monkeypatch.setattr(store, "collection_points_count", lambda name: 10)
+    monkeypatch.setattr(store, "qdrant", FakeQdrant())
     store.lex_reconcile()
     assert rebuilt == [(store.COLLECTION, store.LEX_COLLECTION)]
 
@@ -271,11 +328,12 @@ def test_lex_reconcile_on_every_pair(tenant_on, monkeypatch):
     monkeypatch.setattr(store, "lex_rebuild",
                         lambda dense=None, lex=None: rebuilt.append((dense, lex)))
     monkeypatch.setattr(store, "collection_points_count", lambda name: counts.get(name))
+    monkeypatch.setattr(store, "qdrant", FakeQdrant())
     # baseline after the last full rebuild: (dense, lex) per pair
     monkeypatch.setattr(store, "_lex_baselines", {
-        ("tenant_team-a", "tenant_team-a_lex"): (10, 8),
-        ("tenant_team-tickets", "tenant_team-tickets_lex"): (10, 8),
-        ("tenant_default", "tenant_default_lex"): (5, 5),
+        ("tenant_team-a", "tenant_team-a_lex"): _baseline(10, 8),
+        ("tenant_team-tickets", "tenant_team-tickets_lex"): _baseline(10, 8),
+        ("tenant_default", "tenant_default_lex"): _baseline(5, 5),
     })
     store.lex_reconcile()
     # only the lagging pair is rebuilt; the level pairs keep their invariant
@@ -289,9 +347,270 @@ def test_lex_reconcile_on_first_rebuilds_all_pairs(tenant_on, monkeypatch):
     monkeypatch.setattr(store, "lex_rebuild",
                         lambda dense=None, lex=None: rebuilt.append((dense, lex)))
     monkeypatch.setattr(store, "collection_points_count", lambda name: 7)
+    monkeypatch.setattr(store, "qdrant", FakeQdrant())
     store.lex_reconcile()
     store.lex_reconcile()  # second pass: baselines now match -> no rebuild
     assert rebuilt == [(f"tenant_{kb}", f"tenant_{kb}_lex") for kb in PLANNED]
+
+
+# ---------------- 5b. the reconciliation baseline survives a restart (RAG-7) --------------
+
+def test_lex_baseline_survives_restart(tenant_off, monkeypatch):
+    """The RAG-7 scenario, step by step: 10k points per channel, two
+    reconciliations in one process (the first rebuilds, the second confirms
+    the in-memory baseline), then a restart that loses ONLY the process
+    memory -- the third reconciliation must confirm the persisted baseline
+    and skip the rebuild instead of falling into "first reconciliation" and
+    rewriting the unchanged lexical channel in full."""
+    counts = {store.COLLECTION: 10000, store.LEX_COLLECTION: 10000}
+    rebuilds: list[tuple[str, str]] = []
+    monkeypatch.setattr(store, "ensure_lex_collection", lambda name=None: True)
+    monkeypatch.setattr(store, "lex_rebuild",
+                        lambda dense=None, lex=None: rebuilds.append((dense, lex)))
+    monkeypatch.setattr(store, "collection_points_count", lambda name: counts.get(name))
+    monkeypatch.setattr(store, "qdrant", SampleQdrant())
+    store.lex_reconcile()
+    store.lex_reconcile()
+    assert rebuilds == [(store.COLLECTION, store.LEX_COLLECTION)]
+    # the restart: only the in-memory caches are lost, the baseline file stays
+    store._lex_baselines.clear()
+    store.lex_reconcile()
+    assert rebuilds == [(store.COLLECTION, store.LEX_COLLECTION)], \
+        "a restart must not rebuild an unchanged, consistent pair"
+
+
+def _reconcile_harness(monkeypatch, counts: dict,
+                       samples: dict[str, list[str]] | None = None) -> list:
+    """Wire the reconciler against fakes: point counts per collection,
+    identity samples per lex collection and a rebuild counter. Returns the
+    rebuild log (one entry per ``lex_rebuild`` call)."""
+    rebuilds: list[tuple[str, str]] = []
+    monkeypatch.setattr(store, "ensure_lex_collection", lambda name=None: True)
+    monkeypatch.setattr(store, "lex_rebuild",
+                        lambda dense=None, lex=None: rebuilds.append((dense, lex)))
+    monkeypatch.setattr(store, "collection_points_count", lambda name: counts.get(name))
+    monkeypatch.setattr(store, "qdrant", SampleQdrant(samples))
+    return rebuilds
+
+
+def test_lex_baseline_vocab_change_rebuilds(tenant_off, monkeypatch):
+    """A vocabulary version bump invalidates the persisted baseline: the
+    reconciliation after it rebuilds once -- this is how a tokenization
+    change reaches an existing index. The new baseline carries the new
+    version, so the restart after it does NOT rebuild again."""
+    counts = {store.COLLECTION: 100, store.LEX_COLLECTION: 98}
+    rebuilds = _reconcile_harness(monkeypatch, counts)
+    store.lex_reconcile()  # first run: rebuild + persist (v1)
+    store._lex_baselines.clear()  # restart
+    monkeypatch.setattr(lexical, "LEX_VOCAB_VERSION", lexical.LEX_VOCAB_VERSION + 1)
+    store.lex_reconcile()  # vocab mismatch -> rebuild
+    assert len(rebuilds) == 2
+    store._lex_baselines.clear()  # restart again
+    store.lex_reconcile()  # the record carries v2 now -> confirmed
+    assert len(rebuilds) == 2
+
+
+def test_lex_baseline_settings_change_rebuilds(tenant_off, monkeypatch):
+    """A settings change that shapes the sparse vectors
+    (RAG_LEX_PATH_ID_BOOST) changes the fingerprint and invalidates the
+    persisted baseline: the channel rebuilds from dense, no re-embedding."""
+    counts = {store.COLLECTION: 100, store.LEX_COLLECTION: 98}
+    rebuilds = _reconcile_harness(monkeypatch, counts)
+    store.lex_reconcile()
+    store._lex_baselines.clear()  # restart
+    monkeypatch.setattr(lexical, "LEX_PATH_ID_BOOST", 7)
+    store.lex_reconcile()  # fingerprint mismatch -> rebuild
+    assert len(rebuilds) == 2
+    store._lex_baselines.clear()
+    store.lex_reconcile()  # the new fingerprint is recorded -> confirmed
+    assert len(rebuilds) == 2
+
+
+def test_lex_baseline_corrupt_file_rebuilds(tenant_off, monkeypatch, tmp_path):
+    """A corrupted baseline file degrades to "no baseline": rebuild (the safe
+    path), never a crash -- and the rebuild replaces the file with a valid
+    record the next restart confirms."""
+    counts = {store.COLLECTION: 100, store.LEX_COLLECTION: 98}
+    rebuilds = _reconcile_harness(monkeypatch, counts)
+    store.lex_reconcile()
+    store._lex_baselines.clear()  # restart
+    path = next((tmp_path / store.LEX_BASELINES_DIRNAME).glob("*.json"))
+    path.write_text("{corrupt", encoding="utf-8")
+    store.lex_reconcile()
+    assert len(rebuilds) == 2
+    store._lex_baselines.clear()
+    store.lex_reconcile()  # the file is valid again -> confirmed
+    assert len(rebuilds) == 2
+
+
+def test_lex_baseline_identity_mismatch_rebuilds(tenant_off, monkeypatch):
+    """A replaced/restored collection with the SAME point count is caught by
+    the identity sample: the counts alone cannot tell it from a healthy
+    pair. The rebuild re-captures the sample, so the next restart confirms."""
+    samples = {store.LEX_COLLECTION: ["p1", "p2", "p3"]}
+    counts = {store.COLLECTION: 3, store.LEX_COLLECTION: 3}
+    rebuilds = _reconcile_harness(monkeypatch, counts, samples)
+    store.lex_reconcile()  # rebuild + persist (sample p1..p3)
+    store._lex_baselines.clear()  # restart
+    samples[store.LEX_COLLECTION] = ["x1", "x2", "x3"]  # the collection was replaced
+    store.lex_reconcile()
+    assert len(rebuilds) == 2
+    store._lex_baselines.clear()
+    store.lex_reconcile()  # the sample was re-captured at the rebuild -> confirmed
+    assert len(rebuilds) == 2
+
+
+def test_lex_baseline_gap_invariant_still_runs(tenant_off, monkeypatch, tmp_path):
+    """The historical gap invariant still runs on a trusted baseline: a lag
+    (dense moved ahead) and orphans (lex grew beyond dense) each rebuild, and
+    every new baseline is persisted for the next restart."""
+    counts = {store.COLLECTION: 10, store.LEX_COLLECTION: 0}
+    rebuilds: list[tuple[str, str]] = []
+
+    def fake_rebuild(dense=None, lex=None):
+        rebuilds.append((dense, lex))
+        # a rebuild syncs the channels: every dense chunk but the two
+        # word-less ones lands in the lex collection
+        counts[lex] = counts[dense] - 2
+
+    monkeypatch.setattr(store, "ensure_lex_collection", lambda name=None: True)
+    monkeypatch.setattr(store, "lex_rebuild", fake_rebuild)
+    monkeypatch.setattr(store, "collection_points_count", lambda name: counts.get(name))
+    monkeypatch.setattr(store, "qdrant", SampleQdrant())
+    store.lex_reconcile()  # first run: rebuild -> baseline (10, 8)
+    assert len(rebuilds) == 1
+    counts[store.COLLECTION] = 13  # dense moved ahead: a lag of 3 over the baseline
+    store.lex_reconcile()
+    assert len(rebuilds) == 2
+    # the new baseline (13, 11) is on disk: a restart confirms it
+    record = json.loads(
+        next((tmp_path / store.LEX_BASELINES_DIRNAME).glob("*.json")).read_text())
+    assert (record["dense_n"], record["lex_n"]) == (13, 11)
+    store._lex_baselines.clear()
+    store.lex_reconcile()
+    assert len(rebuilds) == 2
+    counts[store.LEX_COLLECTION] = 20  # orphans: the lex channel outgrew the dense one
+    store.lex_reconcile()
+    assert len(rebuilds) == 3
+
+
+def test_lex_baseline_tenants_are_independent(tenant_on, monkeypatch):
+    """One pair's divergence never masks or triggers another's: every pair
+    keeps its own persisted baseline, confirmed independently after a
+    restart."""
+    counts = {"tenant_team-a": 10, "tenant_team-a_lex": 8,
+              "tenant_team-tickets": 10, "tenant_team-tickets_lex": 8,
+              "tenant_default": 5, "tenant_default_lex": 5}
+    rebuilds = _reconcile_harness(monkeypatch, counts)
+    store.lex_reconcile()  # first run: all three pairs rebuild
+    assert len(rebuilds) == 3
+    store._lex_baselines.clear()  # restart: all confirmed from the file
+    store.lex_reconcile()
+    assert len(rebuilds) == 3
+    counts["tenant_team-a"] = 12  # only team-a diverges now
+    store.lex_reconcile()
+    assert rebuilds[-1] == ("tenant_team-a", "tenant_team-a_lex")
+    assert len(rebuilds) == 4
+
+
+def test_lex_rebuild_claim_dedupes_workers(tenant_off, monkeypatch, tmp_path):
+    """Distributed mode: one pair's rebuild runs on a single replica. A
+    worker that cannot claim skips the cycle; after the claim is released and
+    the baseline persisted, the other worker confirms the record instead of
+    rebuilding a second time."""
+    from rag.indexer import claims
+    # claims.py binds REPOS_DIR at import time: point its module attribute too
+    monkeypatch.setattr(claims, "REPOS_DIR", tmp_path)
+    monkeypatch.setattr(settings, "DISTRIBUTED_ENABLED", True)
+    monkeypatch.setattr(settings, "WORKER_ID", "worker-a")
+    counts = {store.COLLECTION: 10, store.LEX_COLLECTION: 0}
+    rebuilds: list[tuple[str, str]] = []
+
+    def fake_rebuild(dense=None, lex=None):
+        rebuilds.append((dense, lex))
+        counts[lex] = counts[dense] - 1
+
+    monkeypatch.setattr(store, "ensure_lex_collection", lambda name=None: True)
+    monkeypatch.setattr(store, "lex_rebuild", fake_rebuild)
+    monkeypatch.setattr(store, "collection_points_count", lambda name: counts.get(name))
+    monkeypatch.setattr(store, "qdrant", SampleQdrant())
+    # worker-a holds the rebuild claim but has not finished yet (the crash
+    # window the TTL exists for): worker-b must skip, not duplicate
+    assert claims.try_claim(f"lex:{store.COLLECTION}", "worker-a", 900)
+    monkeypatch.setattr(settings, "WORKER_ID", "worker-b")
+    store.lex_reconcile()
+    assert rebuilds == []  # the claim is held: this cycle skips the rebuild
+    # worker-a finishes: its own claim refreshes, it rebuilds, persists, releases
+    monkeypatch.setattr(settings, "WORKER_ID", "worker-a")
+    store.lex_reconcile()
+    assert rebuilds == [(store.COLLECTION, store.LEX_COLLECTION)]
+    assert claims.claim_owner(f"lex:{store.COLLECTION}") is None
+    # worker-b with fresh process memory: confirms the persisted baseline
+    store._lex_baselines.clear()
+    monkeypatch.setattr(settings, "WORKER_ID", "worker-b")
+    store.lex_reconcile()
+    assert len(rebuilds) == 1
+
+
+def test_lex_baseline_not_written_when_channel_off(tenant_off, monkeypatch, tmp_path):
+    """The sqlite backend and RAG_LEX_ENABLED=0 keep the historical no-op:
+    no baseline is read or written, no rebuild is attempted -- byte-for-byte
+    the old behaviour."""
+    rebuilds: list[tuple[str, str]] = []
+    monkeypatch.setattr(store, "lex_rebuild",
+                        lambda dense=None, lex=None: rebuilds.append((dense, lex)))
+    monkeypatch.setattr(store, "collection_points_count", lambda name: 10)
+    monkeypatch.setattr(store, "qdrant", SampleQdrant())
+    # sqlite backend: the store serves the lexical channel itself (FTS5)
+    monkeypatch.setattr(store, "LEX_BACKEND_ENABLED", False)
+    store.lex_reconcile()
+    assert rebuilds == []
+    assert not (tmp_path / store.LEX_BASELINES_DIRNAME).exists()
+    assert store._lex_baselines == {}
+    # qdrant backend but the channel disabled (RAG_LEX_ENABLED=0)
+    monkeypatch.setattr(store, "LEX_BACKEND_ENABLED", True)
+    monkeypatch.setattr(store, "LEX_ENABLED", False)
+    store.lex_reconcile()
+    assert rebuilds == []
+    assert not (tmp_path / store.LEX_BASELINES_DIRNAME).exists()
+    assert store._lex_baselines == {}
+
+
+def test_lex_rebuild_restores_from_dense_without_embeddings(tenant_off, monkeypatch):
+    """lex_rebuild scrolls the dense collection and rewrites the sparse points
+    from the payload texts: the restoration path needs no embeddings (the
+    dense vectors are never read or recomputed), and stale lex points
+    without a dense pair are removed."""
+    dense_points = [
+        {"id": "p1", "payload": {"text": "alpha beta gamma", "path": "TB-61.py",
+                                 "title": "card TB-61"}},
+        {"id": "p2", "payload": {"text": "", "path": "x.py"}},  # word-less: a legal gap
+    ]
+    puts: list[dict] = []
+    deleted: list[list[str]] = []
+
+    def fake_qdrant(path, method="GET", body=None):
+        parts = path.strip("/").split("/")
+        if method == "POST" and parts[-2:] == ["points", "scroll"]:
+            if parts[1] == store.COLLECTION:
+                return {"result": {"points": dense_points, "next_page_offset": None}}
+            # the lex orphan sweep: a stale point without a dense pair
+            return {"result": {"points": [{"id": "stale"}], "next_page_offset": None}}
+        if method == "PUT" and parts[-1] == "points":
+            puts.extend(body["points"])
+            return {"result": {}}
+        if method == "POST" and parts[-1] == "delete":
+            deleted.append(body["points"])
+            return {"result": {}}
+        return {"result": {}}
+
+    monkeypatch.setattr(store, "qdrant", fake_qdrant)
+    store.lex_rebuild(store.COLLECTION, store.LEX_COLLECTION)
+    # only the word-carrying chunk is mirrored; the identifier boost applied
+    assert [p["id"] for p in puts] == ["p1"]
+    vec = puts[0]["vector"][lexical.LEX_VECTOR]
+    assert lexical.term_id("tb-61") in vec["indices"]
+    assert deleted == [["stale"]]
 
 
 # ---------------- 6. history points: scroll and delete per pair --------------------------

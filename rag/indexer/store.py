@@ -32,11 +32,16 @@ mutually exclusive: the indexer fails fast at startup on a multi-entry plan
 with tenant isolation on, so ``upsert_points`` ignores its ``collection``
 argument in tenant mode.
 """
+import hashlib
+import json
 import os
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
 
 from rag import lexical
-from rag.indexer import models as embed_models
+from rag.indexer import claims, models as embed_models, settings
 from rag.indexer.settings import (
     ALLOW_RECREATE, COLLECTION, DIM, LEX_COLLECTION, LEX_ENABLED,
     QDRANT_API_KEY, QDRANT_URL,
@@ -261,11 +266,13 @@ LEX_FILTER_FIELDS = (
 # Per-collection lexical state (tenant mode plans one mirror per kb): the
 # state machine is keyed by the collection name. ``_lex_state`` keeps the
 # historical view of the DEFAULT collection's state (existing readers/tests
-# consult it); ``_lex_baselines`` holds the post-rebuild (dense, lex) counts
-# per pair -- the reconciliation invariant is kept per pair separately.
+# consult it); ``_lex_baselines`` holds the reconciliation baseline per pair
+# (post-rebuild counts + vocabulary version + settings fingerprint + identity
+# sample) -- the in-memory half of the persisted baseline described in the
+# "persisted reconciliation baselines" block below.
 _lex_states: dict[str, str] = {}  # collection name -> unknown | ok | off
 _lex_state = "unknown"  # unknown -> ok | off (the default LEX_COLLECTION view)
-_lex_baselines: dict[tuple[str, str], tuple[int, int]] = {}
+_lex_baselines: dict[tuple[str, str], dict] = {}
 
 
 def _set_lex_state(name: str, state: str):
@@ -498,6 +505,270 @@ def lex_rebuild(dense: str | None = None, lex: str | None = None):
     print(f"[lex] rebuilt {made} points, removed {len(stale)} orphans", flush=True)
 
 
+# --- persisted reconciliation baselines (RAG-7) ---------------------------------------
+#
+# The reconciliation baseline used to live in process memory only
+# (``_lex_baselines``), so every indexer restart lost it and the first
+# reconciliation of every pair fell into the "first reconciliation" branch:
+# a FULL rebuild of an unchanged lexical channel (complete dense scroll +
+# sparse rewrite, no embeddings). With many tenants and large collections
+# that is minutes of CPU per restart -- for an index nobody changed.
+#
+# The baseline is now persisted per pair: ``REPOS_DIR/lex_baselines/<key>.json``
+# -- one small JSON file per pair, written atomically (tmp + replace, the
+# state.json / claims.py pattern; the flat percent-encoded key directory
+# follows claims.py, and per-pair files keep replicas that rebuild DIFFERENT
+# pairs from dropping each other's records). A restarted process reloads the
+# record and trusts it only when all of the following hold:
+#
+#   - the file parses and carries the expected shape -- a missing or corrupt
+#     file means "no baseline" and the safe path (rebuild); a broken file
+#     never breaks the cycle;
+#   - the lexical vocabulary version matches (``lexical.LEX_VOCAB_VERSION``:
+#     bump it when tokenization/vocabulary rules change);
+#   - the indexing-settings fingerprint matches
+#     (``_lex_settings_fingerprint``: everything that shapes the sparse
+#     vectors written to the collection, e.g. ``RAG_LEX_PATH_ID_BOOST``);
+#   - the identity sample matches: the leading ids of the lex collection are
+#     re-read (one payload-less scroll) and compared, so a replaced or
+#     restored collection is caught even when the point count is the same.
+#     An unreadable sample (None) skips this check instead of blocking the
+#     cycle -- the counts and the gap invariant still run.
+#
+# A trusted record still goes through the historical gap invariant below:
+# point-count equality alone is never trusted and the reconciliation is never
+# skipped.
+#
+# Distributed mode (``RAG_DISTRIBUTED``): a pair's rebuild is serialized by a
+# claim (``claims.try_claim``, key ``lex:<dense>``, the regular
+# ``CLAIM_TTL_SEC``). A replica that cannot claim skips the rebuild for this
+# cycle; the claim holder rebuilds and persists, and the others confirm the
+# persisted record on their next cycle. After claiming, the record is read
+# once more (double-check): if the holder finished in the meantime, the
+# rebuild is skipped. A crashed holder's claim expires via TTL and another
+# replica takes over. Single-worker mode does not claim (one process owns the
+# volume): the rule is deterministic -- only distributed deployments
+# serialize rebuilds, the single-process path stays file-cheap.
+#
+# The sqlite backend and ``RAG_LEX_ENABLED=0`` never reach this machinery:
+# ``ensure_lex_collection`` returns False first, every lex call stays a no-op
+# and no baseline is read or written -- byte-for-byte the historical
+# behaviour.
+
+LEX_BASELINES_DIRNAME = "lex_baselines"
+# How many leading ids of the lex collection the identity sample keeps.
+LEX_ID_SAMPLE_SIZE = 32
+
+
+def _lex_baselines_dir() -> Path:
+    """The persisted-baselines directory; ``REPOS_DIR`` is resolved at call
+    time so tests can point it at a temporary location."""
+    return settings.REPOS_DIR / LEX_BASELINES_DIRNAME
+
+
+def _lex_baseline_path(dense: str, lex: str) -> Path:
+    """Flat, filesystem-safe path of one pair's baseline file (claims.py pattern)."""
+    return _lex_baselines_dir() / f"{quote(f'{dense}|{lex}', safe='')}.json"
+
+
+def _lex_settings_fingerprint() -> str:
+    """Stable fingerprint of everything that shapes the indexed sparse vectors.
+
+    Every value that changes what ``lex_mirror_points`` writes must be listed
+    here: a change invalidates the persisted baselines and rebuilds the
+    channel on the next reconciliation. The environment-driven settings (the
+    ``RAG_LEX_PATH_ID_BOOST`` family) are the primary members; the lexical
+    constants are a safety net so editing one of them -- even without bumping
+    ``LEX_VOCAB_VERSION`` -- is honoured. Rule changes that live in code
+    structure (the bigram scheme, the tokenizer pipeline) are covered by the
+    manual ``LEX_VOCAB_VERSION`` bump.
+    """
+    payload = {
+        "path_id_boost": lexical.LEX_PATH_ID_BOOST,
+        "vector_name": lexical.LEX_VECTOR,
+        "modifier": lexical.LEX_MODIFIER,
+        "term_id_mod": lexical.TERM_ID_MOD,
+        "k1": lexical.K1,
+        "b": lexical.B,
+        "ref_len": lexical.REF_LEN,
+        "token_re": lexical.TOKEN_RE.pattern,
+        "id_token_re": lexical.ID_TOKEN_RE.pattern,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_lex_baseline(dense: str, lex: str) -> dict | None:
+    """The persisted record of one pair; None when missing/corrupt/unreadable.
+
+    A broken file must never break the cycle: it degrades to "no baseline",
+    the safe path (rebuild). The shape is validated leniently -- a missing or
+    wrong-typed required field counts as corruption.
+    """
+    try:
+        data = json.loads(_lex_baseline_path(dense, lex).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        record = {
+            "dense_n": int(data["dense_n"]),
+            "lex_n": int(data["lex_n"]),
+            "vocab": data["vocab"],
+            "fingerprint": data["fingerprint"],
+            "sample": data.get("sample"),
+            "ts": data.get("ts"),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+    if record["sample"] is not None and not isinstance(record["sample"], list):
+        return None
+    return record
+
+
+def _save_lex_baseline(dense: str, lex: str, record: dict):
+    """Atomically persist one pair's record (tmp + replace, the state.json
+    pattern). An IO failure is logged and the cycle continues on memory only:
+    the next reconciliation simply rebuilds again (the safe path)."""
+    payload = dict(record)
+    payload["dense"] = dense
+    payload["lex"] = lex
+    payload["ts"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        path = _lex_baseline_path(dense, lex)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception as e:
+        print(f"[lex] baseline persist failed (memory only): {str(e)[:200]}", flush=True)
+
+
+def _lex_identity_sample(lex: str) -> list[str] | None:
+    """The leading point ids of the lex collection -- a cheap identity probe.
+
+    One small payload-less scroll per verification (not per cycle): the
+    sample catches a replaced or restored collection that the point counts
+    alone cannot tell apart. None when the collection is unreadable -- the
+    check is then skipped rather than blocking the cycle.
+    """
+    try:
+        res = qdrant(f"/collections/{lex}/points/scroll", "POST",
+                     {"limit": LEX_ID_SAMPLE_SIZE, "with_payload": False})
+        points = (res.get("result") or {}).get("points", [])
+    except Exception:
+        return None
+    return [str(p["id"]) for p in points if isinstance(p, dict) and "id" in p]
+
+
+def _samples_match(stored: list | None, current: list[str]) -> bool:
+    """Identity comparison, order-insensitive (the scroll order is no
+    contract). A record without a sample (the capture failed at persist time)
+    is unverifiable and never blocks -- the counts and the gap invariant
+    still run."""
+    if stored is None:
+        return True
+    return sorted(stored) == sorted(current)
+
+
+def _verified_baseline(dense: str, lex: str) -> tuple[dict | None, str]:
+    """The baseline this process may trust for the pair, plus the reason it
+    cannot when there is none (for the reconciliation log line).
+
+    Memory first: a record cached in this process was verified when it was
+    loaded or written, and process settings do not change at runtime -- no
+    re-probe. On a miss the persisted record is loaded (a fresh read every
+    time: another replica may have persisted while this one waited on a
+    claim) and validated: vocabulary version, settings fingerprint, identity
+    sample. A record failing any check -- or a missing/corrupt file -- yields
+    None and the reason.
+    """
+    record = _lex_baselines.get((dense, lex))
+    if record is not None:
+        return record, ""
+    record = _load_lex_baseline(dense, lex)
+    if record is None:
+        return None, "first reconciliation"
+    if record["vocab"] != lexical.LEX_VOCAB_VERSION:
+        return None, (f"lexical rules changed (v{record['vocab']} -> "
+                      f"v{lexical.LEX_VOCAB_VERSION})")
+    if record["fingerprint"] != _lex_settings_fingerprint():
+        return None, "index settings changed"
+    sample = _lex_identity_sample(lex)
+    if sample is not None and not _samples_match(record["sample"], sample):
+        return None, "collection identity changed"
+    _lex_baselines[(dense, lex)] = record
+    return record, ""
+
+
+def _claim_lex_rebuild(dense: str) -> bool:
+    """Serialize one pair's rebuild across replicas (distributed mode only).
+
+    Single-worker mode: always True -- one process owns the volume and a
+    claim would only add file IO. Distributed mode: a claim file per pair
+    (key ``lex:<dense>``, the regular ``CLAIM_TTL_SEC``); False when another
+    replica holds a fresh claim -- this cycle skips the rebuild and the next
+    one confirms the holder's persisted baseline. A crashed holder's claim
+    expires via TTL and another replica takes over. Never raises (the
+    claims.py contract): a claim IO failure skips the rebuild, the safe path.
+    """
+    if not settings.DISTRIBUTED_ENABLED:
+        return True
+    return claims.try_claim(f"lex:{dense}", settings.WORKER_ID,
+                            settings.CLAIM_TTL_SEC)
+
+
+def _release_lex_claim(dense: str):
+    """Drop the rebuild claim after the rebuild (no-op in single-worker
+    mode). A missed release expires via TTL -- it never blocks a pair."""
+    if settings.DISTRIBUTED_ENABLED:
+        claims.release(f"lex:{dense}", settings.WORKER_ID)
+
+
+def _lex_rebuild_done_elsewhere(dense: str, lex: str,
+                                dense_n: int, lex_n: int) -> bool:
+    """Post-claim double-check (distributed mode): the claim holder may have
+    rebuilt and persisted while this replica queued for the claim. One fresh
+    read: a compatible record whose gap invariant holds on the current counts
+    means the rebuild is not needed after all."""
+    record = _load_lex_baseline(dense, lex)
+    if record is None:
+        return False
+    if record["vocab"] != lexical.LEX_VOCAB_VERSION:
+        return False
+    if record["fingerprint"] != _lex_settings_fingerprint():
+        return False
+    gap = dense_n - lex_n
+    return 0 <= gap <= record["dense_n"] - record["lex_n"]
+
+
+def _record_lex_baseline(dense: str, lex: str):
+    """Persist and cache the post-rebuild baseline of the pair.
+
+    The counts are re-read after the rebuild (the rebuild is a stream; the
+    collections may have moved since the decision) and the identity sample is
+    captured from the freshly rebuilt lex collection. When a count is
+    unreadable there is no meaningful record: it is skipped -- memory stays
+    empty and the next reconciliation rebuilds again (the safe path).
+    """
+    dense_n = collection_points_count(dense)
+    lex_n = collection_points_count(lex)
+    if dense_n is None or lex_n is None:
+        print("[lex] baseline not recorded (counts unreadable after rebuild)",
+              flush=True)
+        return
+    record = {
+        "dense_n": dense_n,
+        "lex_n": lex_n,
+        "vocab": lexical.LEX_VOCAB_VERSION,
+        "fingerprint": _lex_settings_fingerprint(),
+        "sample": _lex_identity_sample(lex),
+    }
+    _lex_baselines[(dense, lex)] = record
+    _save_lex_baseline(dense, lex, record)
+
+
 def _lex_reconcile_pair(dense: str, lex: str):
     """The historical reconciliation logic for ONE (dense, lex) pair.
 
@@ -512,6 +783,12 @@ def _lex_reconcile_pair(dense: str, lex: str):
     counter queries: divergence is a rare event, and the normal path writes both channels at once.
     The reference is kept per pair: with tenant isolation the invariant
     (lex subset of dense) holds for every pair separately.
+
+    The reference is persisted per pair (``lex_baselines/`` under ``REPOS_DIR``),
+    so a restart confirms it instead of falling into the "first reconciliation"
+    rebuild -- see the "persisted reconciliation baselines" block above for
+    the full validation chain (vocabulary version, settings fingerprint,
+    identity sample) and the distributed claim rule.
     """
     if not ensure_lex_collection(lex):
         return
@@ -519,18 +796,28 @@ def _lex_reconcile_pair(dense: str, lex: str):
     lex_n = collection_points_count(lex)
     if dense_n is None or lex_n is None:
         return
-    baseline = _lex_baselines.get((dense, lex))
-    if baseline is not None:
+    record, why = _verified_baseline(dense, lex)
+    if record is not None:
         gap = dense_n - lex_n
-        base = baseline[0] - baseline[1]
+        base = record["dense_n"] - record["lex_n"]
         if 0 <= gap <= base:
             return
         why = "orphans in the lexical channel" if gap < 0 else f"lag of {gap - base} points"
-    else:
-        why = "first reconciliation"
     print(f"[lex] dense={dense_n}, lex={lex_n} ({why}) — reconciling the lexical channel", flush=True)
-    lex_rebuild(dense, lex)
-    _lex_baselines[(dense, lex)] = (collection_points_count(dense), collection_points_count(lex))
+    if not _claim_lex_rebuild(dense):
+        print(f"[lex] {dense}: rebuild claim held by another worker — skipped this cycle",
+              flush=True)
+        return
+    try:
+        if settings.DISTRIBUTED_ENABLED and _lex_rebuild_done_elsewhere(dense, lex, dense_n, lex_n):
+            return
+        lex_rebuild(dense, lex)
+        # persist BEFORE the claim is released: a replica that takes over the
+        # claim only after this one let it go must find the fresh record on
+        # its double-check instead of rebuilding a second time
+        _record_lex_baseline(dense, lex)
+    finally:
+        _release_lex_claim(dense)
 
 
 def lex_reconcile():
