@@ -32,7 +32,8 @@ from rag import events
 from rag.chunking import CHUNKER_VERSION, indexable
 from rag.graph import build_graph, extract_links
 from rag.indexer import claims, history, settings
-from rag.indexer.dedup import content_fingerprint, find_original
+from rag.indexer.dedup import (content_fingerprint, find_live_original,
+                               find_original, live_fingerprints)
 from rag.indexer.graph_store import update_repo_graph
 from rag.indexer.indexing import git_blob_url, index_document, index_file, sweep_orphans
 from rag.indexer.settings import DEDUP_ENABLED, MAX_FILE_KB, RAG_REPOS, REPOS_DIR
@@ -260,7 +261,21 @@ def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
         if prev_files.get(p, {}).get("hash") != h
         or prev_files.get(p, {}).get("chunker") != CHUNKER_VERSION
     ]
-    if st.get("commit") == commit and not stale_files and not changed:
+    # dedup repair gate (RAG-7): state written before the promotion fix can
+    # carry ``duplicate_of`` records whose original is already gone (deleted in
+    # an older cycle or replaced by a new text). Such a record must NOT let
+    # this cycle exit early: the promotion pass below re-indexes (or re-binds)
+    # the copy even when no file hash changed — a restart heals the dangling
+    # reference on its own, without a manual full reindex.
+    needs_dedup_repair = False
+    if DEDUP_ENABLED and st.get("commit") == commit and not stale_files and not changed:
+        dups_before = {p: rec for p, rec in prev_files.items()
+                       if isinstance(rec, dict) and rec.get("duplicate_of")}
+        if dups_before:
+            live_before = live_fingerprints(state)
+            needs_dedup_repair = any(rec.get("csum") not in live_before
+                                     for rec in dups_before.values())
+    if st.get("commit") == commit and not stale_files and not changed and not needs_dedup_repair:
         # a check without changes is a success: it updates last_success_at (TB-55)
         mark_result(state, slug, "ok")
         save_state(state)
@@ -379,6 +394,76 @@ def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
         # links; an empty list replaces the old ones in the same-commit merge
         indexed_links[p] = set()
 
+    # dedup promotion (RAG-7): a duplicate whose original is gone (deleted from
+    # the tree above) or was replaced (its reindex above recorded a different
+    # fingerprint) must not stay unindexed forever. Re-check every duplicate
+    # record against the post-cycle state and either re-bind it to a live
+    # original — a copy promoted moments ago in this same pass, the
+    # deterministic rule being the sorted path order — or PROMOTE it: index the
+    # file under its own metadata (hash, chunker, chunks, ids, csum, no
+    # duplicate_of).
+    # ORDER IS CRITICAL: chunk ids are content-addressed, so the original's
+    # points left the index BEFORE this pass (stale cleanup above / dropped ids
+    # in the main loop) — the reverse order would erase the fresh points of the
+    # promoted copy with the delete of the identical ids.
+    promoted = 0
+    if DEDUP_ENABLED:
+        dups = {p: rec for p, rec in st["files"].items()
+                if isinstance(rec, dict) and rec.get("duplicate_of")}
+        if dups:
+            # snapshot AFTER the stale cleanup: a duplicate whose csum is
+            # absent from it has no live original anywhere in the state
+            live = live_fingerprints(state)
+            candidates = sorted(p for p, rec in dups.items()
+                                if rec.get("csum") not in live)
+            for p in candidates:
+                rec = st["files"][p]
+                live_ref = find_live_original(state, slug, p, rec.get("csum"))
+                if live_ref:
+                    # another copy was promoted earlier in this pass: re-bind
+                    # to it instead of writing the shared ids again
+                    rec["duplicate_of"] = live_ref
+                    _journal_duplicate("git", p, live_ref)
+                    print(f"[{slug}] {p}: duplicate re-bound to {live_ref}", flush=True)
+                    continue
+                try:
+                    new_ids = index_file(plan, slug, commit, p, repo_dir,
+                                         branch=branch, commit_ts=commit_ts)
+                except Exception as e:
+                    # deferred promotion: the record keeps its dangling
+                    # reference and the next cycle retries it (the original's
+                    # points are already gone — there is nothing to roll back)
+                    cycle_failures += 1
+                    failed = st.setdefault("failed", {})
+                    frec = failed.setdefault(p, {"count": 0})
+                    frec["count"] += 1
+                    frec["last_error"] = str(e)[:300]
+                    print(f"[{slug}] {p}: promotion failure #{frec['count']}: {e}", flush=True)
+                    save_state(state)
+                    continue
+                # the copy is indexed under its OWN metadata; the file is
+                # unchanged this cycle, so the recorded fingerprint still
+                # describes the bytes index_file just read
+                new_rec = {
+                    "hash": tracked[p],
+                    "chunker": CHUNKER_VERSION,
+                    "chunks": len(new_ids),
+                    "ids": new_ids,
+                }
+                if rec.get("csum"):
+                    new_rec["csum"] = rec["csum"]
+                st["files"][p] = new_rec
+                st.get("failed", {}).pop(p, None)
+                promoted += 1
+                updated_count += 1
+                _journal_upsert("updated", "git", p, len(new_ids),
+                                title=p, url=git_blob_url(slug, commit, p))
+                # link graph (plan item 41): the file is indexed now — its
+                # links join the graph when this cycle had extracted them
+                if p in file_links:
+                    indexed_links[p] = file_links[p]
+                print(f"[{slug}] {p}: promoted duplicate — indexed as original", flush=True)
+
     expected = {i for f in st["files"].values() for i in f.get("ids", [])}
     sweep_orphans(slug, expected, plan=plan)
 
@@ -394,9 +479,10 @@ def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
     # either: "partial" updates the attempt only, never last_success_at (TB-55)
     mark_result(state, slug, "partial" if cycle_failures else "ok",
                 f"{cycle_failures} file(s) failed in this cycle" if cycle_failures else None)
-    _journal_progress(slug, len(changed) + len(stale_files), added_count, updated_count,
+    _journal_progress(slug, len(changed) + len(stale_files) + promoted,
+                      added_count, updated_count,
                       len(tracked) - len(changed), cycle_failures,
-                      len(changed) + len(stale_files),
+                      len(changed) + len(stale_files) + promoted,
                       duration_ms=int((time.monotonic() - started) * 1000))
     # link graph (plan item 41): persist the cycle's links before the state is
     # committed, so the graph and state.json never diverge on a restart
@@ -519,6 +605,104 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
         for p in [p for p in prev_files if p not in seen]:
             _delete_ids_routed(prev_files[p].get("ids", []), src.name, src.slug)
             st["files"].pop(p, None)
+
+        # dedup promotion (RAG-7): a duplicate whose original vanished (cleaned
+        # up above) or was replaced earlier must not stay unindexed forever.
+        # Re-check every duplicate record against the post-cycle state and
+        # either re-bind it to a live original (a copy promoted moments ago in
+        # this same pass — the deterministic rule is the sorted doc-id order)
+        # or PROMOTE it: index the document under its own metadata (hash,
+        # chunker, chunks, ids, csum, no duplicate_of).
+        # ORDER IS CRITICAL: chunk ids are content-addressed, so the original's
+        # points left the index in the vanished cleanup above BEFORE the
+        # promoted copy writes the identical ids — the reverse order would
+        # erase the fresh points.
+        promoted = 0
+        if DEDUP_ENABLED:
+            dups = {p: rec for p, rec in st["files"].items()
+                    if isinstance(rec, dict) and rec.get("duplicate_of")}
+            if dups:
+                # snapshot AFTER the vanished cleanup: a duplicate whose csum
+                # is absent from it has no live original anywhere in the state
+                live = live_fingerprints(state)
+                candidates = sorted(p for p, rec in dups.items()
+                                    if rec.get("csum") not in live)
+                if candidates:
+                    # the unchanged-skip never captured a duplicate's Doc
+                    # object; the texts for re-indexing come from a SECOND walk
+                    # of the stream, keeping only the candidate documents
+                    # (memory stays bounded by the duplicate count, not the
+                    # stream size)
+                    docs_by_id: dict = {}
+                    needed = set(candidates)
+                    try:
+                        for doc in src.documents():
+                            if doc.id in needed:
+                                docs_by_id[doc.id] = doc
+                                needed.discard(doc.id)
+                                if not needed:
+                                    break
+                    except Exception as e:
+                        # a failed re-walk defers the promotions to the next
+                        # cycle: the dangling records stay untouched
+                        _journal_error("documents_rewalk", e, source=key)
+                        print(f"[{key}] promotion re-walk failed: {e} — "
+                              "promotion retried next cycle", flush=True)
+                    for p in candidates:
+                        rec = st["files"][p]
+                        live_ref = find_live_original(state, key, p, rec.get("csum"))
+                        if live_ref:
+                            # another copy was promoted earlier in this pass:
+                            # re-bind to it instead of writing the shared ids
+                            # again
+                            rec["duplicate_of"] = live_ref
+                            _journal_duplicate(src.name, p, live_ref)
+                            print(f"[{key}] {p}: duplicate re-bound to {live_ref}", flush=True)
+                            continue
+                        doc = docs_by_id.get(p)
+                        if doc is None:
+                            # the document was not re-walked (stream failure,
+                            # or it vanished between the two walks): the record
+                            # keeps its dangling reference, the next cycle
+                            # retries the promotion
+                            cycle_failures += 1
+                            failed = st.setdefault("failed", {})
+                            frec = failed.setdefault(p, {"count": 0})
+                            frec["count"] += 1
+                            frec["last_error"] = "promotion deferred: document not re-walked"
+                            print(f"[{key}] {p}: promotion deferred (document not re-walked)", flush=True)
+                            continue
+                        try:
+                            new_ids = index_document(plan, src, doc)
+                        except Exception as e:
+                            # deferred promotion: the record keeps its dangling
+                            # reference, the next cycle retries it
+                            cycle_failures += 1
+                            failed = st.setdefault("failed", {})
+                            frec = failed.setdefault(p, {"count": 0})
+                            frec["count"] += 1
+                            frec["last_error"] = str(e)[:300]
+                            print(f"[{key}] {p}: promotion failure #{frec['count']}: {e}", flush=True)
+                            save_state(state)
+                            continue
+                        # the record describes the bytes actually indexed: the
+                        # re-walked document is the freshest text we have
+                        st["files"][p] = {
+                            "hash": hashlib.sha256(doc.text.encode("utf-8", errors="ignore")).hexdigest(),
+                            "chunker": CHUNKER_VERSION,
+                            "chunks": len(new_ids),
+                            "ids": new_ids,
+                            "csum": content_fingerprint(doc.text),
+                        }
+                        st.get("failed", {}).pop(p, None)
+                        promoted += 1
+                        updated_count += 1
+                        _journal_upsert("updated", src.name, p, len(new_ids),
+                                        title=doc.title, url=doc.url)
+                        print(f"[{key}] {p}: promoted duplicate — indexed as original", flush=True)
+        if promoted:
+            print(f"[{key}] {promoted} duplicate(s) promoted to originals", flush=True)
+
         expected = {i for f in st["files"].values() for i in f.get("ids", [])}
         sweep_orphans(src.slug, expected, src.name, plan=plan)
 

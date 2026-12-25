@@ -21,7 +21,14 @@ Contract notes:
 - a file whose content changed (different sha256) is NOT a duplicate by this
   rule — only identical normalized text is;
 - the fingerprint is computed from the original (pre-scrub) text, the same
-  contract as the state hash: scrubber changes never require a re-grind.
+  contract as the state hash: scrubber changes never require a re-grind;
+- a duplicate is only trusted while its original still HOLDS the content
+  (RAG-7): when the original is deleted or its text changed, the copy is
+  PROMOTED in the same successful cycle — re-indexed under its own metadata
+  (no ``duplicate_of``) or re-bound to another surviving copy. The validity
+  checks the sync loops use are ``live_fingerprints`` and
+  ``find_live_original`` below: a record that holds no point ids is never an
+  original, so promotion cannot chain through duplicates or create cycles.
 """
 import hashlib
 import re
@@ -54,5 +61,50 @@ def find_original(state: dict, key: str, path: str, fingerprint: str) -> str | N
             if not isinstance(rec, dict):
                 continue
             if rec.get("csum") == fingerprint and (skey, pkey) != (key, path):
+                return f"{skey}/{pkey}"
+    return None
+
+
+def live_fingerprints(state: dict) -> set[str]:
+    """Fingerprints (``csum``) of every state record that still holds points.
+
+    One pass over the whole state; the set answers "does a live original exist
+    for this fingerprint?" in O(1) per record. A record contributes its csum
+    only while it holds at least one point id: a duplicate (``ids == []``) is
+    never an original — that is the RAG-7 validity rule (a ``duplicate_of``
+    record whose original is gone or replaced must be promoted, not trusted).
+    """
+    live: set[str] = set()
+    for st in state.values():
+        if not isinstance(st, dict):
+            continue
+        for rec in (st.get("files") or {}).values():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("ids") and rec.get("csum"):
+                live.add(rec["csum"])
+    return live
+
+
+def find_live_original(state: dict, key: str, path: str, fingerprint: str) -> str | None:
+    """Like ``find_original``, but only records that still hold points count.
+
+    Returns the ``"<key>/<path>"`` reference of a LIVE original — a record with
+    the same ``csum`` AND at least one point id — or None. Records that are
+    duplicates themselves (``ids == []``) never count as originals, so a
+    promotion can neither re-bind through them nor create a chain or a cycle.
+    Called only for records already known to be promotion candidates (few),
+    where the O(files) scan is acceptable.
+    """
+    if not fingerprint:
+        return None
+    for skey, st in state.items():
+        if not isinstance(st, dict):
+            continue
+        for pkey, rec in (st.get("files") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            if (rec.get("csum") == fingerprint and rec.get("ids")
+                    and (skey, pkey) != (key, path)):
                 return f"{skey}/{pkey}"
     return None
