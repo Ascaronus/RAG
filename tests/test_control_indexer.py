@@ -422,10 +422,14 @@ class FakeQdrant:
     bodies the production code sends. No network anywhere.
     """
 
-    def __init__(self, aliases=(), collections=()):
+    def __init__(self, aliases=(), collections=(), vectors=None,
+                 collection_vectors=None):
         self.calls: list[tuple[str, str, dict | None]] = []
         self.aliases = [dict(a) for a in aliases]
         self.collections = list(collections)
+        self.vectors = (vectors if vectors is not None
+                        else {"size": 4, "distance": "Cosine"})
+        self.collection_vectors = collection_vectors or {}
 
     def request(self, path, method="GET", body=None):
         self.calls.append((method, path, body))
@@ -452,8 +456,9 @@ class FakeQdrant:
             if "/" not in name:
                 if method == "GET":
                     if name in self.collections:
+                        vectors = self.collection_vectors.get(name, self.vectors)
                         return {"result": {"config": {"params": {
-                            "vectors": {"size": 4, "distance": "Cosine"}}}}}
+                            "vectors": vectors}}}}
                     raise QdrantError("GET", path, 404,
                                       f"Collection {name} does not exist!")
                 if method == "PUT":
@@ -713,6 +718,42 @@ def test_trigger_bg_rollback_switches_aliases_and_restores_state(bg_env):
     # the backup itself is kept (the next cycle overwrites it)
     assert bg_env.prev_file.exists()
     # no sync ran for the rollback command
+    assert bg_env.calls["repo"] == [] and bg_env.calls["external"] == 0
+    assert control.read_trigger() is None
+
+
+def test_trigger_bg_rollback_dim_mismatch_acks_error_without_restore(bg_env):
+    """A stale previous target refuses the switch and keeps both states."""
+    from rag.bluegreen import BgState
+
+    _write_bg_state(bg_env.bg_path, version=2, phase="idle",
+                    active={"code": "code__v2"},
+                    previous={"code": "code__v1"},
+                    versions=["code__v1", "code__v2"])
+    original_bg = bg_env.bg_path.read_text()
+    bg_env.prev_file.write_text(json.dumps({"old": True}))
+    bg_env.state_file.write_text(json.dumps({"new": True}))
+    bg_env.client.aliases = [{"alias_name": "code",
+                              "collection_name": "code__v2"}]
+    bg_env.client.collections = ["code__v1", "code__v2"]
+    bg_env.client.collection_vectors["code__v1"] = {
+        "size": 8, "distance": "Cosine"}
+    control.issue_trigger(scope="all", action="bg_rollback", requested_by="admin")
+
+    state = {"new": True}
+    assert sync._consume_trigger(_bg_plan(dim=4), state) is True
+    ack = control.read_ack()
+    assert ack["result"] == "error"
+    assert "vector size 8" in ack["message"]
+    assert "full rebuild" in ack["message"] and "full: true" in ack["message"]
+    assert bg_env.client.alias_batches() == []
+    assert bg_env.state_file.read_text() == json.dumps({"new": True})
+    assert state == {"new": True}
+    assert json.loads(bg_env.prev_file.read_text()) == {"old": True}
+    assert bg_env.bg_path.read_text() == original_bg
+    st = BgState.load(bg_env.bg_path)
+    assert st.active == {"code": "code__v2"}
+    assert st.previous == {"code": "code__v1"}
     assert bg_env.calls["repo"] == [] and bg_env.calls["external"] == 0
     assert control.read_trigger() is None
 

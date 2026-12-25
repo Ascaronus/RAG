@@ -988,19 +988,21 @@ def _bg_restore_state(state: dict):
     state.update(data)
 
 
-def _bg_rollback(trigger, state: dict):
+def _bg_rollback(trigger, state: dict, plan: "ModelPlan"):
     """Process a ``bg_rollback`` trigger: aliases back + state restored.
 
     Requirements (all checked before anything is touched): a blue-green
     state file, a recorded ``previous`` mapping and the ``state.prev.json``
-    backup the last build cycle made. The switch is ``BlueGreen.rollback``
-    (one atomic batch back to the previous committed versions); the indexer
-    state is restored from the backup (file + live dict). Sync is NOT run --
-    the command is complete after the rollback. Anything missing is an ack
-    error "no rollback available" plus a warning in the log.
+    backup the last build cycle made. The current model plan is also passed
+    to ``BlueGreen.rollback`` so every previous target's vector size is
+    verified before the atomic alias switch. The indexer state is restored
+    from the backup (file + live dict) only after that switch succeeds. Sync
+    is NOT run -- the command is complete after the rollback. Anything missing
+    or any plan/dimension refusal is an ack error plus a warning in the log;
+    a refused rollback never restores ``state.prev.json``.
     """
     from rag import bluegreen, config, control
-    from rag.bluegreen import BgState
+    from rag.bluegreen import BgState, BlueGreenError
     from rag.indexer import store
 
     bg = bluegreen.BlueGreen(store.CLIENT, bluegreen.default_path(),
@@ -1018,7 +1020,12 @@ def _bg_rollback(trigger, state: dict):
         print(f"[bluegreen] warning: rollback refused ({reason})", flush=True)
         control.write_ack(trigger, "error", f"no rollback available ({reason})")
         return
-    info = bg.rollback()
+    try:
+        info = bg.rollback(plan.entries)
+    except BlueGreenError as e:
+        print(f"[bluegreen] warning: rollback refused ({e})", flush=True)
+        control.write_ack(trigger, "error", str(e))
+        return
     _bg_restore_state(state)
     print(f"[bluegreen] rollback done: active={info['active']} "
           f"previous={info['previous']}", flush=True)
@@ -1090,7 +1097,7 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
         if action == "bg_rollback":
             # a rollback is a complete command on its own: the aliases switch
             # back and the state is restored, no sync runs for it
-            _bg_rollback(trigger, state)
+            _bg_rollback(trigger, state, plan)
             return True
         if scope == "source" and source:
             if ":" in source:
