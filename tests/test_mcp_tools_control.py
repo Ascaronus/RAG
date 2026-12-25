@@ -124,6 +124,49 @@ def test_calling_a_disabled_tool_is_an_error(control_dir, monkeypatch):
     assert "tool disabled by control configuration" in _result_text(result)
 
 
+def test_disabled_call_does_not_reach_backend(control_dir, monkeypatch):
+    write_tools, _ = control_dir
+    calls = []
+
+    def fake_api(path, payload):
+        calls.append((path, payload))
+        return {"results": []}
+
+    monkeypatch.setattr(server, "_api", fake_api)
+    write_tools(["list_repos"])
+    result = _call_tool("search_code", {"query": "q"})
+    assert result.isError is True
+    assert calls == []
+
+
+def test_reenabled_tool_is_listed_once_and_works(control_dir, monkeypatch):
+    write_tools, _ = control_dir
+    calls = []
+
+    def fake_api(path, payload):
+        calls.append((path, payload))
+        return {"results": []}
+
+    monkeypatch.setattr(server, "_api", fake_api)
+    write_tools(["list_repos"])
+    assert _list_tool_names() == ["list_repos"]
+
+    write_tools(["search_code", "list_repos"])
+    names = _list_tool_names()
+    assert names.count("search_code") == 1
+    assert len(names) == len(set(names))
+    result = _call_tool("search_code", {"query": "q"})
+    assert result.isError is False
+    assert len(calls) == 1
+
+
+def test_direct_python_call_ignores_panel_filter(control_dir, monkeypatch):
+    write_tools, _ = control_dir
+    monkeypatch.setattr(server, "_api", lambda path, payload: {"results": []})
+    write_tools(["list_repos"])
+    assert "Nothing found" in server.search_code(query="q")
+
+
 def test_enabled_tool_still_works(control_dir, monkeypatch):
     write_tools, _ = control_dir
     monkeypatch.setattr(server, "_api", lambda path, payload: {"results": []})
@@ -143,6 +186,24 @@ def test_control_file_restricts_the_env_baseline(control_dir, reload_server):
     result = _call_tool("search", {"query": "q"})
     assert result.isError is True
     assert "tool disabled by control configuration" in _result_text(result)
+
+
+def test_control_file_cannot_expand_the_env_baseline(
+        control_dir, reload_server, monkeypatch):
+    reload_server({"RAG_MCP_TOOLS": "list_repos, search"})
+    write_tools, _ = control_dir
+    write_tools(["search_code", "list_repos"])
+    calls = []
+
+    def fake_api(path, payload):
+        calls.append((path, payload))
+        return {"results": []}
+
+    monkeypatch.setattr(server, "_api", fake_api)
+    result = _call_tool("search_code", {"query": "q"})
+    assert result.isError is True
+    assert "tool disabled by control configuration" in _result_text(result)
+    assert calls == []
 
 
 def test_no_file_uses_the_env_baseline(reload_server):

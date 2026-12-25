@@ -11,9 +11,11 @@ resource reads (rag://status, rag://sources, error propagation) and prompt
 rendering. API error handling (HTTPError / URLError to RuntimeError) included.
 The network is never touched.
 """
+import ast
 import asyncio
 import importlib
 import io
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -127,6 +129,22 @@ ALL_TOOL_NAMES = {
     "search_code", "list_repos", "search", "search_issues", "search_test_cases",
     "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
     "get_index_status", "get_source_status", "get_document", "get_related",
+}
+
+TOOL_TITLES = {
+    "search_code": "Search indexed sources",
+    "list_repos": "List indexed repositories",
+    "search": "Search indexed sources",
+    "search_issues": "Search issues and defects",
+    "search_test_cases": "Search test cases",
+    "search_documents": "Search documents and pages",
+    "search_logs": "Search logs",
+    "list_sources": "List indexed sources",
+    "list_knowledge_bases": "List knowledge bases",
+    "get_index_status": "Get index status",
+    "get_source_status": "Get source status",
+    "get_document": "Get full document",
+    "get_related": "Get related documents",
 }
 
 # The five search tools added by the universal-interface increment.
@@ -246,12 +264,96 @@ def _prompt_text(result):
 
 # ---------------- a) registration and annotations ------------------------------
 
+def _is_mcp_tool_call(node):
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "tool"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "mcp"
+    )
+
+
+def _assert_direct_tool_annotations(function_node, expected_title):
+    """Validate one direct decorator and literal ToolAnnotations fields."""
+    assert len(function_node.decorator_list) == 1
+    decorator = function_node.decorator_list[0]
+    assert _is_mcp_tool_call(decorator)
+    assert not decorator.args
+    assert len(decorator.keywords) == 1
+    annotation_keyword = decorator.keywords[0]
+    assert annotation_keyword.arg == "annotations"
+
+    annotations = annotation_keyword.value
+    assert isinstance(annotations, ast.Call)
+    assert isinstance(annotations.func, ast.Name)
+    assert annotations.func.id == "ToolAnnotations"
+    assert not annotations.args
+    fields = {}
+    for keyword in annotations.keywords:
+        assert keyword.arg is not None and keyword.arg not in fields
+        fields[keyword.arg] = keyword.value
+    assert set(fields) == {
+        "title", "readOnlyHint", "destructiveHint", "idempotentHint",
+        "openWorldHint",
+    }
+
+    title = fields["title"]
+    assert isinstance(title, ast.Constant)
+    assert isinstance(title.value, str) and title.value == expected_title
+    expected_hints = {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+    for field, expected in expected_hints.items():
+        value = fields[field]
+        assert isinstance(value, ast.Constant)
+        # bool is exact: 0, 1, "false", and SDK defaults are not accepted.
+        assert type(value.value) is bool and value.value is expected
+
+
+def test_all_tools_have_direct_literal_annotation_decorators():
+    source = Path(__file__).resolve().parents[1] / "rag" / "mcp" / "server.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert set(TOOL_TITLES) == ALL_TOOL_NAMES
+    decorator_calls = []
+    for name, title in TOOL_TITLES.items():
+        function_node = functions[name]
+        _assert_direct_tool_annotations(function_node, title)
+        decorator_calls.extend(function_node.decorator_list)
+
+    # No second decorator or out-of-decorator mcp.tool registration is allowed.
+    assert len(decorator_calls) == len(ALL_TOOL_NAMES)
+    for node in ast.walk(tree):
+        if _is_mcp_tool_call(node):
+            assert any(node is decorator for decorator in decorator_calls)
+
+
 def test_tools_list_default_has_every_tool(reload_server):
     # RAG_MCP_TOOLS is read at import: reload under a clean env so the
     # default assertion never depends on the host environment.
     reload_server()
     names = {tool.name for tool in _list_tools().tools}
     assert names == ALL_TOOL_NAMES
+
+
+def test_reload_replaces_baseline_without_duplicate_tools(reload_server):
+    reload_server({"RAG_MCP_TOOLS": "list_repos, search"})
+    assert set(server._tool_manager._tools) == {"list_repos", "search"}
+
+    reload_server()
+    tools = _list_tools().tools
+    names = [tool.name for tool in tools]
+    assert len(names) == len(ALL_TOOL_NAMES)
+    assert len(set(names)) == len(names)
+    assert set(names) == ALL_TOOL_NAMES
+    assert set(server._tool_manager._tools) == ALL_TOOL_NAMES
 
 
 @pytest.mark.parametrize("tool_name", ["search_code", "list_repos"])
