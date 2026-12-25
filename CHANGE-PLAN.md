@@ -3516,3 +3516,57 @@ tenant/default поиск, отказ и успех отката, ошибки �
 
 **Бамп версии** 0.8.3a22 -> 0.8.3a23 (VERSION, `rag.__version__`,
 appVersion чарта).
+
+## Реализация: универсальный REST API-коннектор (25 дек 2026)
+
+**Новый источник `rest-api`** (`rag/indexer/sources/rest_api.py`):
+декларативная JSON-конфигурация (`RAG_REST_SOURCES`) для подключения
+произвольных REST API как источников данных без кода под поставщика.
+Несколько независимых экземпляров в одном конфиге: у каждого свой ключ
+состояния `rest-api:<id>`, политика запросов, auth, карта полей,
+пагинация, интервал (`interval_sec` + хук `is_due()`) и KB-маршрутизация
+через `RAG_KB_MAP`. Auth: none/bearer/api_key_header/api_key_query/basic
+(только https); секреты только через имена переменных окружения (работают
+Docker-secrets `<BASE>_FILE`), в логах и ошибках — только имя переменной.
+Маппинг: JSON Pointer (RFC 6901) к массиву записей + декларативная карта
+полей, provenance-метаданные (`rest_api_source`, `rest_api_endpoint`,
+`fetched_at`, `upstream_hash`), рекурсивная очистка meta от секретов.
+Пагинация: none/page/offset/cursor/link (+ заголовок `Link`), лимиты
+страниц/записей, детект петель; условные запросы ETag/If-None-Match и
+Last-Modified с кэшем документов в repos-dir; незавершённый обход (любая
+ошибка, лимит или цикл) блокирует prune/sweep — ранее проиндексированные
+записи не теряются (паттерн web_pages); повторная индексация только
+изменённых (штатный sha256-контракт). CLI безопасного теста подключения:
+`python -m rag.indexer.sources.rest_api --config PATH [--instance ID]
+[--sample N]` — первая страница, маскированный отчёт, exit 0/1.
+
+**Общий HTTP-клиент** (`rag/http_client.py`, stdlib-only, верхний пакет
+`rag`): SSRF-валидация (DNS резолвится один раз, все IP проверяются,
+metadata-адреса облаков заблокированы всегда, приватные диапазоны — только
+через явный allowlist на подключение), DNS-пиннинг против rebinding
+(соединение на проверенный IP, Host/SNI/сертификат по имени хоста), TLS с
+проверкой и доверенным CA, ретраи с backoff/jitter и Retry-After, общий
+дедлайн вызова, кап размера тела, rate limit, ручные редиректы с
+повторной валидацией каждого hop и снятием учётных данных при смене
+origin, маскирование известных секретов в сообщениях, метрики запросов.
+Политика — на подключение: `defaults.policy` сливается с `policy`
+экземпляра. Цикл синхронизации (`sync.py`) научен мульти-экземплярным
+фабрикам (`_as_sources`: `Source | None | list[Source]`) и хуку
+`is_due()`; пропущенный по расписанию экземпляр сохраняет состояние.
+
+**Тесты и документация**: `tests/test_http_client.py` (52 теста: попытки
+при 429/503, Retry-After, дедлайн, редиректы и изоляция учёток, SSRF/
+DNS-пиннинг/metadata-блок, лимиты, маскирование, метрики),
+`tests/test_rest_api.py` (57: gate, валидация, все пагинации, маппинг и
+provenance, ошибки не удаляют данные, ETag/304, интервалы, секреты, CLI),
+`tests/test_sync_multi.py` (7: мульти-экземплярный цикл, расписание,
+очистка удалённого). Примеры `examples/rest-api/`: mock-сервер на stdlib
+(4 эндпоинта, все пагинации, 2 способа auth) и готовая конфигурация.
+Обновлены README EN/RU, docs/SOURCES.md, CONNECTORS.md, CONFIGURATION.md
+(полная схема JSON-конфига + справочник HttpPolicy), AGENTS.md,
+TESTING.md, API.md, FAQ.md, MCP.md, QUICKSTART.md, TROUBLESHOOTING.md,
+ARCHITECTURE.md, DEVELOPMENT.md, `.env.example`. Обязательные зависимости
+не добавлены; без `RAG_REST_SOURCES` поведение стека не меняется.
+
+**Бамп версии** 0.8.3a23 -> 0.8.3a24 (VERSION, `rag.__version__`,
+appVersion чарта).
