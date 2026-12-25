@@ -25,7 +25,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 
 ### Что покрывают тесты
 
-В `tests/` — **67 файлов** `test_*.py` (+ `conftest.py` с фикстурами: dummy
+В `tests/` — **122 файла** `test_*.py` (+ `conftest.py` с фикстурами: dummy
 `RAG_API_KEYS`, `RAG_WEB_SESSION_SECRET`, пользователи панели для тестов
 входа). Тесты покрывают чистую логику без живого Qdrant и модели
 эмбеддингов. Группы файлов:
@@ -48,6 +48,7 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 | свежесть индекса | `test_freshness_api.py` (секция `sources` в `/status`), `test_freshness_state.py` (семантика attempt vs success в state) |
 | веб-панель | `test_web.py` (auth, роли, маскирование журнала, control, прокси), `test_web_overview.py` (`/overview`), `test_web_connection.py` (`/connection`: агрегация, маскирование ключей), `test_web_resources.py` (GET/POST `/resources` и re-apply при старте) |
 | источники данных | `test_sources_ext.py` (gitlab, jira, confluence, logs), `test_sources_youtrack.py` (гейты и пагинация YouTrack), `test_github.py` (issues/PR, пагинация, error-маппинг), `test_local_files.py` (локальные файлы, ветвление экстракторов), `test_notion.py` (страницы Notion, обход блоков, 429-retry), `test_s3.py` (бакеты, пагинация листинга, ветвление экстракторов), `test_slack.py` (каналы, группировка по дням, ratelimit-retry), `test_gdrive.py` (папки, экспорт Google-native, ветвление экстракторов) |
+| универсальный REST-коннектор | `test_rest_api.py` (гейт и валидация конфигурации, все способы авторизации и пагинации, маппинг полей, условные запросы и 304-кэш, модель отказов и CLI-тест подключения — локальный stub-сервер на 127.0.0.1, полностью офлайн), `test_http_client.py` (SSRF-валидация: приватные диапазоны, metadata-адреса облаков, allowlist, DNS-пиннинг; ретраи и `Retry-After`, редиректы с повторной валидацией, общий дедлайн, кап тела ответа, маскирование секретов — точное число реальных попыток против локального сервера), `test_sync_multi.py` (мульти-экземплярная фабрика: список источников, хук `is_due()`, сохранение состояния пропущенных экземпляров) |
 | распределённая индексация | `test_distributed.py` (протокол клеймов) |
 | изоляция по арендаторам | `test_tenant.py` (имена коллекций tenant_*, fan-out по principal'ам, гейт ключей на старте), `test_tenant_api.py` (слияние fan-out на границе API: дедуп по id, глобальные ранги), `test_tenant_indexer.py` (маршрутизация write path, удалений и sweep по kb) |
 | квоты и лимиты | `test_quotas.py` (RPM-бакет на principal, токенов в сутки, кап точек; 429 + Retry-After) |
@@ -69,6 +70,13 @@ python -m pytest tests/        # или просто pytest: testpaths = ["tests
 `prompts/list` для stdio и Streamable HTTP: `tools/list` совпадает с env
 baseline, а `resources/list` и `prompts/list` остаются полными и не
 фильтруются.
+
+Живая проверка универсального REST-коннектора — mock-сервер
+`examples/rest-api/mock_server.py` (четыре эндпоинта, все способы пагинации,
+демо-авторизация) и безопасный тест подключения
+`python -m rag.indexer.sources.rest_api --config <путь>` (только первая
+страница, маскированный отчёт, exit-код 0/1). Подробности —
+[`examples/rest-api/README.md`](../examples/rest-api/README.md).
 
 Точное число тестовых функций здесь не фиксируется: оно меняется вместе с
 кодом и снимается прогоном `pytest`. Историческая справка: архивный

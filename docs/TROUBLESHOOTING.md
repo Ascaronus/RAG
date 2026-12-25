@@ -158,6 +158,7 @@
   | Confluence | `CONFLUENCE_URL`, `CONFLUENCE_TOKEN` и scope: `CONFLUENCE_CQL` или `CONFLUENCE_SPACES` |
   | логи | непустой `RAG_LOG_PATHS` (маски через запятую) |
   | веб-страницы | непустой `RAG_WEB_URLS` (белый список URL) |
+  | REST API | непустой `RAG_REST_SOURCES` (путь к JSON-конфигурации) |
 
 - Решение:
   1. Проверьте набор переменных по таблице; для YouTrack особенно часто

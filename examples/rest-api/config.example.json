@@ -1,0 +1,168 @@
+{
+  "version": 1,
+  "defaults": {
+    "policy": {
+      "connect_timeout_sec": 10,
+      "read_timeout_sec": 30,
+      "max_attempts": 3,
+      "retry_backoff_sec": [1.0, 3.0],
+      "max_body_bytes": 8388608
+    },
+    "headers": {
+      "Accept": "application/json"
+    },
+    "interval_sec": 0,
+    "max_records": 5000,
+    "max_pages": 50,
+    "kind": "api-record"
+  },
+  "sources": [
+    {
+      "id": "mock-local",
+      "title": "Local mock API (examples/rest-api/mock_server.py)",
+      "enabled": true,
+      "base_url": "http://127.0.0.1:8099",
+      "policy": {
+        "allow_http": true,
+        "allowed_hosts": ["127.0.0.1"]
+      },
+      "endpoints": [
+        {
+          "id": "items",
+          "path": "/api/items",
+          "method": "GET",
+          "auth": {
+            "type": "bearer",
+            "token_env": "MOCK_API_BEARER_TOKEN"
+          },
+          "records_path": "/items",
+          "pagination": {
+            "type": "page",
+            "page_param": "page",
+            "page_start": 1,
+            "size_param": "limit",
+            "size": 10
+          },
+          "mapping": {
+            "id": "/id",
+            "title": "/title",
+            "text": ["/body", "/summary"],
+            "url": "/url",
+            "updated_at": "/updated_at",
+            "kind": "/type",
+            "meta": {
+              "license": "/license",
+              "tags": "/tags"
+            }
+          }
+        },
+        {
+          "id": "search",
+          "path": "/api/search",
+          "method": "POST",
+          "body": {
+            "query": "rag",
+            "filters": {}
+          },
+          "auth": {
+            "type": "api_key_header",
+            "key_header": "X-API-Key",
+            "key_env": "MOCK_API_KEY_VALUE"
+          },
+          "records_path": "/results",
+          "pagination": {
+            "type": "offset",
+            "offset_param": "offset",
+            "limit_param": "limit",
+            "size": 10
+          },
+          "mapping": {
+            "id": "/id",
+            "title": "/title",
+            "text": ["/body"],
+            "url": "/url"
+          }
+        },
+        {
+          "id": "events",
+          "path": "/api/events",
+          "method": "GET",
+          "records_path": "/data",
+          "pagination": {
+            "type": "cursor",
+            "cursor_param": "cursor",
+            "cursor_path": "/nextCursor",
+            "size_param": "limit",
+            "size": 10
+          },
+          "mapping": {
+            "id": "/id",
+            "title": "/title",
+            "text": ["/body"],
+            "url": "/url"
+          },
+          "conditional": true
+        },
+        {
+          "id": "pages",
+          "path": "/api/pages",
+          "method": "GET",
+          "records_path": "/records",
+          "pagination": {
+            "type": "link",
+            "next_link_path": "/next_link",
+            "next_link_header": "Link",
+            "size_param": "limit",
+            "size": 10
+          },
+          "mapping": {
+            "id": "/id",
+            "title": "/title",
+            "text": ["/body"],
+            "url": "/url"
+          }
+        }
+      ]
+    },
+    {
+      "id": "public-api-demo",
+      "title": "Public API placeholder (disabled): copy, adjust, enable",
+      "enabled": false,
+      "base_url": "https://api.example.org",
+      "policy": {
+        "allowed_hosts": ["api.example.org"]
+      },
+      "auth": {
+        "type": "bearer",
+        "token_env": "PUBLIC_API_TOKEN"
+      },
+      "interval_sec": 3600,
+      "endpoints": [
+        {
+          "id": "records",
+          "path": "/v1/records",
+          "method": "GET",
+          "query": {
+            "per_page": 100
+          },
+          "records_path": "/data",
+          "pagination": {
+            "type": "page",
+            "page_param": "page",
+            "size_param": "per_page",
+            "size": 100
+          },
+          "mapping": {
+            "id": "/id",
+            "title": "/name",
+            "text": ["/description"],
+            "url": "/link",
+            "meta": {
+              "license": "/license"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

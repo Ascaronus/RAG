@@ -58,6 +58,7 @@ These are example queries, not preloaded content or generated answers. The resul
 | **Files and storage** | Local files, Obsidian, S3 / MinIO, Nextcloud, SharePoint, Google Drive — text/code files, PDF and Office documents |
 | **Messaging** | Slack, Microsoft Teams, Discord, Telegram, Mattermost — channel and chat messages (one document per channel- or chat-day; Mattermost — one document per message) |
 | **Web** | Web pages from an allowlist and RSS / Atom — page text and feed items |
+| **REST APIs** | Any REST API through the universal connector: endpoints, auth, pagination and field mapping are declared in a JSON config — records without per-vendor code |
 
 Each source is enabled with its own environment variables; the full source list with per-source configuration details is in [docs/SOURCES.md](docs/SOURCES.md). Only configured sources are indexed. You can add your own connector without rewriting the search engine. You can also group sources into separate knowledge bases and filter searches by project or knowledge base.
 

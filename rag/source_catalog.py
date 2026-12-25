@@ -38,6 +38,7 @@ SOURCE_NAMES: tuple[str, ...] = (
     "opensearch",
     "postgres",
     "qase",
+    "rest-api",
     "rss",
     "s3",
     "sentry",
