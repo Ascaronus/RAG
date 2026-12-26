@@ -47,9 +47,12 @@ jobs:
         uses: actions/jekyll-build-pages@v1
         with:
           source: ./build/source
-          destination: ./_site
+          destination: ./build/documentation
       - name: Overlay the static product website after Jekyll
         run: |
+          # Copy the container-owned Jekyll output into a runner-owned artifact.
+          mkdir -p _site
+          cp -R build/documentation/. _site/
           # Jekyll's README-to-index plugin can replace the landing page.
           # Keep the rendered documentation index at its own URL.
           if [ -s _site/index.html ] && [ ! -e _site/README.html ]; then
