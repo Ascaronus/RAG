@@ -13,13 +13,20 @@ services, the indexer, the backfill), not against QdrantStore itself:
 - errors: ``"HTTP 404" in str(e)`` (the indexer's collection probes).
 
 Filters go through the REAL ``build_filter`` of the API so the covered subset
-is exactly the one the pipeline produces.
+is exactly the one the pipeline produces. The last section runs the document
+surface (``services.documents``) against the REAL backend with scoped
+principals: the forced kb/source/repo clauses decide what the service can
+see, on the storage side.
 """
 import threading
 
 import pytest
+from fastapi import HTTPException
 
 from rag import lexical
+from rag.acl import Principal
+from rag.api import deps
+from rag.api.services import documents as documents_svc
 from rag.api.services.filters import build_filter
 from rag.sqlite_store import SqliteStore, SqliteStoreError
 from rag.store import QdrantStore, VectorStore, get_store, reset_stores
@@ -553,3 +560,113 @@ def test_indexer_qdrant_helper_translates_on_sqlite(monkeypatch, store):
     # anything else (e.g. the snapshot) has no sqlite counterpart
     with pytest.raises(RuntimeError):
         istore.qdrant("/collections/code/snapshots", "POST")
+
+
+# --- the document surface ACL on the real sqlite backend ----------------------------
+#
+# The document service builds its scroll filter through ``_doc_filter`` (the
+# forced key-scope clauses first, then the exact identity clauses); these
+# tests run the REAL filter and the REAL service against a REAL SqliteStore,
+# so the scope enforcement is proven on a backend that evaluates the
+# clauses itself -- the foreign-kb and the kb-less points are dropped by the
+# storage query, not by test-side bookkeeping.
+
+def _doc_acl_points(store):
+    """One identity over three kbs (a, b, none) plus a repo variant."""
+    store.create_collection("code", 2)
+    store.upsert_points("code", [
+        _point("a1", [1.0, 0.0], text="a-text", chunk=0, source="git",
+               repo="org/own", path="doc/a.py", kb="team-a", token_count=5),
+        _point("a2", [0.0, 1.0], text="b-text", chunk=0, source="git",
+               repo="org/own", path="doc/a.py", kb="team-b", token_count=7),
+        # no kb payload field at all: a kb-scoped key must never see it
+        _point("a3", [1.0, 1.0], text="nokb-text", chunk=0, source="git",
+               repo="org/own", path="doc/a.py", token_count=3),
+        _point("b1", [0.1, 0.9], text="other-repo", chunk=0, source="git",
+               repo="other/x", path="doc/b.py", kb="team-a", token_count=2),
+    ])
+
+
+def test_sqlite_document_acl_filter_shape_and_scroll(store):
+    # the exact filter the service sends (the forced scope clauses in SCOPES
+    # order, then the identity clauses) -- and the real backend evaluates it:
+    # only the in-scope point of the identity survives
+    principal = Principal(name="team-a", kb=("team-a",), repo=("org/own",))
+    flt = documents_svc._doc_filter("git", "doc/a.py", None, principal)
+    assert flt == {"must": [
+        {"key": "kb", "match": {"any": ["team-a"]}},
+        {"key": "repo", "match": {"any": ["org/own"]}},
+        {"key": "source", "match": {"value": "git"}},
+        {"key": "path", "match": {"value": "doc/a.py"}},
+    ]}
+    _doc_acl_points(store)
+    ids = {p["id"]
+           for p in store.scroll("code", flt=flt, limit=256)["result"]["points"]}
+    assert ids == {"a1"}  # the foreign kb and the kb-less point are out
+
+
+def test_sqlite_document_run_under_a_scoped_principal(store, monkeypatch):
+    # the whole service path against the REAL backend: the forced clauses
+    # decide what run_document can see, on every scroll page
+    _doc_acl_points(store)
+    monkeypatch.setattr(deps, "STORE", store)
+    res = documents_svc.run_document("git", "doc/a.py",
+                                     principal=Principal(name="team-a",
+                                                         kb=("team-a",)))
+    assert res["found"] is True
+    assert res["document"]["text"] == "a-text"
+    assert res["document"]["chunk_count"] == 1
+    # a kb-less legacy principal sees every point of the identity: the
+    # historical full-access behaviour on the real backend
+    legacy = documents_svc.run_document("git", "doc/a.py",
+                                        principal=Principal(name="legacy"))
+    assert legacy["found"] is True
+    assert legacy["document"]["chunk_count"] == 3
+    assert set(legacy["document"]["text"].split("\n")) == {
+        "a-text", "b-text", "nokb-text"}
+
+
+def test_sqlite_document_repo_scope_applies_without_request_repo(store,
+                                                                  monkeypatch):
+    # a repo-scoped key asked WITHOUT repo: the forced clause still applies
+    # (the missing optional field never widens the access)
+    _doc_acl_points(store)
+    monkeypatch.setattr(deps, "STORE", store)
+    res = documents_svc.run_document("git", "doc/b.py",
+                                     principal=Principal(name="own-only",
+                                                         repo=("org/own",)))
+    assert res == {"found": False, "document": None}  # b1 lives in other/x
+    res = documents_svc.run_document("git", "doc/b.py",
+                                     principal=Principal(name="other-only",
+                                                         repo=("other/x",)))
+    assert res["found"] is True
+    assert res["document"]["text"] == "other-repo"
+
+
+def test_sqlite_document_out_of_scope_is_403_before_the_scroll(store,
+                                                                monkeypatch):
+    # an explicit out-of-scope value is a 403 decided before ANY storage
+    # read: the scroll is booby-trapped, so a read would fail the test
+    _doc_acl_points(store)
+    monkeypatch.setattr(deps, "STORE", store)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the storage must not be read after a scope denial")
+
+    monkeypatch.setattr(store, "scroll", boom)
+    repo_scoped = Principal(name="own-only", repo=("org/own",))
+    with pytest.raises(HTTPException) as exc:
+        documents_svc.run_document("git", "doc/b.py", repo="other/x",
+                                   principal=repo_scoped)
+    assert exc.value.status_code == 403
+    assert "repo" in exc.value.detail
+    with pytest.raises(HTTPException) as exc:
+        documents_svc.run_related("git", "doc/b.py", repo="other/x",
+                                  principal=repo_scoped)
+    assert exc.value.status_code == 403
+    source_scoped = Principal(name="git-only", source=("git",))
+    with pytest.raises(HTTPException) as exc:
+        documents_svc.run_document("youtrack", "doc/b.py",
+                                   principal=source_scoped)
+    assert exc.value.status_code == 403
+    assert "source" in exc.value.detail

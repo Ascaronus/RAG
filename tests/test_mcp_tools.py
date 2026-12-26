@@ -6,15 +6,17 @@ tool calls through the protocol with a stubbed server._api, request payload
 construction (nested filters, hybrid flag, limit clamping, max_tokens
 passthrough), the RAG_MCP_TOOLS subset/fail-fast policy (module reload with a
 controlled env — the variable is read at import), the document tools
-(get_document/get_related: payload, rendering, the untrusted wrapper),
-resource reads (rag://status, rag://sources, error propagation) and prompt
-rendering. API error handling (HTTPError / URLError to RuntimeError) included.
-The network is never touched.
+(get_document/get_related: payload, rendering, the untrusted wrapper, and
+the REST equivalence of the allowed/denied/absent answers with the client
+key forwarding), resource reads (rag://status, rag://sources, error
+propagation) and prompt rendering. API error handling (HTTPError / URLError
+to RuntimeError) included. The network is never touched.
 """
 import ast
 import asyncio
 import importlib
 import io
+import json
 from pathlib import Path
 import urllib.error
 import urllib.request
@@ -27,7 +29,7 @@ from mcp.shared.exceptions import McpError  # noqa: E402
 from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
 from pydantic import AnyUrl  # noqa: E402
 
-from rag.mcp import server  # noqa: E402
+from rag.mcp import auth, server  # noqa: E402
 
 # Canned /status response shaped like the real API payload.
 _STATUS = {
@@ -1162,3 +1164,123 @@ def test_document_tool_input_schemas():
     assert schema["type"] == "object"
     assert set(schema["properties"]) == {"source", "path", "repo", "limit"}
     assert set(schema.get("required") or []) == {"source", "path"}
+
+
+# ---------------- l) document tools: REST equivalence (allowed/denied/absent) -----
+#
+# The REST document surface answers a scoped key three ways: the document
+# itself (allowed), {"found": false, "document": None} for a FOREIGN or a
+# MISSING document -- the empty-answer contract makes a policy denial
+# indistinguishable from an absent document -- and HTTP 403 for an explicit
+# out-of-scope source/repo (a RuntimeError out of _api like every HTTP
+# error). The MCP tools are thin proxies: they must render exactly these
+# three shapes and nothing else, and they must carry the client's own key
+# so the REST-side scope is enforced for the MCP client too.
+
+# The REST empty answers for a foreign/absent document (the /documents and
+# /documents/related contracts).
+_DOCUMENT_DENIED = {"found": False, "document": None}
+_RELATED_DENIED = {"found": False, "graph": [], "similar": [],
+                   "similar_error": None}
+
+# The 403 _api raises for an explicit out-of-scope value, shaped exactly
+# like the real urllib HTTPError branch (status + detail text).
+_DOCUMENT_403 = RuntimeError(
+    "API http://api:8080/documents -> HTTP 403: "
+    "access denied: filters.repo value 'other/x' is outside the key scope")
+_RELATED_403 = RuntimeError(
+    "API http://api:8080/documents/related -> HTTP 403: "
+    "access denied: filters.source value 'youtrack' is outside the key scope")
+
+
+def _rest_api(body):
+    """A _api stand-in answering every call with one canned REST body."""
+    return lambda path, payload: body
+
+
+def test_get_document_equivalence_allowed_denied_absent(monkeypatch):
+    monkeypatch.setattr(server, "UNTRUSTED_MARK", False)
+    # allowed: the full document renders with its metadata and footer
+    monkeypatch.setattr(server, "_api", _rest_api(_DOCUMENT))
+    allowed = server.get_document(source="git", path="rag/mcp/server.py")
+    assert allowed.startswith("### Ascaronus/RAG  rag/mcp/server.py")
+    assert "full document text" in allowed
+    assert allowed.endswith("[context: 4210 tokens]")
+    # denied (a foreign kb: the REST empty answer) and absent (no such
+    # document): the SAME output -- the client cannot tell them apart and
+    # no document content leaks into the empty answer
+    monkeypatch.setattr(server, "_api", _rest_api(_DOCUMENT_DENIED))
+    denied = server.get_document(source="git", path="rag/mcp/server.py")
+    absent = server.get_document(source="git", path="nope")
+    assert denied == absent == "Document not found"
+    assert "full document text" not in denied
+
+
+def test_get_document_explicit_403_is_a_failure_not_an_empty(monkeypatch):
+    # an explicit out-of-scope value is a REST 403: _api raises like for
+    # every HTTP error and the tool reports the failure -- a silent "Document
+    # not found" would hide the policy decision behind the empty answer
+    def boom(path, payload):
+        raise _DOCUMENT_403
+
+    monkeypatch.setattr(server, "_api", boom)
+    text = server.get_document(source="git", path="x", repo="other/x")
+    assert text.startswith("Document lookup failed:")
+    assert "HTTP 403" in text
+    assert "Document not found" not in text
+
+
+def test_get_related_equivalence_denied_absent_and_403(monkeypatch):
+    # denied and absent both render as "Document not found" (the REST empty
+    # answer), never as the "no related documents" line of a found document
+    monkeypatch.setattr(server, "_api", _rest_api(_RELATED_DENIED))
+    denied = server.get_related(source="git", path="rag/mcp/server.py")
+    absent = server.get_related(source="git", path="nope")
+    assert denied == absent == "Document not found"
+    # the explicit 403 is a failure text, not the empty line
+    def boom(path, payload):
+        raise _RELATED_403
+
+    monkeypatch.setattr(server, "_api", boom)
+    text = server.get_related(source="git", path="x")
+    assert text.startswith("Related lookup failed:")
+    assert "HTTP 403" in text
+    assert "Document not found" not in text
+
+
+def test_document_tools_forward_the_client_key(monkeypatch):
+    # the document tools go through _api, which carries the client's own key
+    # in X-API-Key (the middleware binds it per session): the REST-side key
+    # scope is enforced for the MCP client exactly as for a direct REST call
+    seen = []
+
+    class _Resp:
+        """Context-manager stand-in for the urlopen response."""
+
+        def read(self):
+            return json.dumps({"found": False, "document": None}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req)
+        return _Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    token = auth.CLIENT_KEY.set("client-key-1")
+    try:
+        server.get_document(source="git", path="x")
+        server.get_related(source="git", path="x")
+    finally:
+        auth.CLIENT_KEY.reset(token)
+    assert len(seen) == 2
+    for req in seen:
+        assert req.get_header("X-api-key") == "client-key-1"
+    assert seen[0].full_url == server.API_URL + "/documents"
+    assert seen[1].full_url == server.API_URL + "/documents/related"
+    assert json.loads(seen[0].data) == {"source": "git", "path": "x"}
+    assert json.loads(seen[1].data)["limit"] == 8  # the default rides along

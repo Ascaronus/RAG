@@ -18,4 +18,4 @@ Every service is started as a module: ``uvicorn rag.api.main:app``,
 ``python -m rag.ocr``.
 """
 
-__version__ = "0.8.4a2"
+__version__ = "0.8.4a3"

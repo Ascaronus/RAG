@@ -4,10 +4,14 @@ The transport is faked at the ``Qdrant.request`` level: the tests assert the
 exact paths, methods and bodies the facade sends (byte-identical to the
 pre-facade call sites), the key order of the request bodies, and that backend
 errors (``QdrantError``) propagate unchanged so the ``"HTTP 404" in str(e)``
-checks in the indexer keep working.
+checks in the indexer keep working. The scroll tests also cover the document
+surface ACL filter: the forced scope clauses built by ``_doc_filter`` must
+reach the transport body unchanged.
 """
 import pytest
 
+from rag.acl import Principal
+from rag.api.services import documents as documents_svc
 from rag.qdrant import QdrantError
 from rag.store import QdrantStore, VectorStore, get_store
 
@@ -161,6 +165,28 @@ def test_scroll_with_filter():
     _store(transport).scroll(COLLECTION, flt=flt, limit=256, with_payload=False, offset=42)
     assert transport.calls[0][2] == {
         "limit": 256, "with_payload": False, "filter": flt, "offset": 42}
+
+
+def test_scroll_carries_the_acl_scope_filter():
+    # the document surface builds its scroll filter through _doc_filter: the
+    # forced key-scope clauses (kb/repo any) must reach the transport body
+    # byte-for-byte -- without them the scope would be decorative and the
+    # backend would happily serve foreign points
+    principal = Principal(name="team-a", kb=("team-a",), repo=("org/repo",))
+    flt = documents_svc._doc_filter("git", "src/a.py", "org/repo", principal)
+    transport = FakeTransport(responses={("POST", f"/collections/{COLLECTION}/points/scroll"):
+                                         {"result": {"points": [],
+                                                     "next_page_offset": None}}})
+    _store(transport).scroll(COLLECTION, flt=flt, limit=256, with_payload=True)
+    body = transport.calls[0][2]
+    assert body["filter"] == flt
+    must = body["filter"]["must"]
+    # the forced clauses come first (SCOPES order), then the identity ones
+    assert must[0] == {"key": "kb", "match": {"any": ["team-a"]}}
+    assert must[1] == {"key": "repo", "match": {"any": ["org/repo"]}}
+    assert {"key": "source", "match": {"value": "git"}} in must
+    assert {"key": "path", "match": {"value": "src/a.py"}} in must
+    assert {"key": "repo", "match": {"value": "org/repo"}} in must
 
 
 # --- search ------------------------------------------------------------------------

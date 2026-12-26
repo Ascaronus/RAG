@@ -1,18 +1,27 @@
 """The document surface: full-document extraction and related documents.
 
 ``POST /documents`` assembles ONE indexed document from its chunks (scroll by
-source/path[/repo] over the default collection, pages joined in chunk order),
-so a client can read a whole file instead of its fragments. ``POST
-/documents/related`` answers two questions about one document: which files it
-links to / are linked by (the link graph, git only) and which documents are
-similar (the search pipeline reused as a library -- the epic requirement that
-specialized tools reuse the search mechanism instead of reimplementing it).
+source/path[/repo] over the dense collections of the key's scope, pages joined
+in chunk order), so a client can read a whole file instead of its fragments.
+``POST /documents/related`` answers two questions about one document: which
+files it links to / are linked by (the link graph, git only) and which
+documents are similar (the search pipeline reused as a library -- the epic
+requirement that specialized tools reuse the search mechanism instead of
+reimplementing it).
 
 Design notes:
 
-- the store is read through ``deps.STORE`` at call time (the test seam); only
-  the default collection (``config.COLLECTION``) is read -- the multi-model
-  plan collections and the lexical mirror are out of scope;
+- the store is read through ``deps.STORE`` at call time (the test seam); the
+  multi-model plan collections and the lexical mirror are out of scope -- the
+  document surface reads the dense collections of the key's scope;
+- the key scope is the security boundary of this surface (the /search
+  pattern): with ``RAG_TENANT_ISOLATION`` on, the dense collections are the
+  principal's tenant collections (``_doc_collections``, the same fan-out
+  /search uses); an explicit out-of-scope source/repo is a 403, the other
+  scope dimensions become forced clauses on every scroll page, a graph
+  neighbour is disclosed only after its availability probe
+  (``_neighbour_visible``), and unscoped legacy keys keep the historical
+  single-collection behaviour;
 - pagination follows the indexer's scroll idiom: ``offset`` = the last seen
   point id (``next_page_offset``), page size 256, until an empty page, the
   end of the document, or the character cap is reached (then the document is
@@ -30,7 +39,8 @@ Design notes:
 """
 from fastapi import HTTPException
 
-from rag import config
+from rag import config, tenant
+from rag.acl import AclError, ScopeError, check_scope, principal_clauses
 from rag.api import deps, settings
 from rag.api.schemas import SearchRequest
 from rag.api.services import search as search_svc
@@ -62,19 +72,31 @@ def _effective_max_chars(max_chars) -> int:
     return max(1, min(int(max_chars), cap))
 
 
-def _doc_filter(source: str, path: str, repo: str | None) -> dict:
-    """Exact-match Qdrant filter: source + path (+ repo when given)."""
-    must: list[dict] = [
-        {"key": "source", "match": {"value": source}},
-        {"key": "path", "match": {"value": path}},
-    ]
+def _doc_filter(source: str, path: str, repo: str | None,
+                principal=None) -> dict:
+    """Exact-match identity filter (source + path + repo when given) plus the key scope.
+
+    The filter is the identity of the document (exact-match clauses) with the
+    authenticated key's scope applied on top; an unscoped key gets the
+    historical filter byte-for-byte.
+    """
+    must: list[dict] = []
+    # the key scope is the security boundary -- checked first, strict 403 on
+    # an explicit out-of-scope value, forced clauses otherwise (the
+    # services.filters.build_filter pattern); a missing repo in the request
+    # does not disable the repo scope: principal_clauses adds the clause
+    if principal is not None and not principal.unscoped:
+        check_scope(principal, {"source": source, "repo": repo})
+        must.extend(principal_clauses(principal))
+    must.append({"key": "source", "match": {"value": source}})
+    must.append({"key": "path", "match": {"value": path}})
     if repo:
         must.append({"key": "repo", "match": {"value": repo}})
     return {"must": must}
 
 
-def _scroll_page(flt: dict, offset, page_size: int) -> tuple[list[dict], object]:
-    """One scroll page: ``(points, next offset)``; 502 on a broken page.
+def _scroll_page(coll: str, flt: dict, offset, page_size: int) -> tuple[list[dict], object]:
+    """One scroll page of one collection: ``(points, next offset)``; 502 on a broken page.
 
     ``offset`` follows the Qdrant contract (the last seen point id, exclusive).
     A QdrantError becomes a redacted 502; a response without a ``points`` list
@@ -82,7 +104,7 @@ def _scroll_page(flt: dict, offset, page_size: int) -> tuple[list[dict], object]
     legal page (the document simply ended), not corruption.
     """
     try:
-        res = deps.STORE.scroll(config.COLLECTION, flt=flt, limit=page_size,
+        res = deps.STORE.scroll(coll, flt=flt, limit=page_size,
                                 with_payload=True, offset=offset)
     except QdrantError as e:
         raise HTTPException(status_code=502, detail=deps.qdrant_error(e)) from None
@@ -101,6 +123,24 @@ def _scroll_page(flt: dict, offset, page_size: int) -> tuple[list[dict], object]
     else:
         next_offset = None
     return points, next_offset
+
+
+def _doc_collections(principal) -> list[str]:
+    """The dense collections the document surface reads: the /search fan-out.
+
+    Isolation off: the historical single collection (``config.COLLECTION``).
+    On: one collection per kb of the principal's scope -- the same
+    ``tenant.principal_collections`` pairs /search fans out over (the lexical
+    mirror is out of scope here); the startup gate guarantees every key has a
+    kb scope in this mode, so a missing principal is an ``AclError``.
+    """
+    if not config.TENANT_ISOLATION:
+        return [config.COLLECTION]
+    if principal is None:
+        raise AclError(
+            "RAG_TENANT_ISOLATION is on: a principal is required to resolve "
+            "tenant collections")
+    return [dense for dense, _lex in tenant.principal_collections(principal)]
 
 
 def _chunk_text(point: dict) -> str:
@@ -167,36 +207,55 @@ def _build_document(chunks: list[dict], cap: int, source: str, path: str,
 
 
 def run_document(source: str, path: str, repo: str | None = None,
-                 max_chars=None) -> dict:
+                 max_chars=None, principal=None) -> dict:
     """``POST /documents``: one indexed document, all its chunks joined.
 
     Not found is a 200 with ``found: false`` and a null document (the
     search-style empty answer, never a 404); an empty/blank source or path is
-    a 400; a Qdrant failure or a malformed page is a 502.
+    a 400; a Qdrant failure or a malformed page is a 502. The key scope is
+    applied to the filter of every scroll page: an out-of-scope document is
+    indistinguishable from a missing one (``found: false``).
     """
     source = (source or "").strip()
     path = (path or "").strip()
     repo = (repo or "").strip() or None
     if not source or not path:
         raise HTTPException(status_code=400, detail="source and path are required")
+    try:
+        flt = _doc_filter(source, path, repo, principal)
+    except ScopeError as e:
+        # the /search pattern: an explicit out-of-scope value is a 403,
+        # decided before any storage read
+        raise HTTPException(status_code=403, detail=str(e)) from None
     cap = _effective_max_chars(max_chars)
-    flt = _doc_filter(source, path, repo)
     chunks: list[dict] = []
-    offset = None
+    seen_ids: set[str] = set()
     cap_reached = False
-    while True:
-        page, next_offset = _scroll_page(flt, offset, _PAGE_SIZE)
-        chunks.extend(page)
-        if not page:
-            break  # the document ended (or never existed)
-        if not next_offset:
-            break  # this was the last page: the answer is complete
-        if _joined_len(chunks) >= cap:
-            # the cap stopped the pagination: the document may continue, so
-            # the answer is truncated even when the cut leaves no characters
-            cap_reached = True
+    # fan-out over the principal's dense collections (the /search tenant
+    # pattern): chunk ids are content-addressed from the text, so the same
+    # chunk in several collections dedups naturally
+    for coll in _doc_collections(principal):
+        offset = None
+        while True:
+            page, next_offset = _scroll_page(coll, flt, offset, _PAGE_SIZE)
+            for point in page:
+                pid = str(point.get("id"))
+                if pid in seen_ids:
+                    continue  # dedup: the first occurrence wins
+                seen_ids.add(pid)
+                chunks.append(point)
+            if not page:
+                break  # the document ended (or never existed)
+            if not next_offset:
+                break  # this was the last page: the answer is complete
+            if _joined_len(chunks) >= cap:
+                # the cap stopped the pagination: the document may continue, so
+                # the answer is truncated even when the cut leaves no characters
+                cap_reached = True
+                break
+            offset = next_offset
+        if cap_reached:
             break
-        offset = next_offset
     if not chunks:
         return {"found": False, "document": None}
     document = _build_document(chunks, cap, source, path, repo)
@@ -205,13 +264,18 @@ def run_document(source: str, path: str, repo: str | None = None,
     return {"found": True, "document": document}
 
 
-def _graph_edges(repo: str, path: str, cap: int) -> list[dict]:
+def _graph_edges(repo: str, path: str, cap: int, principal=None) -> list[dict]:
     """The link-graph edges of one git file: outgoing + incoming links.
 
     ``out`` are the links of the file itself, ``in`` the files of the same
     repo whose links contain this path. Sorted by (path, direction), capped
     at ``cap``. A missing or corrupted graph.json is an empty section, never
     an error (the same fail-safe policy as the search bonus).
+
+    For a scoped key every neighbour is disclosed only after its availability
+    probe (``_neighbour_visible``); the cap is applied before the probes, so
+    at most ``cap`` neighbours are checked. An unscoped key (or no principal)
+    keeps the historical behaviour.
     """
     if not repo:
         return []
@@ -225,7 +289,36 @@ def _graph_edges(repo: str, path: str, cap: int) -> list[dict]:
         for other, links in files.items() if path in links
     )
     entries.sort(key=lambda e: (e["path"], e["direction"]))
-    return entries[:cap]
+    entries = entries[:cap]
+    if principal is not None and not principal.unscoped:
+        entries = [e for e in entries
+                   if _neighbour_visible(e["path"], repo, principal)]
+    return entries
+
+
+def _neighbour_visible(neighbour: str, repo: str, principal) -> bool:
+    """Whether a scoped key may see one graph neighbour: an existence probe.
+
+    The neighbour is a path of the SAME repo (graph.json is per-repo), but
+    graph.json carries no kb field, so for scoped keys access is proven with
+    a one-point scroll under the full scoped filter; a collection that fails
+    proves nothing, and anything that cannot be proven is not disclosed
+    (fail-safe, the same policy as the ``similar_error`` section).
+    """
+    try:
+        flt = _doc_filter("git", neighbour, repo, principal)
+    except ScopeError:
+        return False  # an out-of-scope neighbour is simply not disclosed
+    for coll in _doc_collections(principal):
+        try:
+            res = deps.STORE.scroll(coll, flt=flt, limit=1, with_payload=False)
+            result = (res or {}).get("result")
+            points = result.get("points") if isinstance(result, dict) else None
+        except Exception:
+            continue  # a failing collection proves nothing about access
+        if points:
+            return True
+    return False
 
 
 def _similar_documents(first: dict, source: str, repo: str, path: str,
@@ -281,10 +374,12 @@ def run_related(source: str, path: str, repo: str | None = None, limit: int = 8,
     """``POST /documents/related``: graph neighbours + similar documents.
 
     The document existence is probed with a single scroll point (the same
-    filter as ``/documents``). Not found is a 200 with empty sections. The
-    graph section only fills for git documents; the similar section reuses
-    ``services.search.run_search`` (fail-safe: its error lands in
-    ``similar_error`` and never breaks the answer).
+    filter as ``/documents``), over the principal's scoped collections: the
+    probe and the graph work under the key's scope. Not found is a 200 with
+    empty sections. The graph section only fills for git documents; for a
+    scoped key a neighbour is disclosed only after its availability probe.
+    The similar section reuses ``services.search.run_search`` (fail-safe: its
+    error lands in ``similar_error`` and never breaks the answer).
     """
     source = (source or "").strip()
     path = (path or "").strip()
@@ -292,14 +387,24 @@ def run_related(source: str, path: str, repo: str | None = None, limit: int = 8,
     if not source or not path:
         raise HTTPException(status_code=400, detail="source and path are required")
     limit = max(1, min(int(limit), settings.DOCUMENT_RELATED_LIMIT_MAX))
-    flt = _doc_filter(source, path, repo)
-    page, _next = _scroll_page(flt, None, _RELATED_PROBE)
-    if not page:
+    try:
+        flt = _doc_filter(source, path, repo, principal)
+    except ScopeError as e:
+        # the /search pattern: an explicit out-of-scope value is a 403,
+        # decided before any storage read
+        raise HTTPException(status_code=403, detail=str(e)) from None
+    first: dict | None = None
+    for coll in _doc_collections(principal):
+        page, _next = _scroll_page(coll, flt, None, _RELATED_PROBE)
+        if page:
+            first = page[0]
+            break  # the document exists in this collection: stop probing
+    if first is None:
         return {"found": False, "graph": [], "similar": [], "similar_error": None}
-    first = page[0].get("payload") or {}
+    first = first.get("payload") or {}
     doc_repo = first.get("repo") or repo or ""
-    graph = _graph_edges(doc_repo, path, settings.DOCUMENT_RELATED_LIMIT_MAX) \
-        if source == "git" else []
+    graph = _graph_edges(doc_repo, path, settings.DOCUMENT_RELATED_LIMIT_MAX,
+                         principal) if source == "git" else []
     similar, similar_error = _similar_documents(
         first, source, doc_repo, path, limit, channel, principal)
     return {"found": True, "graph": graph, "similar": similar,
