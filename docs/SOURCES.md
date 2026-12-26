@@ -194,8 +194,7 @@ pull requests с тредами комментариев (системные к�
 
 Условия (`youtrack_att.py`, `create()`):
 
-- `RAG_YT_ATTACHMENTS` — включатель: `1`, `on`, `true` или `yes`
-  (в `.env.example` переменная не описана — её там нет);
+- `RAG_YT_ATTACHMENTS` — включатель: `1`, `on`, `true` или `yes`;
 - `YOUTRACK_TOKEN` и scope (`YOUTRACK_PROJECT` или `YOUTRACK_QUERY`) —
   те же, что у основного коннектора YouTrack (тот же API, тот же проект).
 
@@ -938,8 +937,8 @@ RAG_KB_DEFAULT=default
 
 Убедиться в свежести: `list_repos` / `POST /status` — секция `sources`
 (время и результат последней попытки по каждому источнику). Подробности —
-в [AGENTS.md](AGENTS.md) (раздел «Свежесть индекса») и INDEXING.md
-(когда появится).
+в [AGENTS.md](AGENTS.md) (раздел «Свежесть индекса») и
+[INDEXING.md](INDEXING.md).
 
 ## Свои коннекторы
 

@@ -260,7 +260,7 @@ dense-поиск — brute-force cosine (годится для тысяч чан
 | `YOUTRACK_TOKEN` | пусто | Bearer-токен. Секрет. |
 | `YOUTRACK_PROJECT` | `ABC` (пример) | shortName проекта (задачи вида `NN-1`). обязателен вместе со `YOUTRACK_QUERY`: источник без scope не создаётся. |
 | `YOUTRACK_QUERY` | пусто | Дополнительный фильтр поиска (по умолчанию — все задачи проекта). |
-| `RAG_YT_ATTACHMENTS` | пусто (только код, в `.env.example` отсутствует) | Включение источника вложений задач (`youtrack-att`): `1`/`on`/`true`/`yes`. Требует `YOUTRACK_TOKEN` и scope. |
+| `RAG_YT_ATTACHMENTS` | пусто | Включение источника вложений задач (`youtrack-att`): `1`/`on`/`true`/`yes`. Требует `YOUTRACK_TOKEN` и scope. |
 
 ### Kiwi TCMS
 
