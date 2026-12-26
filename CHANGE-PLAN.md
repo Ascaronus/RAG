@@ -3649,3 +3649,82 @@ README.md / README.ru.md (строка фичи), `.env.example` (коммент
 
 **Бамп версии** 0.8.3a25 -> 0.8.4a1 (VERSION, `rag.__version__`,
 appVersion чарта).
+
+## Фича: универсальный интерфейс провайдеров поиска (26 дек 2026)
+
+**Фича (RAG-9)** (новый пакет `rag/retrieval/`): `POST /search` умеет
+маршрутизироваться не только во встроенный поисковый конвейер, но и во
+внешние RAG-движки (по одному или нескольким сразу) за единым
+версионированным контрактом (`RETRIEVAL_CONTRACT_VERSION = 1`). Пакет:
+`contract.py` (контракт запроса/ответа, возможности, категории сбоев),
+`registry.py` (реестр адаптеров `kind -> фабрика`), `config.py` (строгий
+парсер плана: приоритет control-файл > env `RAG_RETRIEVAL_PROVIDERS` >
+дефолт local-only; битый план — откат с диагностикой), `local.py` (адаптер
+встроенного пайплайна: прямой вызов без HTTP), `http_json.py` (универсальный
+адаптер «любой JSON-over-HTTP движок» поверх `rag.http_client`: SSRF-политика,
+ретраи, маскирование секретов), `orchestrator.py` (параллельный fan-out под
+одним общим дедлайном, circuit breaker, ACL-гейт: провайдеры без
+`enforces_acl` исключаются ДО исходящего вызова для скоупованных ключей и
+tenant-изоляции), `merge.py` (кросс-провайдерная дедупликация по URL, иначе
+по хешу нормализованного текста + RRF по рангам: оценки движков между собой
+не сравниваются), `stats.py` (процесс-локальная статистика).
+
+**Контракт ответа**: без плана провайдеров ответ `POST /search` остаётся
+байт-в-байт прежним (историческая ветка local-only). С планом ответ
+дополняется секцией `providers` (маршрутизация: requested/used/skipped/
+failures/partial/options_dropped) и полями `provider`/`sources`/`version` у
+хитов; `score` в многорежиме — слитый RRF-балл. Новые эндпоинты:
+`GET /retrieval/providers` (реестр: возможности, ревизии контракта, состояние
+breaker, статистика; `?check=1` — зонд доступности; битая запись конфига
+отчитывается по-записно как `error`, не роняя эндпоинт) и секция `retrieval`
+в `POST /status`. Коды: 400 (неизвестное/пустое имя провайдера), 403 (ни один
+провайдер не доступен для области запроса — все исключены до вызова), 502
+(все выбранные провайдеры упали); частичный успех — 200 с
+`providers.partial: true`.
+
+**Панель и клиенты**: `GET/PUT /control/retrieval` (`retrieval_providers.json`
+на control-томе; запись проходит строгую валидацию тем же парсером, что и
+API; аудит `retrieval_update`; применение без рестарта через TTL-кэш чтения;
+`{"all": true}` — сброс к env-базе). MCP: параметр `providers` у тула
+`search` (строка через запятую; без нового тула). SDK (Python и TypeScript):
+поле `providers` в `search()` и вызов реестра (`retrieval_providers()` /
+`retrievalProviders()`). Журнал событий: новый тип `retrieval_route` (поток
+`api`) — по одному событию на провайдера: status/reason/failure_kind/
+elapsed_ms/hits, без текста запроса и адресов.
+
+**Эталонное развёртывание**: `examples/retrieval-providers/txtai/` — внешний
+движок txtai как провайдер: compose-фрагмент (образ `neuml/txtai-cpu:9.16.0`,
+профиль `retrieval`, без опубликованных портов, healthcheck через `/count`),
+конфигурация с обязательным `content: true` (иначе `/search` возвращает только
+id/score и хиты отбрасываются правилом доказательства), скрипт засева
+демо-корпуса (только stdlib), план провайдеров и README. Токен — только
+именем env-переменной (`token_env`); сервер txtai хранит лишь SHA-256-дайджест
+(`TOKEN`), клиент шлёт открытый токен в `Authorization: Bearer`.
+
+**Тесты**: новые `tests/test_retrieval_config.py` (парсер плана: приоритеты,
+откаты, валидация записей и политик), `tests/test_retrieval_orchestrator.py`
+(fan-out под общим дедлайном, ACL-гейт, breaker, partial/all-failed, дедуп
+слияния по URL и тексту между разными провайдерами, устойчивость диагностики
+к битому провайдеру), `tests/test_search_multi.py` (многорежим `POST /search`:
+выборка провайдеров и 400/422, форма хитов, слитый RRF-балл, байтовая
+совместимость одиночного режима); обновлён `tests/test_mcp_tools.py`
+(параметр `providers`, рендер футера). Полный прогон: зелёный, кроме двух
+предсуществующих Windows CRLF-фейлов (на Linux/CI зелёные), новых падений нет.
+
+**Документация**: новый `docs/RETRIEVAL.md` (полный контракт, план, правила
+маршрутизации/слияния/ACL, диагностики, mermaid-схемы) и
+`docs/adr/0003-universal-retrieval-providers.md`; обновлены docs/README.md
+(индекс + ADR), API.md (поле `providers`, эндпоинт реестра, коды ошибок,
+секция ответа), CONFIGURATION.md (`RAG_RETRIEVAL_PROVIDERS` + пример плана),
+SEARCH.md, MCP.md (подпись тула `search`), PROVIDERS.md (разграничение с
+провайдерами компонентов), ARCHITECTURE.md, MONITORING.md (событие
+`retrieval_route`, секция `retrieval` в `/status`), TESTING.md (126 файлов,
+новая группа), WEB-PANEL.md (каталог, роли, раздел плана), CONTROL.md
+(`retrieval_providers.json`, аудит), AGENTS.md (control-файлы, инструмент
+`search`), SECURITY.md (ACL-гейт, RBAC-матрица), TROUBLESHOOTING.md (раздел
+о сбоях внешних провайдеров), FAQ.md, DEVELOPMENT.md (пакет `rag/retrieval/`,
+примеры), BACKUP-RESTORE.md (состав control-тома), `.env.example`,
+README.md / README.ru.md (строка фичи + ADR + индекс), README обоих SDK.
+
+**Бамп версии** 0.8.4a1 -> 0.8.4a2 (VERSION, `rag.__version__`,
+appVersion чарта).
