@@ -330,13 +330,12 @@ bearer env-переменная, плохая политика), отчитыв�
       "contract": 1,
       "weight": 1.0,
       "enforces_acl": true,
+      "breaker": {"failures": 0, "open": false, "opened_ago_sec": null},
+      "stats": null,
       "capabilities": {"supports_filters": true, "supports_language": false,
                         "supports_budget": true, "supports_availability": true,
-                        "supports_versions": true, "supports_url": true, "notes": []},
-      "breaker": {"failures": 0, "open": false, "opened_ago_sec": null},
-      "stats": {"selected": 0, "ok": 0, "empty": 0, "error": 0, "skipped": 0,
-                 "breaker_opened": 0, "breaker_restored": 0,
-                 "ms_sum": 0.0, "ms_count": 0, "ms_avg": 0.0}
+                        "supports_versions": true, "supports_url": true,
+                        "notes": ["language: the embedding model is natively multilingual, the option is not applied"]}
     }
   ],
   "requests": {"requests": 0, "partial": 0, "all_failed": 0},
@@ -345,6 +344,11 @@ bearer env-переменная, плохая политика), отчитыв�
 ```
 
 </details>
+
+`stats` у провайдера — `null`, пока через него не прошёл ни один запрос;
+после первого появления счётчики: `selected`, `ok`, `empty`, `error`,
+`skipped`, `breaker_opened`, `breaker_restored`, `ms_sum`, `ms_count`,
+`ms_avg`.
 
 Полное описание контракта, плана провайдеров и правил маршрутизации —
 в [RETRIEVAL.md](RETRIEVAL.md).
