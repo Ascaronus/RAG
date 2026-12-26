@@ -936,6 +936,31 @@ sidecar-сервиса (читаются внутри контейнера `ocr`
 Значения подобраны замерами на golden set (48 кейсов); методика — в `eval/README.md`,
 сводка — в [SEARCH.md](SEARCH.md) и [CHANGE-PLAN.md](../CHANGE-PLAN.md).
 
+### Провайдеры поиска (внешние RAG-движки)
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `RAG_RETRIEVAL_PROVIDERS` | пусто | JSON-план бэкендов поиска, которые может обслуживать запрос `POST /search`: встроенный пайплайн (`local`) и/или внешние RAG-движки по документированному JSON API (адаптер `http_json`). Каждая запись — имя провайдера, тип адаптера (`kind`) и его конфиг; секреты ссылаются только именами переменных окружения (`token_env`), никогда внутри. Пусто — историческое поведение только со встроенным пайплайном (форма ответа не меняется). План можно задавать и из панели (`retrieval_providers.json` на control-томе, `GET/PUT /control/retrieval`): приоритет control-файл > эта переменная > дефолт; битый файл — откат к env, битое значение — откат к local-only с ошибкой в диагностике. Изменение плана применяется без рестарта (TTL-кэш). Эталонное развёртывание (txtai) — `examples/retrieval-providers/txtai/`. Полный контракт, правила маршрутизации/слияния/ACL — [RETRIEVAL.md](RETRIEVAL.md). |
+
+```json
+{
+  "version": 1,
+  "defaults": { "providers": ["local", "txtai"] },
+  "providers": [
+    { "name": "local", "kind": "local" },
+    {
+      "name": "txtai",
+      "kind": "http_json",
+      "config": {
+        "base_url": "http://rag-txtai:8000",
+        "auth": { "type": "bearer", "token_env": "TXTAI_RETRIEVAL_TOKEN" },
+        "policy": { "allow_http": true, "allowed_hosts": ["rag-txtai"] }
+      }
+    }
+  ]
+}
+```
+
 ## Расширение запросов
 
 | Переменная | По умолчанию | Назначение |

@@ -62,6 +62,39 @@ def _embed_models_section() -> dict:
     return section
 
 
+def _retrieval_section() -> dict:
+    """The additive ``retrieval`` section (universal retrieval providers).
+
+    The resolved provider plan (source, default selection, routing limits)
+    and the per-provider breaker state — the planned-vs-actual view for the
+    panel. Read-only and cheap (the adapter instances are cached, no
+    outbound calls); a config read failure degrades to the empty section
+    instead of breaking /status. The full diagnostics live behind
+    ``GET /retrieval/providers``.
+    """
+    section: dict = {"contract": None, "source": None, "defaults": [],
+                     "deadline_sec": None, "max_concurrent": None,
+                     "providers": [], "last_error": ""}
+    try:
+        from rag.retrieval import orchestrator as retrieval_orchestrator
+
+        diag = retrieval_orchestrator.get_orchestrator().diagnostics()
+        section["contract"] = diag["contract"]
+        section["source"] = diag["source"]
+        section["defaults"] = diag["defaults"]
+        section["deadline_sec"] = diag["deadline_sec"]
+        section["max_concurrent"] = diag["max_concurrent"]
+        section["last_error"] = diag["last_error"]
+        section["providers"] = [
+            {"name": p["name"], "kind": p["kind"], "enabled": p["enabled"],
+             "breaker_open": p["breaker"]["open"],
+             "breaker_failures": p["breaker"]["failures"]}
+            for p in diag["providers"]]
+    except Exception:
+        pass  # the section is not critical: a broken config degrades to empty
+    return section
+
+
 def _bluegreen_section() -> dict:
     """The additive ``bluegreen`` section (phase 3); never raises.
 
@@ -276,6 +309,10 @@ def build_status(principal=None) -> dict:
     # point counts. Additive: existing keys keep their meaning, and the
     # section never fails the status (a counting error leaves points null).
     out["embed_models"] = _embed_models_section()
+    # Universal retrieval providers: the resolved provider plan and the
+    # breaker state (planned-vs-actual for the panel). Additive and read-only
+    # — never fails the status.
+    out["retrieval"] = _retrieval_section()
     # Blue-Green indexing (phase 3): the alias-scheme state. Additive and a
     # pure file read -- no Qdrant call, so the section works even when the
     # vector store is down; readers that do not know it ignore it.

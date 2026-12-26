@@ -56,6 +56,7 @@ retention.
 |---|---|---|
 | `search` | каждый вызов `/search` (включая нулевые результаты и ошибки) | `request_id`, `channel`, `principal`, `query_preview`, `filters`, `duration_ms`, `results`, `hybrid`, `first_source`, `first_url`, `tokens`, `cached`, `ok`, `error` |
 | `embed_search` | вызов эмбеддинга запроса | `request_id`, `channel`, `query_preview`, `model`, `duration_ms`, `ok`, `error` |
+| `retrieval_route` | маршрутизация многорежимного поиска: по одному событию на провайдера (включая исключённых до вызова) | `request_id`, `provider`, `status` (`ok`/`empty`/`error`/`skipped`), `reason` (`acl`/`breaker`, если исключён до вызова), `failure_kind` (категория сбоя: `config`/`blocked`/`dns`/`network`/`timeout`/`status`/`size`/`protocol`/`deadline`/`parse`/`acl`/`breaker`/`internal`), `elapsed_ms`, `hits`. Текст запроса и адреса не пишутся |
 | `error` | ошибки уровня API (например, недоступен Qdrant в `/status`) | `component`, `operation`, `source`, `message` (до 300 символов), `request_id`, `principal` |
 | `acl_reload_error` | ошибка горячей перезагрузки ACL-файла `RAG_ACL_FILE`: api остаётся на прежнем store | `component` (`api`), `operation` (`acl_reload`), `message` (путь файла и текст валидации, секреты вырезаны), `request_id` (`null`) |
 
@@ -261,8 +262,12 @@ Grafana — они не входят в поставку. Репозиторий
   `503` с замаскированным detail. Формат — в [API.md](API.md);
 - **`POST /status`** (под `x-api-key`) — статистика коллекции (`points`,
   `indexed`, модель и размерность эмбеддингов), фасеты `by_repo`/`by_source`,
-  состояние lexical-канала, поисковые настройки и блок `sources` — freshness
-  каждого источника из состояния индексатора. Формат — в [API.md](API.md);
+  состояние lexical-канала, поисковые настройки, блок `sources` — freshness
+  каждого источника из состояния индексатора, и секция `retrieval` —
+  развёрнутый план провайдеров поиска (источник, default-выборка, лимиты
+  маршрутизации, состояние breaker по провайдерам; read-only и дешёвая,
+  сбой конфигурации деградирует в пустую секцию). Полный отчёт —
+  `GET /retrieval/providers`. Формат — в [API.md](API.md);
 - **heartbeat индексатора** — сигнал живости для `/status` и `/metrics`:
   файл `heartbeat.json` (одиночный режим) или `heartbeat.{WORKER_ID}.json`
   (distributed) на томе `rag-events`. Пишется в начале и конце цикла, а также
@@ -289,6 +294,7 @@ Grafana — они не входят в поставку. Репозиторий
 ## См. также
 
 - [API.md](API.md) — форматы `/health`, `/status`, `/metrics`
+- [RETRIEVAL.md](RETRIEVAL.md) — журнал `retrieval_route` и реестр провайдеров поиска
 - [WEB-PANEL.md](WEB-PANEL.md) — просмотр журнала в панели, право `sensitive`
 - [CONTROL.md](CONTROL.md) — пауза и триггеры (влияют на фазы heartbeat)
 - [INDEXING.md](INDEXING.md) — что пишется в журнал индексации, расписание циклов

@@ -42,6 +42,12 @@ writer, consumers re-read them by stat with a TTL — see
   "updated_at", "updated_by"} — the panel-declared plan the indexer applies
   at startup (control > env ``RAG_EMBED_MODELS`` > the single-model default;
   a change needs an indexer restart plus a full re-index).
+- ``retrieval_providers.json`` — retrieval-provider plan: {"version": 1,
+  "providers": [{"name", "kind", "enabled"?, "contract"?, "weight"?,
+  "enforces_acl"?, "config"?}, ...], "defaults"?: {...}, "updated_at",
+  "updated_by"} — the panel-declared search-provider plan (control > env
+  ``RAG_RETRIEVAL_PROVIDERS`` > the local-only default; the authoritative
+  semantic validation is ``rag.retrieval.config.parse_retrieval_plan``).
 
 Hard rule: a command is only ever one of the allow-listed operations
 (``ALLOWED_DOCKER_OPS`` / ``ALLOWED_SERVICES`` for the docker actions the
@@ -414,6 +420,35 @@ def get_model_plan() -> list | None:
         return raw
 
     return _read_config_cached("models.json", validate)
+
+
+def get_retrieval_plan() -> dict | None:
+    """The retrieval-provider plan declared from the panel, or None.
+
+    Structural read only (``providers`` must be a non-empty list,
+    ``defaults`` an object when present); the authoritative semantic
+    validation (names/kinds/contract/weights/default selection) is
+    ``rag.retrieval.config.parse_retrieval_plan`` applied by
+    ``active_retrieval_plan()``. An empty list counts as broken (the same
+    fail-safe rule as the model plan). A missing/broken file means None
+    (env > default applies). Priority: control file > env > default.
+    Stdlib-only on purpose, like every control read.
+    """
+    def validate(data: dict) -> dict:
+        raw = data.get("providers")
+        if not isinstance(raw, list):
+            raise ValueError("providers must be a list of provider entries")
+        if not raw:
+            raise ValueError("providers must not be empty")
+        defaults = data.get("defaults")
+        if defaults is not None and not isinstance(defaults, dict):
+            raise ValueError("defaults must be an object")
+        out: dict = {"providers": raw}
+        if defaults is not None:
+            out["defaults"] = defaults
+        return out
+
+    return _read_config_cached("retrieval_providers.json", validate)
 
 
 # --- audit ---------------------------------------------------------------------------

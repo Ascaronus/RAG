@@ -57,6 +57,13 @@ from rag.indexer import graph_store
 from rag.indexer.models import EmbedModelsError, active_models
 from rag.query_expansion import expand_query, expansions_configured, expansion_enabled
 from rag.qdrant import QdrantError
+from rag.retrieval import config as retrieval_config
+from rag.retrieval import orchestrator as retrieval_orchestrator
+from rag.retrieval.contract import (
+    RETRIEVAL_CONTRACT_VERSION,
+    RetrievalConfigError,
+    RetrievalRequest,
+)
 
 
 def _ms(started: float) -> float:
@@ -128,6 +135,62 @@ def _model_cache_tail(req) -> tuple | None:
         by_name = {}
     selected = [model] if model else names
     return tuple(by_name.get(name, {}).get("collection", name) for name in selected)
+
+
+def _requested_provider_names(req) -> list[str] | None:
+    """The normalized ``providers`` selection of a request, or None (default).
+
+    Same shape as :func:`_requested_models`: stripped, deduplicated (first
+    occurrence wins, order kept). ``getattr`` keeps the SimpleNamespace
+    request stand-ins of the unit tests working. An explicitly empty list is
+    a 400 (omit the field for the default selection), a non-list is a 400.
+    """
+    raw = getattr(req, "providers", None)
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise HTTPException(
+            status_code=400, detail="providers must be a list of provider names")
+    names: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        raise HTTPException(
+            status_code=400,
+            detail="providers must not be empty; omit the field for the "
+                   "default selection")
+    return names
+
+
+def _providers_cache_tail(req) -> tuple | None:
+    """The cache-key tail of the retrieval-provider selection.
+
+    None on the default path when the default routing stays local-only (the
+    historical key shape, byte-for-byte). Otherwise the resolved selection
+    goes in: a cached result must never be served for a different provider
+    set — the cache is isolated by rights (the principal scope is already in
+    the key) AND by providers. Best-effort and never raises, like
+    :func:`_model_cache_tail`.
+    """
+    raw = getattr(req, "providers", None)
+    if raw is None:
+        try:
+            plan = retrieval_config.active_retrieval_plan()
+        except Exception:
+            return None
+        by_name = {entry.name: entry for entry in plan.providers}
+        defaults = [by_name[name] for name in plan.defaults if name in by_name]
+        if all(entry.kind == "local" for entry in defaults):
+            return None
+        return ("providers",) + tuple(sorted(plan.defaults))
+    if not isinstance(raw, list):
+        return ("providers", "invalid")
+    return ("providers",) + tuple(sorted(
+        item.strip() for item in raw if isinstance(item, str)))
 
 
 def _model_selection(req) -> tuple[list[dict] | None, str]:
@@ -213,6 +276,10 @@ def _cache_key(req, principal=None) -> tuple:
     # selection, same reason as the tenant pairs above. None on the default
     # path: the historical key shape, byte-for-byte.
     tail = _model_cache_tail(req)
+    if tail is not None:
+        key = key + (tail,)
+    # Universal retrieval providers: the selection, same reason again.
+    tail = _providers_cache_tail(req)
     if tail is not None:
         key = key + (tail,)
     return key
@@ -380,6 +447,168 @@ def _journal_error(component: str, operation: str, message: str,
     })
 
 
+# ---------------- universal retrieval providers (multi-engine routing) -------
+#
+# One search contract, many engines: the built-in pipeline, a third-party RAG
+# engine or several at once (see rag/retrieval/ and docs/RETRIEVAL.md). The
+# default path never reaches this code: a local-only default plan and no
+# explicit selection keep the historical pipeline byte-for-byte. The local
+# channel of a multi-provider search runs the SAME pipeline in process (no
+# HTTP to our own API), so its rights check, budget and ranking are the
+# current ones; external channels go through the shared HTTP client under
+# one shared deadline.
+
+_RETRIEVAL_ORCH = retrieval_orchestrator.get_orchestrator()
+
+
+def _local_pipeline(rreq: RetrievalRequest) -> dict:
+    """The local channel of a multi-provider search: the historical
+    pipeline in process, with the provider selection stripped so the inner
+    call never re-enters the routing (``_force_local``)."""
+    ctx = rreq.context or {}
+    inner = _strip_providers(ctx.get("req"))
+    return _run_search(inner, rreq.request_id, ctx.get("channel") or "api",
+                       ctx.get("principal"), _force_local=True)
+
+
+def _strip_providers(req):
+    """A copy of the request without the provider selection (pydantic
+    model_copy for API requests, a shallow copy for test stand-ins)."""
+    if req is None:
+        return None
+    if hasattr(req, "model_copy"):
+        return req.model_copy(update={"providers": None})
+    clone = copy.copy(req)
+    try:
+        clone.providers = None
+    except Exception:
+        pass
+    return clone
+
+
+_RETRIEVAL_ORCH.set_local_search_fn(_local_pipeline)
+
+
+def _run_search_multi(req, request_id: str, channel: str, principal,
+                      req_names: list[str] | None) -> dict:
+    """Multi-engine search: fan out over the selected providers under one
+    deadline, merge by rank (RRF), then the common junk filter and budget.
+
+    The response keeps the historical envelope; the ``providers`` section
+    and the per-hit ``provider``/``sources``/``version`` fields are added
+    when external providers participate (docs/API.md). A total provider
+    failure is a 502 (erroneous), distinct from an empty successful answer.
+    """
+    try:
+        routing = _RETRIEVAL_ORCH.plan(req_names, principal=principal,
+                                       has_filters=bool(req.filters))
+    except RetrievalConfigError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    if not routing.selected:
+        # every selected provider was excluded BEFORE the call (ACL, breaker
+        # or an unsupported mandatory filter): nothing leaves the process
+        raise HTTPException(
+            status_code=403,
+            detail="no retrieval provider is available for this request scope")
+    top_k = max(1, min(req.top_k, 20))
+    budget = min(req.max_tokens or config.MAX_CONTEXT_TOKENS,
+                 config.MAX_CONTEXT_TOKENS)
+    rreq = RetrievalRequest(
+        query=req.query, top_k=top_k, max_tokens=budget,
+        filters=req.filters or None,
+        language=getattr(req, "language", None),
+        deadline=time.monotonic() + routing.deadline_sec,
+        request_id=request_id,
+        context={"req": req, "channel": channel, "principal": principal},
+    )
+    res = _RETRIEVAL_ORCH.run(routing, rreq)
+    if not res.used and res.failures:
+        detail = "retrieval providers failed: " + "; ".join(
+            f"{f.provider} ({f.kind})" for f in res.failures)
+        _journal_error("retrieval", "search", detail,
+                       request_id=request_id, principal=principal)
+        raise HTTPException(status_code=502, detail=detail)
+    candidates = res.candidates
+    if settings.JUNK_PATHS:
+        before = len(candidates)
+        candidates = [x for x in candidates
+                      if not any(j in (x.get("path") or "").lower()
+                                 for j in settings.JUNK_PATHS)]
+        junk_dropped = before - len(candidates)
+    else:
+        junk_dropped = 0
+    out, used = budget_svc.apply_budget(candidates, top_k, budget)
+    ld = res.local_detail or {}
+    result = {
+        "query": req.query,
+        **({"expanded": ld["expanded"]} if ld.get("expanded") else {}),
+        "results": [_shape_multi_hit(h, i + 1) for i, h in enumerate(out)],
+        "tokens": used,
+        "budget": budget,
+        "hybrid": bool(ld.get("hybrid")),
+        "dense_hits": ld.get("dense_hits") or 0,
+        "lexical_hits": ld.get("lexical_hits") or 0,
+        "merged": len(candidates),
+        "junk_dropped": junk_dropped,
+        "hydrated": ld.get("hydrated") or 0,
+        "rerank": ld.get("rerank") or {"mode": "none", "n": 0, "scored": 0,
+                                       "error": None},
+        "providers": {
+            "contract": RETRIEVAL_CONTRACT_VERSION,
+            "requested": list(routing.requested),
+            "used": res.used,
+            "skipped": [{"provider": name, "reason": reason}
+                        for name, reason in res.skipped],
+            "failures": [f.as_dict() for f in res.failures],
+            "partial": res.partial,
+            "options_dropped": res.options_dropped,
+            "elapsed_ms": res.elapsed_ms,
+        },
+    }
+    if ld.get("model"):
+        result["model"] = ld["model"]
+    elif ld.get("models"):
+        result["models"] = ld["models"]
+    if settings.UNTRUSTED_MARK:
+        result["untrusted_context"] = True
+    return result
+
+
+def _shape_multi_hit(h: dict, rank: int) -> dict:
+    """A merged candidate -> the multi-provider response hit.
+
+    The score/rrf rounding matches the local path's response shaping (the
+    merged rank score is the only score: engine scores are never compared).
+    """
+    row = {
+        "rank": rank,
+        "id": h["id"],
+        "score": round(h["score"], 6),
+        "rrf": round(h["rrf"], 6),
+        "provider": h["provider"],
+        "dense_rank": h["dense_rank"],
+        "lex_rank": h["lex_rank"],
+        "lex_score": h["lex_score"],
+        "path": h["path"],
+        "repo": h["repo"],
+        "chunk": h["chunk"],
+        "source": h["source"],
+        "kind": h["kind"],
+        "title": h["title"],
+        "text": h["text"],
+        "commit": h["commit"],
+        "branch": h["branch"],
+        "is_history": h["is_history"],
+        "url": h["url"],
+        "version": h["version"],
+        "tokens": h["token_count"],
+        "sources": h["sources"],
+    }
+    if h.get("truncated"):
+        row["truncated"] = True
+    return row
+
+
 def _collection_vector_size(collection: str) -> int | None:
     """Best-effort dense vector size from a collection-info response."""
     try:
@@ -507,7 +736,8 @@ def run_search(req, channel: str = "api", principal=None) -> dict:
     return result
 
 
-def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
+def _run_search(req, request_id: str, channel: str, principal=None,
+                _force_local: bool = False) -> dict:
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="query is empty")
     # filter validation before any embedding (TB-63 history filters)
@@ -520,6 +750,20 @@ def _run_search(req, request_id: str, channel: str, principal=None) -> dict:
                 int(flt_req[name])
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail=f"filters.{name} must be an integer unix timestamp")
+    # Universal retrieval providers: multi-engine routing. The default path
+    # (a local-only default plan and no explicit selection) keeps the
+    # historical pipeline byte-for-byte; an explicit selection always goes
+    # through the orchestrator so the response reports the routing.
+    req_providers = _requested_provider_names(req)
+    if not _force_local:
+        plan = retrieval_config.active_retrieval_plan()
+        by_name = {entry.name: entry for entry in plan.providers}
+        beyond_local = any(
+            by_name[name].kind != "local" and by_name[name].enabled
+            for name in plan.defaults if name in by_name)
+        if req_providers is not None or beyond_local:
+            return _run_search_multi(req, request_id, channel, principal,
+                                     req_providers)
     # Multi-model selection (plan item 34): validate and resolve BEFORE any
     # embedding; None keeps the historical single-collection path.
     selection, model_name = _model_selection(req)
