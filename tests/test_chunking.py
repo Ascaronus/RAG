@@ -74,7 +74,7 @@ def test_chunks_beyond_the_cap_are_trimmed_with_a_warning(monkeypatch, capsys):
 
 def test_chunker_version_carries_the_cap():
     # changing the cap must invalidate the state (re-chunk without content change)
-    assert CHUNKER_VERSION.startswith(f"4-cap{chunking.MAX_CHUNKS_PER_FILE}")
+    assert CHUNKER_VERSION.startswith(f"5-cap{chunking.MAX_CHUNKS_PER_FILE}")
 
 
 def test_near_cap_warning_before_trim(monkeypatch, capsys):
