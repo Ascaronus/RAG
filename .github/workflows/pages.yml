@@ -82,6 +82,27 @@ jobs:
           test -s _site/API.html || test -s _site/API.md
           test -s _site/QUICKSTART.html || test -s _site/QUICKSTART.md
           echo "Verified all 15 language pages, key assets, sitemap and documentation routes."
+      - name: Add Cloudflare Web Analytics to production HTML
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          root = Path("_site")
+          beacon = """<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "1ee258b045634a51941e9cc41443661b"}'></script><!-- End Cloudflare Web Analytics -->"""
+          pages = list(root.rglob("*.html"))
+          for path in pages:
+              html = path.read_text()
+              assert html.count("</body>") == 1, path
+              assert "data-cf-beacon" not in html and "static.cloudflareinsights.com/beacon" not in html, path
+              path.write_text(html.replace("</body>", beacon + "\n</body>"))
+          urls = ET.parse(root / "sitemap.xml").findall(".//{*}loc")
+          for loc in urls:
+              route = loc.text.removeprefix("https://ragengine.dev/")
+              path = root / (route + "index.html" if loc.text.endswith("/") else route)
+              assert path.read_text().count(beacon) == 1, path
+          print(f"Added Cloudflare to {len(pages)} HTML files and verified {len(urls)} sitemap entries")
+          PY
       - uses: actions/upload-pages-artifact@v4
         if: github.event_name != 'pull_request'
         with:
@@ -124,9 +145,24 @@ jobs:
           curl -fsSL --retry 3 "$url" -o landing.html
           grep -Fq 'SoftwareApplication' landing.html
           grep -Fq 'href="https://ragengine.dev/"' landing.html
+          grep -Fq 'data-cf-beacon' landing.html
           for mode in mobile desktop; do
             args=()
             if [ "$mode" = desktop ]; then args+=(--preset=desktop); fi
-            npx --yes lighthouse@12.8.2 "$url" "${args[@]}" --chrome-flags="--headless" --only-categories=performance,seo --output=json --output-path=./report.json --quiet
+            npx --yes lighthouse@12.8.2 "$url" "${args[@]}" --chrome-flags="--headless" --only-categories=performance,seo --save-assets --output=json --output-path=./report.json --quiet
             node -e 'const r=require("./report.json"); console.log(process.argv[1],r.finalDisplayedUrl,r.categories.performance.score,r.categories.seo.score); for(const key of ["largest-contentful-paint","cumulative-layout-shift","total-blocking-time","first-contentful-paint"]) console.log(key,r.audits[key].numericValue)' "$mode"
+            node <<'JS'
+            const fs = require('node:fs');
+            const file = fs.readdirSync('.').find(name => name.endsWith('.devtoolslog.json'));
+            if (file) {
+              const events = JSON.parse(fs.readFileSync(file, 'utf8'));
+              for (const event of events) {
+                if (event.method !== 'Network.responseReceived') continue;
+                const {url,status} = event.params.response;
+                const {hostname,pathname} = new URL(url);
+                if (hostname.endsWith('cloudflareinsights.com') || pathname.startsWith('/cdn-cgi/rum'))
+                  console.log('Cloudflare response',hostname,pathname,status);
+              }
+            }
+            JS
           done
