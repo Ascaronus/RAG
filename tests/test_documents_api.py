@@ -12,15 +12,24 @@ flag, 502 on a Qdrant failure or a malformed page, 401 without a key, the
 quota-path registration, the related graph edges (out/in, cap), the similar
 grouping with the self exclusion and the limit, the fail-safe similar_error
 and the non-git empty graph.
+
+The last section covers the document surface under key scopes (the ACL
+contract): the forced kb/source/repo clauses on every scroll page, the 403
+on an explicit out-of-scope value decided before any storage read, the
+identical empty answer for a foreign and an absent document, the graph
+neighbour disclosure probes, the unscoped legacy byte-for-byte behaviour and
+the tenant-collection fan-out with id dedup.
 """
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
-from rag import config, events
+from rag import acl, config, events, tenant
+from rag.acl import Principal
 from rag.api import deps, settings
 from rag.api.main import _QUOTA_PATHS, app
+from rag.api.services import documents as documents_svc
 from rag.api.services import search as search_svc
 from rag.indexer import graph_store
 from rag.qdrant import QdrantError
@@ -33,12 +42,47 @@ HEADERS = {"x-api-key": KEY}
 # ---------------- fakes ----------------------------------------------------------
 
 def _matches(point: dict, flt) -> bool:
-    """The exact-match must-clauses the document service builds."""
+    """The must-clauses the document service builds (value / any).
+
+    ``match.value`` is the exact-match identity clause, ``match.any`` the
+    forced key-scope clause (one allowed value per restricted dimension);
+    a point whose payload lacks the field never matches either shape. Any
+    other clause shape is treated as a non-match: the document surface
+    only ever produces the two forms above.
+    """
     for clause in (flt or {}).get("must", []):
         value = (point.get("payload") or {}).get(clause["key"])
-        if value != clause["match"]["value"]:
+        match = clause.get("match") or {}
+        if "value" in match:
+            if value != match["value"]:
+                return False
+        elif "any" in match:
+            if value not in match["any"]:
+                return False
+        else:
             return False
     return True
+
+
+def _page_points(points, flt, offset, pages):
+    """One scroll page of a point list, the Qdrant contract (shared fake logic).
+
+    Filter, then the exclusive last-seen-id offset, then the page cut; the
+    next offset is the last seen point id and ``None`` when exhausted --
+    exactly what the real backends report (the backfill/FakeStore contract).
+    """
+    matched = [p for p in points if _matches(p, flt)]
+    start = 0
+    if offset is not None:
+        for i, p in enumerate(matched):
+            if str(p["id"]) == str(offset):
+                start = i + 1
+                break
+        else:
+            start = len(matched)  # an unknown id: nothing is left
+    page = matched[start:start + pages]
+    more = start + len(page) < len(matched)
+    return page, (str(page[-1]["id"]) if more and page else None)
 
 
 class FakeStore:
@@ -57,24 +101,38 @@ class FakeStore:
 
     def scroll(self, collection, flt=None, limit=10, with_payload=True, offset=None):
         self.scroll_calls.append({"collection": collection, "flt": flt,
-                                  "limit": limit, "offset": offset})
+                                  "limit": limit, "offset": offset,
+                                  "with_payload": with_payload})
         if self.error is not None:
             raise self.error
-        matched = [p for p in self.points if _matches(p, flt)]
-        start = 0
-        if offset is not None:
-            for i, p in enumerate(matched):
-                if str(p["id"]) == str(offset):
-                    start = i + 1
-                    break
-            else:
-                start = len(matched)  # an unknown id: nothing is left
-        page = matched[start:start + self.pages]
-        # the real backends always carry the key (null when exhausted)
-        more = start + len(page) < len(matched)
-        result = {"points": page,
-                  "next_page_offset": str(page[-1]["id"]) if more and page else None}
-        return {"result": result}
+        page, next_offset = _page_points(self.points, flt, offset, self.pages)
+        return {"result": {"points": page, "next_page_offset": next_offset}}
+
+
+class TenantFakeStore(FakeStore):
+    """Collection-aware fake: every collection serves its own point list.
+
+    ``points_by_coll`` maps a collection name to the points it holds (the
+    tenant collections of the isolation mode). A scroll against a collection
+    with no points answers an empty page; the recorded calls prove WHICH
+    collections the fan-out really touched.
+    """
+
+    def __init__(self, points_by_coll, pages=256):
+        self.points_by_coll = points_by_coll
+        self.pages = pages
+        self.error = None
+        self.scroll_calls: list[dict] = []
+
+    def scroll(self, collection, flt=None, limit=10, with_payload=True, offset=None):
+        self.scroll_calls.append({"collection": collection, "flt": flt,
+                                  "limit": limit, "offset": offset,
+                                  "with_payload": with_payload})
+        if self.error is not None:
+            raise self.error
+        page, next_offset = _page_points(
+            self.points_by_coll.get(collection, []), flt, offset, self.pages)
+        return {"result": {"points": page, "next_page_offset": next_offset}}
 
 
 class BrokenStore:
@@ -104,6 +162,10 @@ def _point(pid: str, path="src/a.py", repo="org/repo", source="git", kind="code"
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     """The real app with the side-effect directories isolated."""
+    # get_acl_store() reads RAG_ACL_FILE on every call: with the variable
+    # unset it returns the module-level ACL_STORE, the seam the scope tests
+    # patch (a host-level value must never divert the tests to a real file)
+    monkeypatch.delenv("RAG_ACL_FILE", raising=False)
     monkeypatch.setattr(events, "EVENTS_DIR", tmp_path / "events")
     monkeypatch.setattr(graph_store, "REPOS_DIR", tmp_path / "repos")
     search_svc._reset_graph_cache()
@@ -483,3 +545,651 @@ def test_related_graph_is_capped(client, tmp_path, monkeypatch):
     assert len(body["graph"]) == settings.DOCUMENT_RELATED_LIMIT_MAX == 50
     paths = [edge["path"] for edge in body["graph"]]
     assert paths == sorted(paths)  # deterministic order
+
+
+# ---------------- the document surface under key scopes (ACL) --------------------
+#
+# The key scope is the security boundary of this surface: the ACL store is
+# installed from a real file (the production parser, so the scope values are
+# the normalized ones), the scoped keys authenticate through the real
+# route, and every assertion below must FAIL on the pre-ACL document
+# service (no scope clauses, no 403, no tenant fan-out, no neighbour probes).
+
+TEAM_A_KEY = "team-a-key-do-not-use"
+TEAM_B_KEY = "team-b-key-do-not-use"
+FULL_KEY = "full-scope-key-do-not-use"
+
+
+def _scoped_acl(monkeypatch, tmp_path, entries):
+    """Install an ACL store parsed from a real file (the /status pattern).
+
+    The entries go through the production parser, so the scope values carry
+    the file normalization (strip) exactly like the service sees them. The
+    env key stays in the store: it is the unscoped legacy principal the
+    backward-compatibility checks keep using. RAG_ACL_FILE is unset so
+    ``get_acl_store()`` serves the patched module-level store.
+    """
+    monkeypatch.delenv("RAG_ACL_FILE", raising=False)
+    path = tmp_path / "acl.json"
+    path.write_text(json.dumps({"version": 1, "keys": entries}), encoding="utf-8")
+    store = acl.build_store({KEY}, str(path))
+    monkeypatch.setattr(deps, "ACL_STORE", store)
+    return store
+
+
+def _headers(key):
+    """The auth headers for one API key."""
+    return {"x-api-key": key}
+
+
+# --- the scope is enforced on the storage query (criteria 1-2) ----------------------
+
+def test_document_scoped_key_reads_only_its_own_kb(client, tmp_path, monkeypatch):
+    # the same source/path/repo identity in two knowledge bases: only the
+    # payload kb field tells the points apart, and only team-a's may come back
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+        {"name": "team-b", "key": TEAM_B_KEY, "kb": ["team-b"]},
+    ])
+    store = FakeStore([
+        _point("p-a", path="src/a.py", kb="team-a", text="a-text",
+               secret_a="yes"),
+        _point("p-b", path="src/a.py", kb="team-b", text="b-text",
+               secret_b="yes"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents",
+                       json={"source": "git", "path": "src/a.py"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["found"] is True
+    doc = body["document"]
+    assert doc["text"] == "a-text"  # the foreign chunk never joins
+    assert doc["chunk_count"] == 1
+    assert doc["meta"].get("secret_a") == "yes"
+    assert "secret_b" not in doc["meta"]  # no foreign meta either
+    # the scope is part of the storage query: a forced kb clause on the scroll
+    must = store.scroll_calls[0]["flt"]["must"]
+    assert {"key": "kb", "match": {"any": ["team-a"]}} in must
+
+
+def test_document_foreign_and_absent_are_identical_empty_answers(
+        client, tmp_path, monkeypatch):
+    # a document that exists in team-b's kb and one that does not exist at
+    # all are the SAME answer for team-a: 200, found:false, null document --
+    # the client cannot tell a policy denial from a missing document
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+        {"name": "team-b", "key": TEAM_B_KEY, "kb": ["team-b"]},
+    ])
+    store = FakeStore([
+        _point("p-b", path="src/a.py", kb="team-b", text="b-text"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    headers = _headers(TEAM_A_KEY)
+    r_foreign = client.post("/documents",
+                            json={"source": "git", "path": "src/a.py"},
+                            headers=headers)
+    r_absent = client.post("/documents",
+                           json={"source": "git", "path": "nope.py"},
+                           headers=headers)
+    assert r_foreign.status_code == 200
+    assert r_absent.status_code == 200
+    assert r_foreign.json() == r_absent.json() == {"found": False,
+                                                    "document": None}
+    assert "b-text" not in json.dumps(r_foreign.json())
+
+
+def test_document_scope_filter_is_forced_before_the_identity_clauses(
+        client, tmp_path, monkeypatch):
+    # one key with all three dimensions: the forced scope clauses come
+    # first (SCOPES order kb/source/repo), then the exact identity clauses
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "full", "key": FULL_KEY, "kb": ["team-a"],
+         "source": ["git"], "repo": ["org/own"]},
+    ])
+    store = FakeStore([_point("p0", repo="org/own", kb="team-a")])
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents",
+                    json={"source": "git", "path": "src/a.py",
+                          "repo": "org/own"},
+                    headers=_headers(FULL_KEY))
+    assert r.status_code == 200
+    assert r.json()["found"] is True
+    assert store.scroll_calls[0]["flt"] == {"must": [
+        {"key": "kb", "match": {"any": ["team-a"]}},
+        {"key": "source", "match": {"any": ["git"]}},
+        {"key": "repo", "match": {"any": ["org/own"]}},
+        {"key": "source", "match": {"value": "git"}},
+        {"key": "path", "match": {"value": "src/a.py"}},
+        {"key": "repo", "match": {"value": "org/own"}},
+    ]}
+
+
+def test_document_source_scope_excludes_a_foreign_source_point(
+        client, tmp_path, monkeypatch):
+    # a git-only key: a youtrack point with the same path stays out even
+    # though the identity clauses alone would match it
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "git-only", "key": TEAM_B_KEY, "source": ["git"]},
+    ])
+    store = FakeStore([
+        _point("p-y", path="src/a.py", source="youtrack",
+               repo="youtrack.example.com"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents",
+                       json={"source": "git", "path": "src/a.py"},
+                       headers=_headers(TEAM_B_KEY)).json()
+    assert body == {"found": False, "document": None}
+
+
+def test_document_scope_covers_external_sources(client, tmp_path, monkeypatch):
+    # external sources (jira/confluence/slack/drive) are ordinary points:
+    # the kb scope applies to them exactly like to git, and a source-scoped
+    # key is limited to its own source -- synthetic points only, no real
+    # connector and no foreign data involved
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "jira-reader", "key": TEAM_B_KEY, "source": ["jira"],
+         "kb": ["team-a"]},
+    ])
+    store = FakeStore([
+        _point("p-jira", path="TB-42", source="jira", repo="jira.example.com",
+               kind="issue", kb="team-a", text="a bug"),
+        _point("p-git", path="src/a.py", source="git", kb="team-a"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents",
+                       json={"source": "jira", "path": "TB-42"},
+                       headers=_headers(TEAM_B_KEY)).json()
+    assert body["found"] is True
+    assert body["document"]["text"] == "a bug"
+    # the git document is outside the key's source scope: 403 before any
+    # storage read, exactly like the repo dimension
+    r = client.post("/documents",
+                    json={"source": "git", "path": "src/a.py"},
+                    headers=_headers(TEAM_B_KEY))
+    assert r.status_code == 403
+    assert "source" in r.json()["detail"]
+
+
+def test_document_repo_scope_applies_without_request_repo(
+        client, tmp_path, monkeypatch):
+    # a key restricted to one repo, asked WITHOUT repo: the missing optional
+    # field never disables the repo ACL -- the forced clause still applies
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "own-repo", "key": TEAM_A_KEY, "repo": ["org/own"]},
+    ])
+    store = FakeStore([
+        _point("p-own", path="src/a.py", repo="org/own"),
+        _point("p-other", path="src/a.py", repo="other/x"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents",
+                       json={"source": "git", "path": "src/a.py"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["found"] is True
+    assert body["document"]["repo"] == "org/own"  # the foreign repo is invisible
+    must = store.scroll_calls[0]["flt"]["must"]
+    assert {"key": "repo", "match": {"any": ["org/own"]}} in must
+
+
+def test_document_acl_values_are_whitespace_normalized(client, tmp_path,
+                                                        monkeypatch):
+    # the parser strips the ACL file values, the service strips the request
+    # values: " team-a " and " team-a " are the same scope value, and the
+    # identity clauses carry the stripped strings
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": [" team-a "],
+         "repo": [" org/own "]},
+    ])
+    store = FakeStore([_point("p0", path="src/a.py", kb="team-a",
+                              repo="org/own")])
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents",
+                    json={"source": "  git  ", "path": "  src/a.py  ",
+                          "repo": "  org/own  "},
+                    headers=_headers(TEAM_A_KEY))
+    assert r.status_code == 200
+    assert r.json()["found"] is True
+    must = store.scroll_calls[0]["flt"]["must"]
+    assert {"key": "kb", "match": {"any": ["team-a"]}} in must
+    assert {"key": "repo", "match": {"any": ["org/own"]}} in must
+    assert {"key": "source", "match": {"value": "git"}} in must
+    assert {"key": "path", "match": {"value": "src/a.py"}} in must
+    assert {"key": "repo", "match": {"value": "org/own"}} in must
+
+
+def test_document_scope_accepts_several_allowed_values(client, tmp_path,
+                                                        monkeypatch):
+    # a key allowed over two kbs reads documents of both; a third kb stays out
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "both", "key": TEAM_A_KEY, "kb": ["team-a", "team-b"]},
+    ])
+    store = FakeStore([
+        _point("p-a", path="src/a.py", kb="team-a"),
+        _point("p-b", path="src/b.py", kb="team-b"),
+        _point("p-c", path="src/c.py", kb="team-c"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    for path in ("src/a.py", "src/b.py"):
+        body = client.post("/documents",
+                           json={"source": "git", "path": path},
+                           headers=_headers(TEAM_A_KEY)).json()
+        assert body["found"] is True
+    body = client.post("/documents",
+                       json={"source": "git", "path": "src/c.py"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body == {"found": False, "document": None}
+    must = store.scroll_calls[0]["flt"]["must"]
+    assert {"key": "kb", "match": {"any": ["team-a", "team-b"]}} in must
+
+
+def test_document_point_without_the_scope_field_is_excluded(client, tmp_path,
+                                                             monkeypatch):
+    # a point with no kb payload at all cannot match a kb-scoped key: the
+    # storage query drops it (the same rule the real backends apply)
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    store = FakeStore([_point("p0", path="src/a.py")])  # no kb in the payload
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents",
+                       json={"source": "git", "path": "src/a.py"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body == {"found": False, "document": None}
+
+
+# --- the 403 / 401 / 400 contract of a scoped key (criterion 3) -------------------
+
+@pytest.mark.parametrize("path", ["/documents", "/documents/related"])
+def test_scoped_key_out_of_scope_repo_is_403_before_any_storage_read(
+        client, tmp_path, monkeypatch, path):
+    # an explicit out-of-scope repo is a 403 decided BEFORE the scroll, and
+    # the decision does not depend on the document existing
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "own", "key": TEAM_A_KEY, "repo": ["org/own"]},
+    ])
+    store = FakeStore([_point("p0", path="src/a.py", repo="other/x")])
+    monkeypatch.setattr(deps, "STORE", store)
+    body = {"source": "git", "path": "src/a.py", "repo": "other/x"}
+    r = client.post(path, json=body, headers=_headers(TEAM_A_KEY))
+    assert r.status_code == 403
+    assert "repo" in r.json()["detail"]
+    assert store.scroll_calls == []  # the storage was never touched
+    # the same 403 when the document does not exist at all
+    store.points = []
+    store.scroll_calls.clear()
+    r = client.post(path, json=body, headers=_headers(TEAM_A_KEY))
+    assert r.status_code == 403
+    assert store.scroll_calls == []
+
+
+def test_scoped_key_out_of_scope_source_is_403(client, tmp_path, monkeypatch):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "git-only", "key": TEAM_B_KEY, "source": ["git"]},
+    ])
+    store = FakeStore([])
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents",
+                    json={"source": "youtrack", "path": "src/a.py"},
+                    headers=_headers(TEAM_B_KEY))
+    assert r.status_code == 403
+    assert "source" in r.json()["detail"]
+    assert store.scroll_calls == []
+
+
+def test_documents_with_scoped_acl_still_require_a_known_key(client, tmp_path,
+                                                              monkeypatch):
+    # the ACL file does not change the auth contract: an unknown key and a
+    # missing key are 401 even next to scoped principals
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    monkeypatch.setattr(deps, "STORE", FakeStore([]))
+    body = {"source": "git", "path": "src/a.py"}
+    assert client.post("/documents", json=body,
+                       headers=_headers("nope")).status_code == 401
+    assert client.post("/documents", json=body).status_code == 401
+    assert client.post("/documents/related", json=body,
+                       headers=_headers("nope")).status_code == 401
+
+
+@pytest.mark.parametrize("path", ["/documents", "/documents/related"])
+def test_scoped_key_blank_params_are_400_not_403(client, tmp_path, monkeypatch,
+                                                  path):
+    # the required-param check comes FIRST: a blank source is a 400 even for
+    # a scoped key -- it never reaches the scope decision
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    store = FakeStore([])
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post(path, json={"source": "  ", "path": "src/a.py"},
+                    headers=_headers(TEAM_A_KEY))
+    assert r.status_code == 400
+    assert r.json()["detail"] == "source and path are required"
+    assert store.scroll_calls == []
+
+
+def test_unscoped_legacy_key_keeps_the_historical_filter(client, tmp_path,
+                                                          monkeypatch):
+    # with an ACL file loaded, the env key stays the full-access legacy
+    # principal: byte-identical filter (no scope clauses) and it reads the
+    # foreign-kb point exactly like before the scope existed
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    store = FakeStore([_point("p0", path="src/a.py", kb="team-b")])
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents",
+                    json={"source": "git", "path": "src/a.py"},
+                    headers=HEADERS)
+    assert r.status_code == 200
+    assert r.json()["found"] is True
+    assert store.scroll_calls[0]["flt"] == {"must": [
+        {"key": "source", "match": {"value": "git"}},
+        {"key": "path", "match": {"value": "src/a.py"}},
+    ]}
+
+
+# --- pagination and the cap under a scoped key (criterion 4) ----------------------
+
+def test_document_scoped_pagination_keeps_the_acl_on_every_page(
+        client, tmp_path, monkeypatch):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"],
+         "repo": ["org/repo"]},
+    ])
+    points = [_point(f"p{i}", chunk=i, text=f"c{i}", kb="team-a")
+              for i in range(5)]
+    store = FakeStore(points, pages=2)
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents",
+                    json={"source": "git", "path": "src/a.py",
+                          "repo": "org/repo"},
+                    headers=_headers(TEAM_A_KEY))
+    assert r.status_code == 200
+    doc = r.json()["document"]
+    assert doc["chunk_count"] == 5
+    assert doc["text"] == "\n".join(f"c{i}" for i in range(5))
+    assert doc["truncated"] is False
+    # every page of the scroll carries the forced scope clauses AND the
+    # exact identity conditions (the offset stays the last seen id)
+    assert [c["offset"] for c in store.scroll_calls] == [None, "p1", "p3"]
+    for call in store.scroll_calls:
+        must = call["flt"]["must"]
+        assert {"key": "kb", "match": {"any": ["team-a"]}} in must
+        assert {"key": "repo", "match": {"any": ["org/repo"]}} in must
+        assert {"key": "source", "match": {"value": "git"}} in must
+        assert {"key": "path", "match": {"value": "src/a.py"}} in must
+        assert {"key": "repo", "match": {"value": "org/repo"}} in must
+
+
+def test_document_scoped_max_chars_clamp_is_unchanged(client, tmp_path,
+                                                       monkeypatch):
+    # the clamp contract of the unscoped path holds for a scoped key too
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    monkeypatch.setattr(settings, "DOCUMENT_MAX_CHARS", 20)
+    store = FakeStore([_point("p0", text="x" * 60, kb="team-a")])
+    monkeypatch.setattr(deps, "STORE", store)
+    doc = client.post("/documents",
+                      json={"source": "git", "path": "src/a.py",
+                            "max_chars": 50},
+                      headers=_headers(TEAM_A_KEY)).json()["document"]
+    assert doc["text"] == "x" * 20  # clamped down to the cap
+    assert doc["text_chars"] == 20
+    assert doc["truncated"] is True
+
+
+# --- /documents/related under a scoped key (criterion 5) --------------------------
+
+def test_related_scoped_key_foreign_document_is_empty(client, tmp_path,
+                                                       monkeypatch):
+    # the source document lives in team-b's kb: for team-a it does not
+    # exist -- empty sections, similar_error null, nothing launched
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    _write_graph(tmp_path, {"src/a.py": ["src/b.py"]})
+    store = FakeStore([_point("p0", path="src/a.py", kb="team-b", title="A")])
+    monkeypatch.setattr(deps, "STORE", store)
+    calls = _stub_search(monkeypatch, results=[])
+    r = client.post("/documents/related",
+                    json={"source": "git", "path": "src/a.py",
+                          "repo": "org/repo"},
+                    headers=_headers(TEAM_A_KEY))
+    assert r.status_code == 200
+    assert r.json() == {"found": False, "graph": [], "similar": [],
+                        "similar_error": None}
+    assert calls == []  # the similar lookup never launched
+
+
+def test_related_scoped_key_hides_foreign_graph_neighbours(client, tmp_path,
+                                                            monkeypatch):
+    # one repo, two knowledge bases (and one graph neighbour with no point
+    # at all): team-a sees only the neighbour its own scope proves
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    _write_graph(tmp_path, {
+        "src/a.py": ["src/b.py", "src/c.py", "src/ghost.py"],  # out links
+        "src/d.py": ["src/a.py"],  # in link
+    })
+    store = FakeStore([
+        _point("p-a", path="src/a.py", kb="team-a", title="A"),
+        _point("p-c", path="src/c.py", kb="team-a"),
+        _point("p-b", path="src/b.py", kb="team-b"),
+        _point("p-d", path="src/d.py", kb="team-b"),
+        # src/ghost.py has no point in any kb: unprovable, must stay hidden
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    _stub_search(monkeypatch, results=[])
+    body = client.post("/documents/related",
+                       json={"source": "git", "path": "src/a.py",
+                             "repo": "org/repo"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["found"] is True
+    assert body["graph"] == [{"path": "src/c.py", "direction": "out"}]
+    # the document probe (with payload) ran first, then one availability
+    # probe per capped neighbour: single point, no payload, scoped filter
+    probes = [c for c in store.scroll_calls if c["with_payload"] is False]
+
+    def _probe_path(call):
+        return next(cl["match"]["value"] for cl in call["flt"]["must"]
+                    if cl["key"] == "path")
+
+    # the probes follow the (path, direction) edge order
+    assert [_probe_path(c) for c in probes] == [
+        "src/b.py", "src/c.py", "src/d.py", "src/ghost.py"]
+    for call in probes:
+        assert call["limit"] == 1
+        must = call["flt"]["must"]
+        assert {"key": "kb", "match": {"any": ["team-a"]}} in must
+        assert {"key": "source", "match": {"value": "git"}} in must
+        assert {"key": "repo", "match": {"value": "org/repo"}} in must
+    assert store.scroll_calls[0]["with_payload"] is True  # the document probe
+
+
+def test_related_unscoped_key_sees_the_full_graph_without_probes(
+        client, tmp_path, monkeypatch):
+    # the legacy key: the graph stays complete (graph.json only, even for a
+    # foreign kb and a ghost neighbour) and no probe ever runs -- the
+    # historical behaviour byte-for-byte
+    _write_graph(tmp_path, {
+        "src/a.py": ["src/b.py", "src/c.py", "src/ghost.py"],
+        "src/d.py": ["src/a.py"],
+    })
+    store = FakeStore([
+        _point("p-a", path="src/a.py", kb="team-a", title="A"),
+        _point("p-c", path="src/c.py", kb="team-a"),
+        _point("p-b", path="src/b.py", kb="team-b"),
+        _point("p-d", path="src/d.py", kb="team-b"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    _stub_search(monkeypatch, results=[])
+    body = client.post("/documents/related",
+                       json={"source": "git", "path": "src/a.py",
+                             "repo": "org/repo"},
+                       headers=HEADERS).json()
+    assert body["found"] is True
+    assert body["graph"] == [
+        {"path": "src/b.py", "direction": "out"},
+        {"path": "src/c.py", "direction": "out"},
+        {"path": "src/d.py", "direction": "in"},
+        {"path": "src/ghost.py", "direction": "out"},
+    ]
+    # the single document probe is the only scroll: no neighbour probes
+    assert len(store.scroll_calls) == 1
+    assert store.scroll_calls[0]["with_payload"] is True
+
+
+class _ProbeFailStore(FakeStore):
+    """FakeStore where every payload-less scroll (the neighbour probe) fails.
+
+    The document probe (with payload) still answers, so the test can prove
+    the fail-safe policy: a failing probe proves nothing and hides the
+    neighbour instead of disclosing it.
+    """
+
+    def scroll(self, collection, flt=None, limit=10, with_payload=True,
+               offset=None):
+        if not with_payload:
+            raise QdrantError("POST", "/collections/code/points/scroll",
+                              500, "boom")
+        return super().scroll(collection, flt, limit, with_payload, offset)
+
+
+def test_related_scoped_probe_failure_hides_the_neighbour(client, tmp_path,
+                                                           monkeypatch):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    _write_graph(tmp_path, {"src/a.py": ["src/b.py"]})
+    store = _ProbeFailStore([
+        _point("p-a", path="src/a.py", kb="team-a", title="A"),
+        _point("p-b", path="src/b.py", kb="team-a"),
+    ])
+    monkeypatch.setattr(deps, "STORE", store)
+    _stub_search(monkeypatch, results=[])
+    body = client.post("/documents/related",
+                       json={"source": "git", "path": "src/a.py",
+                             "repo": "org/repo"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["found"] is True  # the document itself probed fine
+    assert body["graph"] == []  # the neighbour stays hidden: the probe failed
+    assert body["similar_error"] is None
+
+
+# --- the tenant isolation mode (criterion 7, tenant part) -------------------------
+
+def test_document_tenant_reads_only_the_keys_collections(client, tmp_path,
+                                                          monkeypatch):
+    monkeypatch.setattr(config, "TENANT_ISOLATION", True)
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "alpha", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    store = TenantFakeStore({
+        tenant.tenant_collection("team-a"): [
+            _point("p-a", path="src/a.py", kb="team-a", text="a-text")],
+        tenant.tenant_collection("team-b"): [
+            _point("p-b", path="src/a.py", kb="team-b", text="b-text")],
+        config.COLLECTION: [
+            _point("p-s", path="src/a.py", kb="team-a", text="shared-text")],
+    })
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents",
+                       json={"source": "git", "path": "src/a.py"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["found"] is True
+    assert body["document"]["text"] == "a-text"
+    # the fan-out touched exactly the key's tenant collection: neither the
+    # foreign tenant nor the shared one was scrolled
+    assert [c["collection"] for c in store.scroll_calls] == [
+        tenant.tenant_collection("team-a")]
+    must = store.scroll_calls[0]["flt"]["must"]
+    assert {"key": "kb", "match": {"any": ["team-a"]}} in must
+
+
+def test_document_tenant_fanout_dedups_the_same_id(client, tmp_path,
+                                                    monkeypatch):
+    # a two-kb key fans out over both tenant collections; the same point id
+    # (content-addressed chunks) dedups: the first collection wins
+    monkeypatch.setattr(config, "TENANT_ISOLATION", True)
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "alpha", "key": TEAM_A_KEY, "kb": ["team-a", "team-b"]},
+    ])
+    store = TenantFakeStore({
+        tenant.tenant_collection("team-a"): [
+            _point("p1", path="src/a.py", kb="team-a", chunk=0,
+                   text="a-copy")],
+        tenant.tenant_collection("team-b"): [
+            _point("p1", path="src/a.py", kb="team-b", chunk=0,
+                   text="b-copy")],
+    })
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents",
+                       json={"source": "git", "path": "src/a.py"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["found"] is True
+    doc = body["document"]
+    assert doc["chunk_count"] == 1  # the second occurrence dedups
+    assert doc["text"] == "a-copy"  # the first collection wins
+    assert [c["collection"] for c in store.scroll_calls] == [
+        tenant.tenant_collection("team-a"),
+        tenant.tenant_collection("team-b")]
+
+
+def test_related_tenant_probe_and_neighbours_stay_in_scope(client, tmp_path,
+                                                            monkeypatch):
+    monkeypatch.setattr(config, "TENANT_ISOLATION", True)
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "alpha", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    _write_graph(tmp_path, {"src/a.py": ["src/b.py", "src/c.py"]})
+    store = TenantFakeStore({
+        tenant.tenant_collection("team-a"): [
+            _point("p-a", path="src/a.py", kb="team-a", title="A"),
+            _point("p-c", path="src/c.py", kb="team-a")],
+        tenant.tenant_collection("team-b"): [
+            _point("p-b", path="src/b.py", kb="team-b")],
+    })
+    monkeypatch.setattr(deps, "STORE", store)
+    _stub_search(monkeypatch, results=[])
+    body = client.post("/documents/related",
+                       json={"source": "git", "path": "src/a.py",
+                             "repo": "org/repo"},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["found"] is True
+    # the foreign tenant neighbour is hidden, the own one is disclosed
+    assert body["graph"] == [{"path": "src/c.py", "direction": "out"}]
+    # every call (the document probe and the neighbour probes) stayed
+    # inside the key's tenant collection
+    assert {c["collection"] for c in store.scroll_calls} == {
+        tenant.tenant_collection("team-a")}
+
+
+def test_doc_collections_tenant_mode_requires_a_kb_scope(monkeypatch):
+    # the startup gate keeps kb-less keys out of the running service; if one
+    # ever reached the surface, the collection resolution fails loudly
+    # instead of reading a foreign collection (the booby-trapped store makes
+    # "read first" impossible: any scroll would fail the test)
+    monkeypatch.setattr(config, "TENANT_ISOLATION", True)
+    store = FakeStore([])
+    monkeypatch.setattr(deps, "STORE", store)
+    with pytest.raises(acl.AclError):
+        documents_svc.run_document("git", "src/a.py",
+                                   principal=Principal(name="kb-less"))
+    with pytest.raises(acl.AclError):
+        documents_svc._doc_collections(None)
+    assert store.scroll_calls == []
+
+
+def test_doc_collections_isolation_off_is_the_shared_collection(monkeypatch):
+    # off (the default): one collection for every principal, including the
+    # scoped ones -- the historical single-collection behaviour
+    monkeypatch.setattr(config, "TENANT_ISOLATION", False)
+    assert documents_svc._doc_collections(None) == [config.COLLECTION]
+    scoped = Principal(name="team-a", kb=("team-a",))
+    assert documents_svc._doc_collections(scoped) == [config.COLLECTION]

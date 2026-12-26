@@ -40,9 +40,10 @@ def _channel(request: Request) -> str:
 
 @router.post("/documents")
 def get_document(request: Request, req: DocumentRequest):
-    check_key(request)
+    principal = check_key(request)
     return documents_svc.run_document(req.source, req.path, repo=req.repo,
-                                      max_chars=req.max_chars)
+                                      max_chars=req.max_chars,
+                                      principal=principal)
 
 
 @router.post("/documents/related")
