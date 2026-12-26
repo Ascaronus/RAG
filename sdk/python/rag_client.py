@@ -79,8 +79,16 @@ class RagClient:
         max_tokens: int | None = None,
         filters: dict | None = None,
         hybrid: bool | None = None,
+        providers: list[str] | None = None,
     ) -> dict:
-        """POST /search. Returns the full search payload (results, budget, stats)."""
+        """POST /search. Returns the full search payload (results, budget, stats).
+
+        ``providers`` selects the retrieval providers to search (names from
+        the configured plan: the built-in pipeline and/or external engines).
+        Omit it for the plan's default selection; a multi-provider answer
+        carries a ``providers`` routing section and per-hit ``provider`` /
+        ``sources`` provenance.
+        """
         body: dict[str, Any] = {"query": query, "top_k": top_k}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
@@ -88,6 +96,8 @@ class RagClient:
             body["filters"] = filters
         if hybrid is not None:
             body["hybrid"] = hybrid
+        if providers is not None:
+            body["providers"] = providers
         return self._request("POST", "/search", body)
 
     def search_texts(self, query: str, **kwargs: Any) -> list[dict]:
@@ -97,6 +107,14 @@ class RagClient:
     def status(self) -> dict:
         """POST /status. Collection stats, facets, search config."""
         return self._request("POST", "/status")
+
+    def retrieval_providers(self, check: bool = False) -> dict:
+        """GET /retrieval/providers. Provider registry, capabilities and state.
+
+        ``check`` adds an availability probe per provider.
+        """
+        path = "/retrieval/providers?check=1" if check else "/retrieval/providers"
+        return self._request("GET", path)
 
     def health(self) -> dict:
         """GET /health. Liveness and version (no key required, but harmless)."""

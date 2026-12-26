@@ -190,7 +190,7 @@ search_code(query: str, repo: str = "", source: str = "", kb: str = "",
 search(query: str, source: str = "", kind: str = "", repo: str = "",
        kb: str = "", path_prefix: str = "", history: str = "",
        limit: int = 3, max_tokens: int = 2048, hybrid: bool = False,
-       model: str = "", models: str = "") -> str
+       model: str = "", models: str = "", providers: str = "") -> str
 ```
 
 Тот же поиск, что и `search_code`, но с полным набором фильтров API:
@@ -202,7 +202,12 @@ search(query: str, source: str = "", kind: str = "", repo: str = "",
 - `history` — `""` (дефолт — API-значение `current`, только актуальное
   состояние), `"history"` (только точки истории), `"all"` (и те, и другие);
   любые другие значения считаются неустановленными и ключ не отправляется;
-- `model` / `models` — выбор модели эмбеддингов, семантика как у `search_code`.
+- `model` / `models` — выбор модели эмбеддингов, семантика как у `search_code`;
+- `providers` — имена провайдеров поиска из настроенного плана через запятую
+  (`local` и/или внешние RAG-движки): поиск идёт во встроенном пайплайне и/или
+  внешних движках одновременно. Пустая строка — default-выборка плана.
+  Многорежим добавляет в ответ отчёт о маршрутизации и провенанс хитов;
+  подробности — [RETRIEVAL.md](RETRIEVAL.md).
 
 Во вложенный `filters` попадают только непустые (после strip) значения;
 форма ответа идентична `search_code`.

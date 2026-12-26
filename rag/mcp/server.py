@@ -197,11 +197,18 @@ def _fmt_hit(h: dict) -> str:
         bits.insert(0, h["source"])
     if h.get("kind"):
         bits.insert(1, h["kind"])
+    if h.get("provider"):
+        bits.insert(0, f"provider={h['provider']}")
     out = [f"### {where}  ({', '.join(bits)})"]
     if h.get("title"):
         out.append(h["title"])
     out.append((h.get("url") or "").strip() or f"commit {h.get('commit', '')}".strip())
     out.append((h.get("text") or "").strip())
+    sources = h.get("sources") or []
+    if len(sources) > 1:
+        # merged from several engines: keep every origin visible
+        out.append("merged from: " + ", ".join(
+            f"{s.get('provider', '?')}#{s.get('rank', '?')}" for s in sources))
     if h.get("truncated"):
         out.append("[fragment truncated by token budget]")
     return "\n".join(x for x in out if x)
@@ -265,7 +272,8 @@ def _wrap_untrusted(hits: list[dict], res: dict) -> str:
     """
     total = len(hits)
     footer = (f"[context: {res.get('tokens', '?')} tokens of budget "
-              f"{res.get('budget', '?')}; hybrid={res.get('hybrid', False)}]")
+              f"{res.get('budget', '?')}; hybrid={res.get('hybrid', False)}"
+              f"{_providers_note(res)}]")
     blocks = []
     for i, h in enumerate(hits, start=1):
         meta = (f"[source={_meta_value(h, 'source')} repo={_meta_value(h, 'repo')} "
@@ -387,7 +395,8 @@ def _render_search(res: dict) -> str:
     if UNTRUSTED_MARK:
         return _wrap_untrusted(raw, res)
     footer = (f"[context: {res.get('tokens', '?')} tokens of budget "
-              f"{res.get('budget', '?')}; hybrid={res.get('hybrid', False)}]")
+              f"{res.get('budget', '?')}; hybrid={res.get('hybrid', False)}"
+              f"{_providers_note(res)}]")
     return "\n\n".join(_fmt_hit(h) for h in raw) + "\n\n" + footer
 
 
@@ -401,6 +410,11 @@ def _split_model_list(models: str) -> list[str]:
     return names
 
 
+# The provider splitter is the model splitter: both are comma-separated
+# name lists with the same trimming/dedup rules (one implementation).
+_split_provider_list = _split_model_list
+
+
 def _model_keys(model: str, models: str) -> dict:
     """Top-level model selection keys for /search, present only when actually set."""
     keys: dict = {}
@@ -411,6 +425,29 @@ def _model_keys(model: str, models: str) -> dict:
     if names:
         keys["models"] = names
     return keys
+
+
+def _provider_keys(providers: str) -> dict:
+    """The ``providers`` selection key for /search, present only when set."""
+    names = _split_provider_list(providers)
+    return {"providers": names} if names else {}
+
+
+def _providers_note(res: dict) -> str:
+    """The routing info of a multi-provider answer, as a footer note.
+
+    Empty string when the response carries no ``providers`` section (the
+    historical local-only shape renders byte-for-byte unchanged); otherwise
+    a compact ``; providers=a,b (partial)`` tail for the budget footer.
+    """
+    p = res.get("providers") or {}
+    if not p:
+        return ""
+    used = ",".join(p.get("used") or []) or "none"
+    note = f"; providers={used}"
+    if p.get("partial"):
+        note += " (partial)"
+    return note
 
 
 def _search_preset(query: str, filters: dict, limit: int, max_tokens: int,
@@ -451,11 +488,13 @@ def _fmt_freshness(key: str, entry: dict) -> str:
 def search(query: str, source: str = "", kind: str = "", repo: str = "",
            kb: str = "", path_prefix: str = "", history: str = "",
            limit: int = 3, max_tokens: int = 2048, hybrid: bool = False,
-           model: str = "", models: str = "") -> str:
+           model: str = "", models: str = "", providers: str = "") -> str:
     """Universal search over every indexed source — the full API filter surface.
 
     Like search_code plus kind/path_prefix/history; non-empty filters ride
     nested; hybrid adds the BM25 channel; model/models pick the embedding plan.
+    providers (comma-separated names from the configured retrieval plan)
+    searches the built-in pipeline and/or external RAG engines at once.
     Values and examples: docs/MCP.md.
     """
     payload = {"query": query, "top_k": max(1, min(limit, 20)), "max_tokens": max_tokens}
@@ -475,6 +514,7 @@ def search(query: str, source: str = "", kind: str = "", repo: str = "",
     if hybrid:
         payload["hybrid"] = True
     payload.update(_model_keys(model, models))
+    payload.update(_provider_keys(providers))
     return _render_search(_api("/search", payload))
 
 

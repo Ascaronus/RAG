@@ -19,7 +19,7 @@ CPU/RAM и docker-операции по allow-list. Каталог эндпои�
 
 ```mermaid
 flowchart LR
-    web[web (rag-web)] -->|pause.json trigger.json rerank.json resources.json users.json schedule.json sources.json mcp_tools.json models.json audit.jsonl| vol[(том rag-control)]
+    web[web (rag-web)] -->|pause.json trigger.json rerank.json resources.json users.json schedule.json sources.json mcp_tools.json models.json retrieval_providers.json audit.jsonl| vol[(том rag-control)]
     vol -->|читает| idx[indexer (rag-indexer)]
     vol -->|читает| api[api (rag-api)]
     vol -->|читает| mcp[mcp (rag-mcp)]
@@ -44,6 +44,7 @@ flowchart LR
 | `sources.json` | web | indexer | отключённые источники: `{"version": 1, "disabled": [...], "updated_at", "updated_by"}` |
 | `mcp_tools.json` | web | mcp | набор MCP tools: `{"version": 1, "tools": [...], "updated_at", "updated_by"}` |
 | `models.json` | web | indexer, web | план моделей эмбеддингов: `{"version": 1, "models": [{"name", "model", "dim", "default"?, "collection"?}, ...], "updated_at", "updated_by"}` |
+| `retrieval_providers.json` | web | api, web | план провайдеров поиска: `{"version": 1, "providers": [...], "defaults"?, "updated_at", "updated_by"}` |
 | `audit.jsonl` | web | web | append-only аудит команд (см. ниже) |
 
 В `docker-compose.yml` том смонтирован так: `web` — на запись, `indexer` — на
@@ -52,10 +53,11 @@ read-only (`rag-control:/control:ro`).
 
 ## Конфигурационные файлы: приоритет и fail-safe
 
-`users.json`, `schedule.json`, `sources.json`, `mcp_tools.json` и `models.json` —
-не команды, а конфигурация: панель (web) единственный писатель, потребители
-перечитывают файлы по stat с TTL 5 секунд (паттерн горячего reload ACL-стора).
-Правила одни для всех файлов, с MCP-исключением ниже:
+`users.json`, `schedule.json`, `sources.json`, `mcp_tools.json`, `models.json`
+и `retrieval_providers.json` — не команды, а конфигурация: панель (web)
+единственный писатель, потребители перечитывают файлы по stat с TTL 5 секунд
+(паттерн горячего reload ACL-стора). Правила одни для всех файлов, с
+MCP-исключением ниже:
 
 - приоритет значений для обычных полей: control-файл > переменная окружения >
   дефолт кода; отсутствие поля в файле — откат к env/дефолту. Для
@@ -94,6 +96,13 @@ read-only (`rag-control:/control:ro`).
   приоритет control-файла над env; индексатор применяет план только при
   старте, поэтому смена плана требует перезапуска индексатора и полной
   переиндексации; чтение состояния — `GET/PUT /control/models` панели;
+- `retrieval_providers.json` — план провайдеров поиска (панельный аналог
+  `RAG_RETRIEVAL_PROVIDERS`): записи валидируются строгими правилами
+  контракта (`parse_retrieval_plan` — теми же, что API применяет на каждом
+  поиске) при записи из панели; приоритет control-файла над env, битый файл
+  откатывается к env-базе; смена применяется API без рестарта (TTL-кэш
+  чтения); чтение состояния — `GET/PUT /control/retrieval` панели;
+  подробности — [RETRIEVAL.md](RETRIEVAL.md);
 - `users.json` — см. [WEB-PANEL.md](WEB-PANEL.md) (раздел «Пользователи в
   панели»): слияние с env `RAG_WEB_USERS`, приоритет env-имён, защита от
   lockout последнего `manage`-пользователя.
@@ -231,7 +240,8 @@ ALLOWED_SERVICES = frozenset({"qdrant", "indexer", "api", "mcp", "web"})
 `docker_stop`, `docker_restart`, `docker_status`, `resources_apply`,
 `acl_key_create`, `acl_key_update`, `acl_key_delete`, `acl_key_rotate`,
 `user_create`, `user_update`, `user_delete`, `schedule_update`,
-`sources_update`, `mcp_tools_update`, `backup_create`, `backup_restore`,
+`sources_update`, `mcp_tools_update`, `models_update`, `retrieval_update`,
+`backup_create`, `backup_restore`,
 а также системная запись `users_reload_error`),
 `params`, `initiator` (логин пользователя), `command_id`, `result`
 (`ok` | `error` | `partial` | `rejected`). Чтение — `GET /control/audit`
@@ -289,6 +299,7 @@ ALLOWED_SERVICES = frozenset({"qdrant", "indexer", "api", "mcp", "web"})
 - [MONITORING.md](MONITORING.md) — журнал событий, метрики, heartbeat
 - [INDEXING.md](INDEXING.md) — цикл индексации и расписание
 - [API.md](API.md) — `/status`, `/search`, `/metrics` REST API
+- [RETRIEVAL.md](RETRIEVAL.md) — провайдеры поиска и их план в control-томе
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — диагностика типовых проблем
 - [SECURITY.md](../SECURITY.md) — политика безопасности проекта
 - Корень: [`../docker-compose.yml`](../docker-compose.yml),

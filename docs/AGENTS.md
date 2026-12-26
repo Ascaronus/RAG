@@ -29,7 +29,7 @@
 | Инструмент | Параметры | Что делает |
 |---|---|---|
 | `search_code` | `query`, `repo=""`, `source=""`, `kb=""`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""` | поиск по индексу, `limit` ограничена 1..20 |
-| `search` | `query`, `source=""`, `kind=""`, `repo=""`, `kb=""`, `path_prefix=""`, `history=""`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""` | универсальный поиск: полный набор фильтров API |
+| `search` | `query`, `source=""`, `kind=""`, `repo=""`, `kb=""`, `path_prefix=""`, `history=""`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""`, `providers=""` | универсальный поиск: полный набор фильтров API; `providers` — имена провайдеров поиска через запятую (встроенный `local` и/или внешние RAG-движки; см. [RETRIEVAL.md](RETRIEVAL.md)) |
 | `search_issues` | `query`, `source=""`, `limit=3`, `max_tokens=2048`, `hybrid=false` | карточки задач и дефектов (пресет `kind="issue"`) |
 | `search_test_cases` | те же, что у `search_issues` | карточки тест-кейсов (пресет `kind="testcase"`) |
 | `search_documents` | те же, что у `search_issues` | документы и страницы (пресет `kind=["document","page"]`) |
@@ -672,8 +672,8 @@ principal этого ключа — его скоупы принуждает API
 
 ### Конфигурация и пользователи в панели (control-файлы)
 
-Панель управляет не только командами индексации, но и конфигурацией: четыре
-control-файла на томе `rag-control` (каталог `RAG_CONTROL_DIR`, в контейнере
+Панель управляет не только командами индексации, но и конфигурацией: шесть
+control-файлов на томе `rag-control` (каталог `RAG_CONTROL_DIR`, в контейнере
 `/control`), формат version 1, запись атомарная (web — единственный писатель):
 
 | Файл | Читатель | Назначение |
@@ -682,6 +682,8 @@ control-файла на томе `rag-control` (каталог `RAG_CONTROL_DIR`
 | `schedule.json` | indexer | расписание: `{"version", "interval_sec"?, "window"?, "sync_on_start"?, "updated_at", "updated_by"}` |
 | `sources.json` | indexer | отключённые источники: `{"version", "disabled": [...], ...}` |
 | `mcp_tools.json` | mcp | набор MCP tools: `{"version", "tools": [...], ...}` |
+| `models.json` | indexer, web | план моделей эмбеддингов: `{"version", "models": [...], ...}` |
+| `retrieval_providers.json` | api, web | план провайдеров поиска: `{"version", "providers": [...], "defaults"?, ...}` |
 
 Общие правила приоритета и fail-safe (подробности —
 [CONTROL.md](CONTROL.md), раздел «Конфигурационные файлы»): для обычных полей
@@ -703,7 +705,10 @@ control-файл > переменная окружения > дефолт код
 его state и данные сохраняются); `GET/PUT /control/mcp-tools` (набор tools
 или сброс `{"all": true}`; контрольный список только сужает env baseline,
 вызов отключённого инструмента отклоняется до handler/backend ошибкой
-`tool disabled by control configuration`);
+`tool disabled by control configuration`); `GET/PUT /control/models` (план
+моделей эмбеддингов; смена требует рестарта индексатора и полной
+переиндексации); `GET/PUT /control/retrieval` (план провайдеров поиска;
+смена применяется API без рестарта, подробности — [RETRIEVAL.md](RETRIEVAL.md));
 `GET /control/backups`, `POST /control/backups`,
 `POST /control/backups/{name}/restore` (бандлы `rag.backup` на отдельном томе
 `rag-backups`, команды — фиксированный argv через `docker exec` в контейнере
@@ -713,8 +718,9 @@ api, восстановление требует `{"confirm": true}`); `GET /con
 только чтение, значения ключей не возвращаются).
 
 Операции аудируются (`user_create`/`user_update`/`user_delete`,
-`schedule_update`, `sources_update`, `mcp_tools_update`, `backup_create`,
-`backup_restore`); секреты (хэши, пароли, ключи) в аудит не попадают.
+`schedule_update`, `sources_update`, `mcp_tools_update`, `models_update`,
+`retrieval_update`, `backup_create`, `backup_restore`); секреты (хэши,
+пароли, ключи) в аудит не попадают.
 
 ### Недоверенный контекст (`RAG_UNTRUSTED_MARK`)
 

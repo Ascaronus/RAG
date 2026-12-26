@@ -111,6 +111,7 @@ The search combines meaning-based matching with keyword matching, including file
 | REST, MCP and SDKs | Connect AI agents and custom applications: the MCP server exposes 13 tools, 2 resources and 2 prompts ([MCP guide](docs/MCP.md)); Python and TypeScript clients and ready-to-use configuration snippets come from the management API. |
 | Qdrant or SQLite | Use Qdrant as the default vector store or choose SQLite for smaller installations, subject to its limitations. |
 | Swappable search components | Embedding backends (the local model or an external OpenAI-compatible API), the reranker and document processors sit behind provider interfaces and a registry, so a component can be replaced without touching the search core. Document formats (ODF, RTF, EPUB, images through an OCR endpoint) plug in the same way. Details: [docs/PROVIDERS.md](docs/PROVIDERS.md). |
+| External retrieval engines | `POST /search` can route to the built-in pipeline and/or external RAG engines behind one versioned retrieval contract: a provider plan, parallel fan-out under a shared deadline, a circuit breaker, an ACL gate before any outbound call, and merged results (cross-provider dedup + RRF). Switching engines is configuration, not code; without a plan the response shape stays byte-for-byte unchanged. Details: [docs/RETRIEVAL.md](docs/RETRIEVAL.md). |
 | Unified document pipeline | PDF, Office (DOCX/XLSX/PPTX), ODF, RTF and EPUB feed one text pipeline: document metadata (title, author, dates) becomes searchable, PDF pages carry markers, and Excel formulas are extracted together with cached values; scanned pages and embedded Word images are recognized through an optional OCR endpoint — any external service or the bundled local Tesseract sidecar (compose profile `ocr`). Details: [docs/INDEXING.md](docs/INDEXING.md). |
 | Distributed indexing | Multiple indexing workers can share source processing when needed. |
 | Management and observability | Service and resource management APIs, audit logs, metrics, notifications, backups and restore. See the management section below. |
@@ -239,6 +240,7 @@ Guides for installing, configuring, operating and extending RAG.
 | [Architecture](docs/ARCHITECTURE.md) | Components, service interactions and diagrams |
 | [ADR-0001: Per-tenant index isolation](docs/adr/0001-per-tenant-index-isolation.md) | Design record: separate Qdrant collections per tenant |
 | [ADR-0002: No new services for multi-tenancy](docs/adr/0002-no-new-services-for-multi-tenancy.md) | Design record: multi-tenancy stays within the existing services |
+| [ADR-0003: Universal retrieval provider interface](docs/adr/0003-universal-retrieval-providers.md) | Design record: one versioned contract for the built-in pipeline and external RAG engines |
 | [Configuration](docs/CONFIGURATION.md) | Environment variables and configuration examples |
 | [REST API](docs/API.md) | Endpoints, request and response examples |
 | [MCP](docs/MCP.md) | Connect AI assistants and MCP clients |
@@ -247,6 +249,7 @@ Guides for installing, configuring, operating and extending RAG.
 | [Search engine](docs/SEARCH.md) | Semantic and hybrid search, ranking and caching |
 | [Indexing](docs/INDEXING.md) | Data processing, deduplication and update schedules |
 | [Providers](docs/PROVIDERS.md) | Swappable embedding backends, reranker and document processors |
+| [Retrieval providers](docs/RETRIEVAL.md) | Universal interface: the built-in pipeline and external RAG engines under one contract |
 | [Monitoring](docs/MONITORING.md) | Metrics, logs, Grafana, Prometheus, Loki and notifications |
 | [Service control](docs/CONTROL.md) | Service operations and indexing control |
 | [Web panel backend](docs/WEB-PANEL.md) | Management API, authentication and permissions |

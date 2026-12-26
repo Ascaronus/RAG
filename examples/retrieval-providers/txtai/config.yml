@@ -1,0 +1,31 @@
+# txtai configuration for the reference retrieval-provider example.
+#
+# Start the API with (default port 8000):
+#   CONFIG=config.yml TOKEN=<sha256 hex digest of the bearer token> \
+#     uvicorn --host 0.0.0.0 txtai.api:app
+#
+# TOKEN holds the SHA-256 hex DIGEST of the bearer token, not the token
+# itself: clients send the plain token in `Authorization: Bearer <token>`,
+# the server hashes it and compares the digests. Without TOKEN the API is
+# fully open - never run that beyond a local throwaway experiment.
+
+# Index directory: the vector index and the content database are stored
+# here as subdirectories (embeddings/, documents/, ...). Persist it with a
+# volume so the index survives container recreation.
+path: /data/index
+
+# Allow writes through the API (POST /add, GET /index, GET /upsert).
+# Without it every write endpoint answers 403.
+writable: true
+
+# Embeddings index backed by a small multilingual sentence-transformers
+# model. The model downloads from the Hugging Face Hub on first start and
+# is cached under $HF_HOME - mount a volume there to avoid re-downloading
+# on every container recreation.
+embeddings:
+  path: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+  # Content storage (SQLite). REQUIRED for this example: without it the
+  # /search answer carries only id/score, and the retrieval adapter's
+  # evidence rule (a hit must carry a text fragment) drops every hit.
+  # With it, every result is a dict with id, text and score.
+  content: true

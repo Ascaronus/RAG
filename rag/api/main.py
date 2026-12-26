@@ -36,12 +36,13 @@ from fastapi import FastAPI
 
 from rag import __version__, config, events, quotas
 from rag.api import deps, settings
-from rag.api.routes import documents, health, metrics, search, status
+from rag.api.routes import documents, health, metrics, retrieval, search, status
 
 app = FastAPI(title="RAG API", version=__version__)
 app.include_router(health.router)
 app.include_router(status.router)
 app.include_router(search.router)
+app.include_router(retrieval.router)
 app.include_router(documents.router)
 app.include_router(metrics.router)
 
@@ -55,12 +56,14 @@ app.include_router(metrics.router)
 # query: the byte-for-byte historical behaviour. The settings are read live
 # from rag.config, so a flip is honored without a restart.
 #
-# Scope: /search, /status and the document surface /documents +
-# /documents/related (the contract's keyed endpoints). /health has no
+# Scope: /search, /status, the document surface /documents +
+# /documents/related and the retrieval registry /retrieval/providers (the
+# contract's keyed endpoints). /health has no
 # key (never limited); /metrics is left unlimited on purpose -- monitoring
 # scrapers must not be rate-limited (the contract grants the discretion).
 
-_QUOTA_PATHS = frozenset({"/search", "/status", "/documents", "/documents/related"})
+_QUOTA_PATHS = frozenset({"/search", "/status", "/documents", "/documents/related",
+                          "/retrieval/providers"})
 
 
 def _seconds_to_utc_midnight() -> int:

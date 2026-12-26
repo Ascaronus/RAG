@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "defaults": {
+    "providers": ["local", "txtai"],
+    "deadline_sec": 20,
+    "max_concurrent": 3
+  },
+  "providers": [
+    { "name": "local", "kind": "local" },
+    {
+      "name": "txtai",
+      "kind": "http_json",
+      "enabled": true,
+      "config": {
+        "base_url": "http://rag-txtai:8000",
+        "search_path": "/search",
+        "method": "GET",
+        "query_param": "query",
+        "limit_param": "limit",
+        "results_path": "",
+        "fields": { "id": "id", "text": "text", "score": "score", "url": "" },
+        "auth": { "type": "bearer", "token_env": "TXTAI_RETRIEVAL_TOKEN" },
+        "policy": {
+          "allow_http": true,
+          "allowed_hosts": ["rag-txtai"],
+          "max_attempts": 2
+        }
+      }
+    }
+  ]
+}

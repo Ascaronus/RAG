@@ -63,7 +63,8 @@ from pydantic import BaseModel
 from rag import __version__, control, events, plugins
 from rag.web import (acl_keys, auth, backups, clients, dockerctl, events_view,
                      mcp_tools_view, models_view, progress, processors_view,
-                     proxy, resources, schedule_view, sources_view, users)
+                     proxy, resources, retrieval_view, schedule_view,
+                     sources_view, users)
 
 
 @asynccontextmanager
@@ -636,6 +637,12 @@ class ModelsUpdateBody(BaseModel):
     all: bool = False                 # true removes models.json (env applies)
 
 
+class RetrievalUpdateBody(BaseModel):
+    providers: list[dict] | None = None  # the full plan (strict-validated)
+    defaults: dict | None = None         # default selection + routing limits
+    all: bool = False                    # true removes retrieval_providers.json
+
+
 class BackupCreateBody(BaseModel):
     with_acl: bool = False           # include the ACL file in the bundle
 
@@ -683,6 +690,30 @@ def control_models_put(body: ModelsUpdateBody,
         _audit(user, "models_update", params, result="error")
         raise
     _audit(user, "models_update", params)
+    return data
+
+
+@app.get("/control/retrieval")
+def control_retrieval_get(user: dict = Depends(auth.require_user)):
+    """The declared retrieval-provider plan, its source (control|env|default),
+    the registered kinds and the effective plan from the API."""
+    return retrieval_view.retrieval_state()
+
+
+@app.put("/control/retrieval")
+def control_retrieval_put(body: RetrievalUpdateBody,
+                          user: dict = Depends(auth.require_manage)):
+    """Set the retrieval plan ({"providers":[...], "defaults":{...}}) or clear
+    it ({"all":true}); the API picks the change up without a restart."""
+    params = ({"all": True} if body.all
+              else {"providers": body.providers, "defaults": body.defaults})
+    try:
+        data = retrieval_view.apply_retrieval(
+            body.providers, body.defaults, body.all, user["user"])
+    except HTTPException:
+        _audit(user, "retrieval_update", params, result="error")
+        raise
+    _audit(user, "retrieval_update", params)
     return data
 
 

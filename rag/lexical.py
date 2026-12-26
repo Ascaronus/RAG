@@ -277,6 +277,24 @@ def lex_sparse_params(info: dict) -> dict:
     return params.get("sparse_vectors") or {}
 
 
+def rrf_channels(channels: list[tuple[list[str], float, int]]) -> dict:
+    """N-channel Reciprocal Rank Fusion: {id: sum w/(k+rank) over channels}.
+
+    The generalization of :func:`rrf_scores` to any number of channels —
+    each channel is ``(ids in rank order, weight, k)``. Same semantics as
+    the dense+BM25 pair (ranks, not scores; k damps the top-rank gap; a
+    zero weight drops the channel), so the local pipeline and the
+    multi-provider merge share ONE implementation.
+    """
+    out: dict[str, float] = {}
+    for ids, w, kk in channels:
+        if not w:
+            continue
+        for rank, pid in enumerate(ids, start=1):
+            out[pid] = out.get(pid, 0.0) + w / (kk + rank)
+    return out
+
+
 def rrf_scores(dense_ids: list[str], lex_ids: list[str], k: int | tuple[int, int] = 60,
                weights: tuple[float, float] = (1.0, 1.0)) -> dict:
     """Reciprocal Rank Fusion: {id: sum w/(k+rank) over the channels}.
@@ -297,13 +315,7 @@ def rrf_scores(dense_ids: list[str], lex_ids: list[str], k: int | tuple[int, int
     purely due to k_dense=20 at k_lex=60.
     """
     ks = (k, k) if isinstance(k, int) else (k[0], k[1])
-    out: dict[str, float] = {}
-    for ids, w, kk in zip((dense_ids, lex_ids), weights, ks):
-        if not w:
-            continue
-        for rank, pid in enumerate(ids, start=1):
-            out[pid] = out.get(pid, 0.0) + w / (kk + rank)
-    return out
+    return rrf_channels(list(zip((dense_ids, lex_ids), weights, ks)))
 
 
 # ---------------------------------------------------------------------------

@@ -30,7 +30,7 @@ RAG — retrieval-only сервис: генерации нет, «ответов
 | `rag-qdrant-data` (`/qdrant/storage`) | векторный индекс: коллекции dense и lexical | обязательно (через snapshots, см. ниже) |
 | `rag-repos` (`/repos`) | клоны репозиториев, `state.json` (или `state.<WORKER_ID>.json` в distributed-режиме), `claims/` (distributed), `graph.json` (граф связей файлов) | `state.json` — обязательно; клоны — кэш |
 | `rag-events` (`/events`) | журнал событий (JSONL по дням) + `heartbeat.json` | опционально: эфемерная телеметрия, ротация `RAG_EVENTS_RETENTION_DAYS` (по умолчанию 7 дней) |
-| `rag-control` (`/control`) | command/ack-файлы, `audit.jsonl` (аудит control-команд), `resources.json` (сохранённые лимиты) | опционально: аудит может быть нужен для разбора инцидентов |
+| `rag-control` (`/control`) | command/ack-файлы, `audit.jsonl` (аудит control-команд), `resources.json` (сохранённые лимиты), конфигурационные файлы панели (`users.json`, `schedule.json`, `sources.json`, `mcp_tools.json`, `models.json`, `retrieval_providers.json`) | опционально: аудит может быть нужен для разбора инцидентов |
 | `rag-embed-cache` (`/root/.cache/fastembed`) | кэш весов модели эмбеддингов | НЕ критично: модель перекачивается при необходимости |
 | `rag-sqlite-data` (`/data`, опциональный) | единственный файл БД `rag.sqlite` при `RAG_VECTOR_BACKEND=sqlite` | обязательно, если используется sqlite-бэкенд |
 

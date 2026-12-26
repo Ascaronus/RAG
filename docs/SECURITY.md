@@ -43,7 +43,11 @@
 - facet-счётчики `by_repo`/`by_source` в `/status` ограничиваются скоупом
   ключа: чужая структура корпуса не раскрывается;
 - ключ кэша результатов включает имя principal'а: закешированный результат
-  одного ключа не обслуживается другим.
+  одного ключа не обслуживается другим;
+- внешние провайдеры поиска без `enforces_acl` исключаются из маршрутизации
+  ДО исходящего вызова для скоупованного ключа и при tenant-изоляции
+  (причина `acl`); если исключены все — HTTP 403 (подробности —
+  [RETRIEVAL.md](RETRIEVAL.md)).
 
 ### Роли панели
 
@@ -80,6 +84,8 @@
 | `POST /resources` | `manage` |
 | `GET /control/audit` | `manage` |
 | `GET`/`POST /control/acl/keys`, `PUT`/`DELETE /control/acl/keys/{name}`, `POST /control/acl/keys/{name}/rotate` | `manage` (полные значения ключей в ответах — только при `sensitive`) |
+| `GET /control/retrieval` | любой аутентифицированный |
+| `PUT /control/retrieval` | `manage` |
 
 Ограничения модели (чтобы не обещать лишнего):
 

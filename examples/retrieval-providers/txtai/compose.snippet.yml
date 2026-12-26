@@ -1,0 +1,98 @@
+# Compose snippet: txtai as an external retrieval provider.
+#
+# Two ways to use it:
+#
+#   1. as an override file (no edits to the root compose):
+#      docker compose -f docker-compose.yml \
+#        -f examples/retrieval-providers/txtai/compose.snippet.yml \
+#        --profile retrieval up -d txtai
+#
+#   2. copy the `txtai` service into docker-compose.yml and the two named
+#      volumes into the top-level `volumes:` section.
+#
+# The service is opt-in behind the "retrieval" profile (the same pattern as
+# the "ocr" sidecar): nothing starts unless the profile is enabled.
+
+services:
+  txtai:
+    image: neuml/txtai-cpu:9.16.0
+    container_name: rag-txtai
+    restart: unless-stopped
+    profiles: ["retrieval"]
+    # The base image ships no entrypoint (its default CMD is a bare python3
+    # shell), so the server command is set explicitly - the same one the
+    # official txtai API Dockerfile uses (docker/api/Dockerfile in the txtai
+    # repository). Uvicorn opens the port only after the application
+    # finished initializing (model load, index load), which is what the
+    # healthcheck below relies on.
+    command: ["uvicorn", "--host", "0.0.0.0", "txtai.api:app"]
+    environment:
+      # txtai configuration file inside the container
+      CONFIG: /config/config.yml
+      # SHA-256 hex digest of the bearer token (NOT the token itself):
+      # clients send the plain token in `Authorization: Bearer <token>`,
+      # the server compares digests. Generate it once, e.g.:
+      #   python -c "import hashlib; print(hashlib.sha256(b'<token>').hexdigest())"
+      # and put the digest into .env as TXTAI_TOKEN_SHA256 (see README).
+      TOKEN: ${TXTAI_TOKEN_SHA256:?set TXTAI_TOKEN_SHA256 in .env to the SHA-256 hex digest of the bearer token - see examples/retrieval-providers/txtai/README.md}
+      # Hugging Face cache location: the embeddings model downloads on
+      # first start; the volume below keeps it across container recreates.
+      # (txtai 9.x uses transformers 5.x, where HF_HOME is the cache
+      # variable - the TRANSFORMERS_CACHE name in older txtai docs is
+      # legacy and ignored.)
+      HF_HOME: /models
+    volumes:
+      # the example configuration (read-only)
+      - ./examples/retrieval-providers/txtai/config.yml:/config/config.yml:ro
+      # index directory: vector index + content database
+      - rag-txtai-data:/data
+      # downloaded embeddings model cache
+      - rag-txtai-models:/models
+    networks: [tamir-rag-net]
+    # No published ports: the service is reachable only inside the compose
+    # network (like qdrant and the ocr sidecar). From the host, reach it
+    # through `docker compose exec` or a temporary port mapping for
+    # debugging.
+    healthcheck:
+      # GET /count is the lightest endpoint. With TOKEN set, every route
+      # requires the bearer header, so 401 is a valid "the server is up"
+      # answer; the port only opens after the application finished
+      # initializing, so any HTTP response means the engine is ready.
+      # The check needs no secrets: it accepts both 200 (TOKEN unset) and
+      # 401 (TOKEN set, probe unauthenticated).
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys
+          import urllib.error
+          import urllib.request
+          try:
+              resp = urllib.request.urlopen("http://127.0.0.1:8000/count", timeout=3)
+              sys.exit(0 if resp.status == 200 else 1)
+          except urllib.error.HTTPError as exc:
+              sys.exit(0 if exc.code == 401 else 1)
+          except Exception:
+              sys.exit(1)
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      # generous grace period: the first start downloads the embeddings
+      # model (a few hundred MB) before the port opens
+      start_period: 300s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 2048M
+
+networks:
+  tamir-rag-net:
+    name: tamir-rag-net
+
+volumes:
+  rag-txtai-data:
+    name: rag-txtai-data
+  rag-txtai-models:
+    name: rag-txtai-models

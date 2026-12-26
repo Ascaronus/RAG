@@ -40,8 +40,17 @@ RAG/
 │   │   ├── embeddings.py    # EmbeddingProvider: fastembed и OpenAI-совместимый API
 │   │   ├── rerank.py        # RerankerProvider: адаптер cross-encoder
 │   │   └── processors.py    # DocumentProcessor: встроенные экстракторы + кастомные хуки
+│   ├── retrieval/           # универсальный интерфейс провайдеров поиска (внешние RAG-движки)
+│   │   ├── contract.py      # версионированный контракт: ProviderRequest/Outcome, ошибки
+│   │   ├── registry.py      # kind -> адаптер (register_retriever/create_retriever)
+│   │   ├── config.py        # строгий парсер плана: control > env > default
+│   │   ├── local.py         # адаптер "local": прямой вызов встроенного пайплайна
+│   │   ├── http_json.py     # адаптер "http_json": универсальный JSON-over-HTTP движок
+│   │   ├── merge.py         # слияние: кросс-провайдерная дедупликация + RRF по рангам
+│   │   ├── orchestrator.py  # маршрутизация: fan-out под общим дедлайном, breaker, ACL-гейт
+│   │   └── stats.py         # процесс-локальная статистика маршрутизации
 │   ├── api/                 # REST API (FastAPI, :8080)
-│   │   ├── main.py          # сборка приложения (routes: health, status, search, metrics)
+│   │   ├── main.py          # сборка приложения (routes: health, status, search, retrieval, documents, metrics)
 │   │   ├── settings.py      # настройки поиска, реранкера, API-ключи
 │   │   ├── deps.py          # process-wide синглтоны (хранилище, модель, реранкер)
 │   │   ├── auth.py          # проверка x-api-key
@@ -82,6 +91,7 @@ RAG/
 │   │   ├── proxy.py         # прокси к RAG API (ключ остаётся серверным)
 │   │   ├── resources.py     # лимиты CPU/RAM: диапазон, docker update, persistence
 │   │   ├── events_view.py   # представления журнала (search/recent/errors)
+│   │   ├── retrieval_view.py# план провайдеров поиска: GET/PUT /control/retrieval
 │   │   └── tools.py         # генерация password_hash (python -m rag.web.tools <password>)
 │   └── ocr/                 # локальный OCR-sidecar (python -m rag.ocr, compose-профиль ocr)
 │       ├── server.py        # HTTP-обработчик и пайплайн tesseract/pdftoppm/dwebp (stdlib)
@@ -93,9 +103,11 @@ RAG/
 ├── sdk/
 │   ├── python/              # SDK без зависимостей (rag_client.py, stdlib only)
 │   └── typescript/          # SDK на fetch (rag-client.ts, Node 18+)
-├── examples/                # примеры плагинов (src-layout-пакеты с entry points
-│                            #   группы rag.plugins): echo-source, wiki-processor;
-│                            #   гайд — docs/PLUGIN-SDK.md
+├── examples/                # примеры: plugins (src-layout-пакеты с entry points
+│                            #   группы rag.plugins: echo-source, wiki-processor;
+│                            #   гайд — docs/PLUGIN-SDK.md), rest-api (демо универсального
+│                            #   REST-коннектора), retrieval-providers (txtai как внешний
+│                            #   провайдер поиска)
 ├── scripts/                 # install.sh, install.ps1, backup.sh, restore.sh, package.sh (tar/deb)
 ├── docker/                  # Dockerfile'ы сервисов + закреплённые requirements
 │                            #   (indexer.Dockerfile, api.Dockerfile, mcp.Dockerfile, web.Dockerfile,

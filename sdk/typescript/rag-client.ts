@@ -16,6 +16,19 @@
  * Node 18+, Deno, Bun and modern browsers with fetch).
  */
 
+export interface ProviderSource {
+  /** The provider that produced this copy of the document. */
+  provider: string;
+  doc_id: string;
+  url?: string;
+  version?: string;
+  /** 1-based place in that provider's answer. */
+  rank?: number;
+  /** The provider's own score (engine-local scale). */
+  score?: number | null;
+  title?: string;
+}
+
 export interface SearchHit {
   rank: number;
   id: string;
@@ -34,9 +47,26 @@ export interface SearchHit {
   text: string;
   commit?: string | null;
   url: string | null;
+  /** Version of the indexed content (commit or engine version). */
+  version?: string | null;
+  /** Present in multi-provider answers: the winning provider's name. */
+  provider?: string;
+  /** Present when several providers returned the same document. */
+  sources?: ProviderSource[];
   tokens: number;
   truncated?: boolean;
   rerank?: number;
+}
+
+export interface ProvidersSection {
+  contract: number;
+  requested: string[];
+  used: string[];
+  skipped: { provider: string; reason: string }[];
+  failures: { provider: string; kind: string; message: string; status?: number | null }[];
+  partial: boolean;
+  options_dropped: string[];
+  elapsed_ms: number;
 }
 
 export interface SearchResponse {
@@ -51,6 +81,8 @@ export interface SearchResponse {
   junk_dropped: number;
   hydrated: number;
   rerank?: Record<string, unknown> | null;
+  /** Present in multi-provider answers: the routing report. */
+  providers?: ProvidersSection;
   /** Always present: links the answer to the server log. */
   request_id?: string;
   /** Present only when query expansion kicked in. */
@@ -62,6 +94,8 @@ export interface SearchOptions {
   maxTokens?: number;
   filters?: Record<string, unknown>;
   hybrid?: boolean;
+  /** Retrieval provider names to search (the plan's default when omitted). */
+  providers?: string[];
 }
 
 export class RagError extends Error {
@@ -142,6 +176,7 @@ export class RagClient {
     if (opts.maxTokens !== undefined) body.max_tokens = opts.maxTokens;
     if (opts.filters !== undefined) body.filters = opts.filters;
     if (opts.hybrid !== undefined) body.hybrid = opts.hybrid;
+    if (opts.providers !== undefined) body.providers = opts.providers;
     return this.request<SearchResponse>("POST", "/search", body);
   }
 
@@ -154,6 +189,11 @@ export class RagClient {
   /** POST /status — collection stats, facets, search config. */
   status(): Promise<Record<string, unknown>> {
     return this.request("POST", "/status");
+  }
+
+  /** GET /retrieval/providers — provider registry, capabilities and state. */
+  retrievalProviders(check = false): Promise<Record<string, unknown>> {
+    return this.request("GET", check ? "/retrieval/providers?check=1" : "/retrieval/providers");
   }
 
   /** GET /health — liveness and version. */

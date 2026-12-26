@@ -48,6 +48,23 @@ client.search("config", filters={"repo": "your-org/app", "path_prefix": "src/"})
 client.search("deploy", filters={"kb": "team-a"})
 ```
 
+Провайдеры поиска (внешние RAG-движки настраиваются на сервере планом
+`RAG_RETRIEVAL_PROVIDERS`; подробности — `docs/RETRIEVAL.md`):
+
+```python
+# явный выбор провайдеров: встроенный пайплайн и/или внешний движок
+resp = client.search("как устроен реранкинг", providers=["local", "txtai"])
+# многорежимный ответ несёт секцию providers (маршрутизация) и поля
+# provider/sources/version у хитов; без providers — default-выборка плана
+print(resp.get("providers", {}))
+for hit in resp["results"]:
+    print(hit.get("provider"), hit.get("sources"))
+
+# реестр провайдеров: возможности, состояние breaker, статистика
+# (check=True добавляет зонд доступности к каждому провайдеру)
+print(client.retrieval_providers(check=True))
+```
+
 Ошибки: `RagError(status, detail)` — HTTP-код и текст ответа API.
 
 `search_texts()` — тот же `POST /search`, но возвращает только список хитов

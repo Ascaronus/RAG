@@ -40,6 +40,21 @@ await client.search("pagination", { filters: { source: "youtrack" } });
 // клиент только фильтрует по имени базы
 await client.search("deploy", { filters: { kb: "team-a" } });
 
+// провайдеры поиска (внешние RAG-движки настраиваются на сервере планом
+// RAG_RETRIEVAL_PROVIDERS; подробности — docs/RETRIEVAL.md)
+const multi = await client.search("как устроен реранкинг", {
+  providers: ["local", "txtai"],
+});
+// многорежимный ответ несёт секцию providers (маршрутизация) и поля
+// provider/sources/version у хитов; без providers — default-выборка плана
+console.log(multi.providers);
+for (const hit of multi.results) {
+  console.log(hit.provider, hit.sources);
+}
+// реестр провайдеров: возможности, состояние breaker, статистика
+// (check=true добавляет зонд доступности к каждому провайдеру)
+console.log(await client.retrievalProviders(true));
+
 // остальные эндпоинты
 await client.health();
 await client.status();

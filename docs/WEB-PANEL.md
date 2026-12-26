@@ -127,8 +127,8 @@ env-файла, и `$` в хэше будет съеден. Пример кар�
 
 | Право | Что даёт |
 |---|---|
-| Аутентификация (любая валидная сессия) | Чтение: `/overview`, `/api/status`, `/api/metrics`, `/events/*`, `/connection`, `/resources`, `/control/state`, `/control/progress`, `/control/processors`, `GET /control/schedule`, `GET /control/sources`, `GET /control/mcp-tools`, `GET /control/models`, `GET /control/backups`, `/auth/me` |
-| Роль `manage` | Управляющие действия: `/control/pause`, `/control/sync`, `/control/rerank`, `/control/docker`, `/control/audit`, `POST /resources`, `/control/users*`, `PUT /control/schedule`, `PUT /control/sources`, `PUT /control/mcp-tools`, `PUT /control/models`, `POST /control/backups`, `POST /control/backups/{name}/restore` |
+| Аутентификация (любая валидная сессия) | Чтение: `/overview`, `/api/status`, `/api/metrics`, `/events/*`, `/connection`, `/resources`, `/control/state`, `/control/progress`, `/control/processors`, `GET /control/schedule`, `GET /control/sources`, `GET /control/mcp-tools`, `GET /control/models`, `GET /control/retrieval`, `GET /control/backups`, `/auth/me` |
+| Роль `manage` | Управляющие действия: `/control/pause`, `/control/sync`, `/control/rerank`, `/control/docker`, `/control/audit`, `POST /resources`, `/control/users*`, `PUT /control/schedule`, `PUT /control/sources`, `PUT /control/mcp-tools`, `PUT /control/models`, `PUT /control/retrieval`, `POST /control/backups`, `POST /control/backups/{name}/restore` |
 | Право `sensitive` (отдельное, не роль) | Полные превью запросов и детали ошибок в журнале событий; полные значения API-ключей и ключ в curl-сниппетах на `/connection` |
 
 Механика:
@@ -183,6 +183,8 @@ env-файла, и `$` в хэше будет съеден. Пример кар�
 | `PUT` | `/control/mcp-tools` | manage | Задать набор (`mcp_tools.json`) или сброс `{"all": true}` |
 | `GET` | `/control/models` | user | План моделей эмбеддингов + источник (control/env/default), фактический план из `/status`, каталог известных моделей |
 | `PUT` | `/control/models` | manage | Задать план (`models.json`) или сброс `{"all": true}`; применение — рестарт индексатора + полная переиндексация |
+| `GET` | `/control/retrieval` | user | План провайдеров поиска + источник (control/env/default), каталог адаптеров, фактический план из `/status` |
+| `PUT` | `/control/retrieval` | manage | Задать план (`retrieval_providers.json`) или сброс `{"all": true}`; применение — без рестарта |
 | `GET` | `/control/backups` | user | Бандлы резервных копий (чтение `manifest.json`) |
 | `POST` | `/control/backups` | manage | Снять снапшот-бандл через контейнер api |
 | `POST` | `/control/backups/{name}/restore` | manage | Восстановить бандл (обязателен `{"confirm": true}`) |
@@ -616,6 +618,35 @@ api. Ошибка чтения или парсинга не роняет api: о
 `models_update`. Подробности формата и правил — в [CONTROL.md](CONTROL.md) и
 [INDEXING.md](INDEXING.md) (раздел «Несколько моделей»).
 
+### План провайдеров поиска
+
+`GET /control/retrieval` (чтение) отдаёт:
+
+- `providers` / `defaults` — заявленный план провайдеров поиска (записи
+  `{"name", "kind", "enabled"?, "config"}` и default-выборка с лимитами
+  маршрутизации) и `source`, откуда он: `control`
+  (`retrieval_providers.json` на control-томе), `env`
+  (`RAG_RETRIEVAL_PROVIDERS`) или `default` (только встроенный пайплайн);
+- `kinds` — каталог зарегистрированных адаптеров (`local`, `http_json`) как
+  меню для формы;
+- `effective` / `effective_available` — фактический план, которым сейчас
+  маршрутизирует REST API (секция `retrieval` `/status`: разрешение плана,
+  состояние breaker по провайдерам), или `null`/`false`, если API недоступен.
+  Расхождение `providers` и `effective` означает, что заявленный план ещё не
+  применён.
+
+`PUT /control/retrieval` (роль `manage`) принимает `{"providers": [...],
+"defaults": {...}}` — план проверяется ТЕМИ ЖЕ строгими правилами, что и на
+каждом поиске API (`parse_retrieval_plan`: форма записей, имена, ревизия
+контракта, веса, default-выборка; ошибка — `400` с сообщением валидатора) —
+или `{"all": true}` для сброса: файл удаляется и снова действует env-база.
+Приоритет единый: control-файл > `RAG_RETRIEVAL_PROVIDERS` > дефолт; битый
+файл откатывается к env-базе. В отличие от плана моделей, смена применяется
+БЕЗ рестарта: API перечитывает control-файл через короткий TTL-кэш.
+Операция аудируется как `retrieval_update`. Секреты в план никогда не
+попадают: токен провайдера указывается именем env-переменной (`token_env`).
+Полный контракт — [RETRIEVAL.md](RETRIEVAL.md).
+
 ### Резервные копии
 
 Бандлы snapshot/restore (`rag.backup`) хранятся на отдельном томе `rag-backups`:
@@ -673,6 +704,7 @@ true`). Значения ключей никогда не возвращаютс
 ## Связанные документы
 
 - [API.md](API.md) — REST API, к которому ходит панель.
+- [RETRIEVAL.md](RETRIEVAL.md) — провайдеры поиска: план, `/control/retrieval`.
 - [CONTROL.md](CONTROL.md) — control plane и управление сервисами.
 - [MONITORING.md](MONITORING.md) — журнал событий, метрики, Grafana.
 - [RESOURCES.md](RESOURCES.md) — требования и рекомендации по ресурсам.

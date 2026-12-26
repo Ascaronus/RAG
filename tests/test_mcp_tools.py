@@ -588,7 +588,8 @@ def test_new_tool_annotations_and_titles(tool_name, title):
 
 @pytest.mark.parametrize("tool_name,expected_props", [
     ("search", {"query", "source", "kind", "repo", "kb", "path_prefix",
-                "history", "limit", "max_tokens", "hybrid", "model", "models"}),
+                "history", "limit", "max_tokens", "hybrid", "model", "models",
+                "providers"}),
     ("search_issues", {"query", "source", "limit", "max_tokens", "hybrid"}),
     ("search_test_cases", {"query", "source", "limit", "max_tokens", "hybrid"}),
     ("search_documents", {"query", "source", "limit", "max_tokens", "hybrid"}),
@@ -657,6 +658,41 @@ def test_search_model_keys_semantics_like_search_code(monkeypatch):
     server.search(query="q", model="bge", models="minilm, bge ,,minilm")
     assert calls[2][1]["model"] == "bge"
     assert calls[2][1]["models"] == ["minilm", "bge"]
+
+
+def test_search_provider_keys_semantics(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search(query="q")
+    assert "providers" not in calls[0][1]
+    server.search(query="q", providers="  ")  # blank: still absent
+    assert "providers" not in calls[1][1]
+    server.search(query="q", providers="txtai, local ,,txtai")
+    assert calls[2][1]["providers"] == ["txtai", "local"]
+
+
+def test_render_search_reports_provider_routing(monkeypatch):
+    # a multi-provider answer: the hit header names the provider, merged
+    # hits list every origin, the footer reports the routing and partiality
+    res = {"results": [{"path": "a.py", "repo": "r", "text": "t", "tokens": 3,
+                        "score": 0.5, "provider": "local",
+                        "sources": [{"provider": "local", "rank": 1},
+                                    {"provider": "txtai", "rank": 2}]}],
+           "tokens": 3, "budget": 100, "hybrid": False,
+           "providers": {"used": ["local", "txtai"], "partial": True}}
+    out = server._render_search(res)
+    assert "provider=local" in out
+    assert "merged from: local#1, txtai#2" in out
+    assert "providers=local,txtai (partial)" in out
+
+
+def test_render_search_local_only_shape_unchanged():
+    # the historical local-only response renders byte-for-byte as before
+    res = {"results": [{"path": "a.py", "repo": "r", "text": "t", "tokens": 3,
+                        "score": 0.5}],
+           "tokens": 3, "budget": 100, "hybrid": False}
+    out = server._render_search(res)
+    assert "provider" not in out
+    assert "merged from" not in out
 
 
 @pytest.mark.parametrize("tool_name,preset", [
