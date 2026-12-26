@@ -39,27 +39,39 @@ jobs:
       - name: Verify all translations and render the landing page
         working-directory: website-source
         run: node scripts/build-pages.cjs
-      - name: Stage documentation and maintain existing website routes
+      - name: Stage documentation
         run: |
           mkdir -p build
           cp -R docs build/source
-          cp -R website-source/docs/rag-page build/source/
-          cp -R website-source/build/pages/. build/source/
       - name: Keep existing documentation routes
         uses: actions/jekyll-build-pages@v1
         with:
           source: ./build/source
           destination: ./_site
+      - name: Overlay the static product website after Jekyll
+        run: |
+          # Jekyll's README-to-index plugin can replace the landing page.
+          # Keep the rendered documentation index at its own URL.
+          if [ -s _site/index.html ] && [ ! -e _site/README.html ]; then
+            cp _site/index.html _site/README.html
+          fi
+          cp -R website-source/docs/rag-page _site/
+          cp -R website-source/build/pages/. _site/
       - name: Verify published pages and assets
         run: |
-          test -s _site/index.html
+          cmp website-source/build/pages/index.html _site/index.html
+          grep -Fq 'href="./rag-page/style.css"' _site/index.html
           for locale in ar de es fr it ja ko pl pt-BR ru tr uk zh-CN zh-TW; do
-            test -s "_site/$locale/index.html"
+            cmp "website-source/build/pages/$locale/index.html" "_site/$locale/index.html"
           done
           for asset in style.css page.js scene.js privacy.json favicon.svg social.png; do
             test -s "_site/rag-page/$asset"
           done
-          test -s _site/sitemap.xml
+          cmp website-source/build/pages/rag-page/style.css _site/rag-page/style.css
+          cmp website-source/build/pages/rag-page/page.js _site/rag-page/page.js
+          cmp website-source/build/pages/rag-page/scene.js _site/rag-page/scene.js
+          cmp website-source/build/pages/sitemap.xml _site/sitemap.xml
+          test -s _site/README.html
           test -s _site/API.html || test -s _site/API.md
           test -s _site/QUICKSTART.html || test -s _site/QUICKSTART.md
           echo "Verified all 15 language pages, key assets, sitemap and documentation routes."
