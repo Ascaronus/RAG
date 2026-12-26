@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - 'docs/**'
+      - 'scripts/docs-seo.*'
       - '.github/workflows/pages.yml'
   push:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'scripts/docs-seo.*'
       - '.github/workflows/pages.yml'
   schedule:
     - cron: '17 3 * * *'
@@ -74,6 +76,8 @@ jobs:
           cmp website-source/build/pages/rag-page/page.js _site/rag-page/page.js
           cmp website-source/build/pages/rag-page/scene.js _site/rag-page/scene.js
           cmp website-source/build/pages/sitemap.xml _site/sitemap.xml
+          grep -Fxq 'Sitemap: https://ragengine.dev/sitemap.xml' _site/robots.txt
+          python3 scripts/docs-seo.py
           test -s _site/README.html
           test -s _site/API.html || test -s _site/API.md
           test -s _site/QUICKSTART.html || test -s _site/QUICKSTART.md
@@ -101,3 +105,28 @@ jobs:
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  audit:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Verify live metadata and measure mobile and desktop performance
+        run: |
+          url="https://ragengine.dev/?v=$GITHUB_SHA"
+          curl -fsSL --retry 3 "$url" -o landing.html
+          grep -Fq 'SoftwareApplication' landing.html
+          grep -Fq 'href="https://ragengine.dev/"' landing.html
+          for mode in mobile desktop; do
+            args=()
+            if [ "$mode" = desktop ]; then args+=(--preset=desktop); fi
+            npx --yes lighthouse@12.8.2 "$url" "${args[@]}" --chrome-flags="--headless" --only-categories=performance,seo --output=json --output-path=./report.json --quiet
+            node -e 'const r=require("./report.json"); console.log(process.argv[1],r.finalDisplayedUrl,r.categories.performance.score,r.categories.seo.score); for(const key of ["largest-contentful-paint","cumulative-layout-shift","total-blocking-time","first-contentful-paint"]) console.log(key,r.audits[key].numericValue)' "$mode"
+          done

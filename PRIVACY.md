@@ -4,7 +4,7 @@
 
 This document describes how the RAG project handles data. It applies to the RAG software (REST API, MCP server, web panel, indexer) and to the official project website.
 
-Last updated: December 13, 2026
+Last updated: December 26, 2026
 
 ## 1. Introduction
 
@@ -23,7 +23,7 @@ RAG is distributed under the Apache License 2.0. See the `LICENSE` file in the r
 This policy covers:
 
 - the RAG software as deployed by an operator (self-hosted instances);
-- the official project website at `https://ascaronus.github.io/RAG/`.
+- the official project website at `https://ragengine.dev/`.
 
 This policy does not cover third-party systems that an operator connects to RAG (such as GitHub, GitLab, YouTrack, Jira, Confluence or Kiwi TCMS). Those systems have their own privacy practices, governed by their own operators and providers.
 
@@ -119,7 +119,7 @@ No other external services are used. The project contains no analytics SDKs and 
 
 ## 8. Telemetry and Analytics
 
-RAG has no telemetry and no analytics:
+The self-hosted RAG software has no telemetry or analytics:
 
 - The product sends no usage data, no diagnostics and no content to the developer or to any third party.
 - There are no analytics SDKs in the dependencies, no tracking scripts, and no crash reporters.
@@ -130,7 +130,7 @@ Built-in diagnostics stay local:
 - the `/metrics` endpoint serves aggregate counters derived from the local event journal (request counts, error rates, durations, token counts) and indexer heartbeat state. It requires an API key and contains no query texts.
 - The event journal itself is stored locally and is not transmitted anywhere by the product.
 
-The official website is a static page. It contains no analytics scripts and no third-party tracking services. It is hosted on GitHub Pages; the hosting provider's own practices are governed by the provider's privacy policy.
+GitHub Pages hosts ragengine.dev. When enabled, Cloudflare Web Analytics collects page views and performance metrics from website visitors without analytics cookies. This does not add telemetry to self-hosted RAG installations. See https://www.cloudflare.com/privacypolicy/ and GitHub’s privacy statement.
 
 ## 9. Data Retention
 
