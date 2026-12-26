@@ -4,7 +4,7 @@
 
 # RAG — one search service for all your project knowledge
 
-**English** · [Русский](README.ru.md)
+**English** · [Русский](README.ru.md) · [Official website](https://ragengine.dev/)
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/ascaronus/rag)](https://m8ven.ai/mcp/ascaronus/rag?s=readme)
 [![Listed in ToolIndex](https://toolindex.org/badges/toolindex.svg)](https://toolindex.org/)

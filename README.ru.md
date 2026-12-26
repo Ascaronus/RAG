@@ -4,7 +4,7 @@
 
 # RAG — единый поиск по знаниям вашего проекта
 
-[English](README.md) · **Русский**
+[English](README.md) · **Русский** · [Официальный сайт](https://ragengine.dev/)
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Лицензия Apache 2.0"></a>
