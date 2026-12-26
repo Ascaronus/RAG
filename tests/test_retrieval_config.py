@@ -94,6 +94,18 @@ def test_local_provider_rejects_config():
         create_retriever("local", "local", {"base_url": "http://x"})
 
 
+def test_local_provider_notes_is_a_single_string_element():
+    # regression: notes must be a tuple of strings — a bare parenthesized
+    # string without a trailing comma would be split into characters by
+    # list() in as_dict()
+    adapter = create_retriever("local", "local", None)
+    caps = adapter.capabilities()
+    assert isinstance(caps.notes, tuple)
+    assert len(caps.notes) == 1
+    assert isinstance(caps.notes[0], str)
+    assert caps.as_dict()["notes"] == [caps.notes[0]]
+
+
 def test_duplicate_kind_registration_is_rejected():
     def _factory(**_kwargs):
         return None

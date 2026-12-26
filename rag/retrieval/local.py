@@ -48,7 +48,7 @@ class LocalRetriever:
             supports_versions=True,
             supports_url=True,
             notes=("language: the embedding model is natively multilingual, "
-                   "the option is not applied"),
+                   "the option is not applied",),
         )
 
     def search(self, req: RetrievalRequest) -> ProviderSearchResult:
