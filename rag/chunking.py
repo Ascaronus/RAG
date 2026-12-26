@@ -12,6 +12,15 @@ Two modes (``RAG_CHUNKING``): "fixed" (default) cuts by lines within the
 window; "adaptive" (plan item 43) additionally shifts a cut to the next
 heading/definition boundary within ``RAG_CHUNK_ADAPTIVE_MAX_SHIFT`` tokens —
 see ``_chunk_adaptive``.
+
+A document that would emit more than ``MAX_CHUNKS_PER_FILE`` chunks is split
+into virtual parts at top-level headings (markdown/HTML H1-H2, RST sections,
+top-level code definitions) and each part is chunked within the cap, so the
+whole file enters the index instead of being trimmed (RAG-37). A part that
+still exceeds the cap is split at deeper headings (H3-H6); content with no
+headings at all falls back to the historical trim-with-a-warning. Splitting is
+a pure function of the text, so the parts and their content-addressed point ids
+are deterministic. See ``_chunk_document``.
 """
 import hashlib
 import os
@@ -33,14 +42,16 @@ from rag.secrets import is_secret_path
 CHUNK_TOKENS = int(os.environ.get("RAG_CHUNK_TOKENS", "96"))
 # tails shorter than this carry no separate meaning, we glue them to the previous chunk
 MIN_CHUNK_TOKENS = int(os.environ.get("RAG_MIN_CHUNK_TOKENS", "8"))
-# protection against bloat: one file does not emit more chunks per pass.
+# protection against bloat: one file does not emit more chunks per part.
 # 512 leaves headroom over the largest reference doc in the corpus
-# (docs/CONFIGURATION.md, ~362 chunks); a file past the limit is trimmed
-# with a warning — reference docs that regularly hit the cap should be
-# split, unbounded files (work journals) rotated. Approaching the cap
-# (CAP_WARN_FRACTION) logs a heads-up before any trim happens. The
-# effective cap is part of CHUNKER_VERSION: changing it (default or env)
-# re-chunks the corpus without a content change.
+# (docs/CONFIGURATION.md, ~362 chunks). A file past the limit is split into
+# virtual parts at top-level headings so the whole file enters the index
+# (RAG-37); only content with no headings at all is trimmed with a warning —
+# reference docs that regularly hit the cap should still be split by hand and
+# unbounded files (work journals) rotated. Approaching the cap
+# (CAP_WARN_FRACTION) logs a heads-up. The effective cap is part of
+# CHUNKER_VERSION: changing it (default or env) re-chunks the corpus without a
+# content change.
 MAX_CHUNKS_PER_FILE = int(os.environ.get("RAG_MAX_CHUNKS_PER_FILE", "512"))
 # heads-up threshold: once a file emits this fraction of the cap, the log
 # gets a warning to plan the split/rotate — before the cap actually trims
@@ -56,9 +67,13 @@ if CHUNKING_MODE not in ("fixed", "adaptive"):
 # move to reach the next preferred boundary (heading / top-level definition)
 ADAPTIVE_MAX_SHIFT = int(os.environ.get("RAG_CHUNK_ADAPTIVE_MAX_SHIFT", "48"))
 # changing the chunker invalidates the state: files are re-chunked without a content change.
-# The mode and the effective chunk cap are part of the version: switching
-# RAG_CHUNKING or changing RAG_MAX_CHUNKS_PER_FILE re-chunks the corpus.
-CHUNKER_VERSION = f"4-cap{MAX_CHUNKS_PER_FILE}" + ("-adaptive" if CHUNKING_MODE == "adaptive" else "")
+# The mode, the effective chunk cap and the split-into-parts scheme are part of the version:
+# switching RAG_CHUNKING, changing RAG_MAX_CHUNKS_PER_FILE, or turning the virtual-part
+# splitting on/off re-chunks the corpus.
+CHUNKER_VERSION = (
+    f"5-cap{MAX_CHUNKS_PER_FILE}-parts"
+    + ("-adaptive" if CHUNKING_MODE == "adaptive" else "")
+)
 
 _encoding = None
 
@@ -96,21 +111,30 @@ def chunk_text(text: str, label: str = "") -> list[str]:
     only sees the first 128 tokens of input, so a chunk larger than the window loses its tail
     from the vector. A line longer than the window is cut by words; a tail shorter
     than MIN_CHUNK_TOKENS is glued to the previous chunk, so that fragments do not
-    turn into separate embeddings. More than MAX_CHUNKS_PER_FILE chunks are not emitted:
-    the tail beyond the limit does not enter the index, we write about it.
+    turn into separate embeddings.
+
+    A document that would emit more than MAX_CHUNKS_PER_FILE chunks is split into
+    virtual parts at top-level headings (markdown/HTML H1-H2, RST sections, top-level
+    code definitions) and each part is chunked within the cap, so the whole file enters
+    the index instead of being trimmed (RAG-37). A part that still exceeds the cap is
+    split at deeper headings (H3-H6); content with no headings at all falls back to the
+    historical trim-with-a-warning. Splitting is a pure function of the text, so the parts
+    and their content-addressed point ids are stable across runs.
 
     ``RAG_CHUNKING=adaptive`` (plan item 43) switches to the heading/definition-aware
     variant: the same window, merge and cap rules and the same tokenizer, only the cut
     line may shift to the next preferred boundary within ADAPTIVE_MAX_SHIFT tokens.
     The default mode ("fixed") is the historical behaviour, unchanged.
     """
-    if CHUNKING_MODE == "adaptive":
-        return _chunk_adaptive(text, label)
-    return _chunk_fixed(text, label)
+    return _chunk_document(text, label, tier=0)
 
 
-def _chunk_fixed(text: str, label: str = "") -> list[str]:
-    """The historical line-boundary chunker (RAG_CHUNKING=fixed, the default)."""
+def _chunk_fixed(text: str) -> list[str]:
+    """The historical line-boundary chunker (RAG_CHUNKING=fixed, the default).
+
+    Cuts by lines within the window and glues small tails; the chunk COUNT cap and
+    the split-into-parts logic live in ``_chunk_document``, not here.
+    """
     chunks: list[str] = []
     buf: list[str] = []
     size = 0
@@ -129,7 +153,7 @@ def _chunk_fixed(text: str, label: str = "") -> list[str]:
             size += n
     if buf:
         chunks.append("".join(buf))
-    return _merge_and_cap(chunks, label)
+    return _merge_small(chunks)
 
 
 # Preferred chunk boundaries for the adaptive mode: markdown/HTML/RST headings
@@ -138,6 +162,16 @@ _MD_HEADING = re.compile(r"^#{1,6}(\s|$)")
 _HTML_HEADING = re.compile(r"^\s*<h[1-6](\s|>)")
 _RST_UNDERLINE = re.compile(r"^\s*[=~^#*+-]{4,}\s*$")
 _CODE_DEF = re.compile(r"^(def|class|function)\b")
+
+# Level-aware variants used by the virtual-part splitter (RAG-37): the heading
+# LEVEL decides the split tier, so an oversized document is cut at its coarsest
+# structure first and only descends to deeper headings when a part still exceeds
+# the cap. Tier 0 = top-level (markdown/HTML H1-H2, RST sections, top-level code
+# definitions); tier 1 = deeper (markdown/HTML H3-H6).
+_MD_HEADING_L = re.compile(r"^(#{1,6})(\s|$)")
+_HTML_HEADING_L = re.compile(r"^\s*<h([1-6])(\s|>)", re.IGNORECASE)
+# splitting tiers: 0 (top-level) then 1 (deeper); no tier exists past these
+_NUM_TIERS = 2
 
 
 def preferred_boundaries(lines: list[str]) -> set[int]:
@@ -158,10 +192,10 @@ def preferred_boundaries(lines: list[str]) -> set[int]:
     return out
 
 
-def _chunk_adaptive(text: str, label: str = "") -> list[str]:
+def _chunk_adaptive(text: str) -> list[str]:
     """Heading/definition-aware chunking (plan item 43).
 
-    Same window, long-line split, merge and cap rules as the fixed chunker — only
+    Same window, long-line split and merge rules as the fixed chunker — only
     the cut line may move. When the buffer overflows at line ``i`` and ``i`` is not
     a preferred boundary, the cut shifts forward to the next boundary line ``p`` as
     long as the moved distance stays within ADAPTIVE_MAX_SHIFT tokens: the chunk
@@ -171,7 +205,8 @@ def _chunk_adaptive(text: str, label: str = "") -> list[str]:
     (well before the overflow) is not chased — that would fragment chunks; the
     tolerance is the explicit trade-off. Chunks stay far below the ~6 KB payload
     budget: at most CHUNK_TOKENS + ADAPTIVE_MAX_SHIFT + MIN_CHUNK_TOKENS tiktoken
-    tokens, and the tokenizer itself is untouched.
+    tokens, and the tokenizer itself is untouched. The chunk COUNT cap and the
+    split-into-parts logic live in ``_chunk_document``, not here.
     """
     lines = text.splitlines(keepends=True)
     bounds = preferred_boundaries(lines)
@@ -219,33 +254,128 @@ def _chunk_adaptive(text: str, label: str = "") -> list[str]:
         i += 1
     if buf:
         chunks.append("".join(buf))
-    return _merge_and_cap(chunks, label)
+    return _merge_small(chunks)
 
 
-def _merge_and_cap(chunks: list[str], label: str = "") -> list[str]:
-    """Glue small tails to the previous chunk and cap the chunk count (shared)."""
+def _merge_small(chunks: list[str]) -> list[str]:
+    """Glue small tails to the previous chunk (shared by both window modes)."""
     merged: list[str] = []
     for c in chunks:
         if merged and count_tokens(c) < MIN_CHUNK_TOKENS:
             merged[-1] += c
         else:
             merged.append(c)
-    if len(merged) > MAX_CHUNKS_PER_FILE:
-        print(
-            f"chunker: {label or 'document'} trimmed from {len(merged)} to {MAX_CHUNKS_PER_FILE} chunks"
-            " — the file tail did not enter the index"
-            " (raise RAG_MAX_CHUNKS_PER_FILE or split the file)",
-            flush=True,
-        )
-        merged = merged[:MAX_CHUNKS_PER_FILE]
-    elif len(merged) >= MAX_CHUNKS_PER_FILE * CAP_WARN_FRACTION:
-        print(
-            f"chunker: {label or 'document'} emits {len(merged)} chunks —"
-            f" over {CAP_WARN_FRACTION:.0%} of the cap ({MAX_CHUNKS_PER_FILE}),"
-            " approaching the chunk limit: plan to split the file or rotate its history",
-            flush=True,
-        )
     return merged
+
+
+def _warn_near_cap(label: str, n: int):
+    """A document approaching the cap is flagged before any split or trim happens."""
+    print(
+        f"chunker: {label or 'document'} emits {n} chunks —"
+        f" over {CAP_WARN_FRACTION:.0%} of the cap ({MAX_CHUNKS_PER_FILE}),"
+        " approaching the chunk limit: plan to split the file or rotate its history",
+        flush=True,
+    )
+
+
+def _trim_to_cap(chunks: list[str], label: str) -> list[str]:
+    """Last-resort trim for content that has no headings to split on (RAG-37).
+
+    Kept as the bloat guard: a heading-less blob past the cap cannot be cut at a
+    structure boundary, so its tail is dropped with a warning, exactly as before
+    the virtual-part splitting was introduced.
+    """
+    print(
+        f"chunker: {label or 'document'} trimmed from {len(chunks)} to {MAX_CHUNKS_PER_FILE} chunks"
+        " — the file tail did not enter the index"
+        " (raise RAG_MAX_CHUNKS_PER_FILE or split the file)",
+        flush=True,
+    )
+    return chunks[:MAX_CHUNKS_PER_FILE]
+
+
+def _heading_tier(lines: list[str]) -> list[tuple[int, int]]:
+    """[(line index, tier)] for every heading line; tier 0 = top-level, 1 = deeper.
+
+    Heuristics on purpose (no parser), mirroring ``preferred_boundaries``: a
+    markdown ATX heading (``#``..``######``) or an HTML heading tag (``<h1>``..
+    ``<h6>``) is top-level (tier 0) at H1-H2 and deeper (tier 1) at H3-H6; an RST
+    section (a text line directly above a punctuation-only underline) and a
+    top-level code definition (``def``/``class``/``function`` at zero indentation)
+    are tier 0. Used by the virtual-part splitter, not by the adaptive cut shift.
+    """
+    out: list[tuple[int, int]] = []
+    for i, ln in enumerate(lines):
+        m = _MD_HEADING_L.match(ln)
+        if m:
+            out.append((i, 0 if len(m.group(1)) <= 2 else 1))
+            continue
+        m = _HTML_HEADING_L.match(ln)
+        if m:
+            out.append((i, 0 if int(m.group(1)) <= 2 else 1))
+            continue
+        if _CODE_DEF.match(ln):
+            out.append((i, 0))
+            continue
+        # RST: the text line above a punctuation-only underline is the section head
+        if (_RST_UNDERLINE.match(ln) and i > 0 and lines[i - 1].strip()
+                and not _MD_HEADING_L.match(lines[i - 1])
+                and not _HTML_HEADING_L.match(lines[i - 1])
+                and not _CODE_DEF.match(lines[i - 1])):
+            out.append((i - 1, 0))
+    return out
+
+
+def _split_at_tier(text: str, tier: int) -> list[str]:
+    """Split text into sections at the headings of one tier (RAG-37).
+
+    Each section except possibly a leading preamble starts at a heading line of
+    ``tier``. Returns ``[text]`` when the tier has no headings — the caller then
+    descends to a deeper tier or trims. Sections are contiguous line ranges, so
+    concatenating them (plus a non-blank preamble) reproduces ``text`` exactly:
+    splitting never drops content.
+    """
+    lines = text.splitlines(keepends=True)
+    starts = sorted({i for i, t in _heading_tier(lines) if t == tier})
+    if not starts:
+        return [text]
+    sections: list[str] = []
+    if starts[0] > 0:
+        preamble = "".join(lines[:starts[0]])
+        if preamble.strip():
+            sections.append(preamble)
+    for k, s in enumerate(starts):
+        e = starts[k + 1] if k + 1 < len(starts) else len(lines)
+        sections.append("".join(lines[s:e]))
+    return sections
+
+
+def _chunk_document(text: str, label: str, tier: int) -> list[str]:
+    """Chunk one document (or virtual part), splitting it when it exceeds the cap.
+
+    The window modes (``_chunk_fixed``/``_chunk_adaptive``) cut and merge but do
+    not cap; this function applies the cap. A document within MAX_CHUNKS_PER_FILE
+    chunks is returned as-is (with a near-cap heads-up). An oversized document is
+    split at the headings of ``tier`` into virtual parts, each recursed through
+    this function, so the whole file enters the index instead of being trimmed
+    (RAG-37). A part with no headings at ``tier`` descends to a deeper tier;
+    content with no headings at all is trimmed with a warning — the historical
+    behaviour, kept as the bloat guard.
+    """
+    chunks = _chunk_adaptive(text) if CHUNKING_MODE == "adaptive" else _chunk_fixed(text)
+    if len(chunks) <= MAX_CHUNKS_PER_FILE:
+        if len(chunks) >= MAX_CHUNKS_PER_FILE * CAP_WARN_FRACTION:
+            _warn_near_cap(label, len(chunks))
+        return chunks
+    sections = _split_at_tier(text, tier)
+    if len(sections) > 1:
+        out: list[str] = []
+        for sec in sections:
+            out.extend(_chunk_document(sec, label, tier))
+        return out
+    if tier + 1 < _NUM_TIERS:
+        return _chunk_document(text, label, tier + 1)
+    return _trim_to_cap(chunks, label)
 
 
 def split_long_line(line: str) -> list[str]:
