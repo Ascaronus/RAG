@@ -4,7 +4,7 @@
 
 This document describes how the RAG project handles data. It applies to the RAG software (REST API, MCP server, web panel, indexer) and to the official project website.
 
-Last updated: December 26, 2026
+Last updated: December 27, 2026
 
 ## 1. Introduction
 
@@ -59,6 +59,7 @@ The data categories RAG can process, all of them operator-configured:
 - **Search queries**: the full text of a search query is not stored. The event journal keeps only a sanitized preview of up to 120 characters, with secret-like values removed, plus the key name that made the request, filters and duration.
 - **System logs**: container stdout (service progress, statistics, errors) and a local JSONL event journal (search events, indexing events, errors). Secrets are scrubbed from journal entries; full documents and full query texts are never written to the journal.
 - **User data**: web panel user names and password hashes (PBKDF2-HMAC-SHA256, 200000 iterations; plaintext passwords are never stored). Logins of comment authors in indexed tracker content become part of the indexed corpus, because that content is indexed as-is.
+- **Agent lessons (optional)**: when the agent-memory feature is enabled (`RAG_LESSONS_ENABLED`, off by default), API clients may store lesson records through the REST API, MCP tools or the SDK: title, context, solution, result, errors and anti-patterns, tags, evidence references, author name, knowledge-base and repository scope, confidence, status, timestamps, TTL and revision history. The content is supplied by clients; RAG does not extract lessons from anywhere on its own and does not evaluate their truth.
 
 ## 4. Data Processing
 
@@ -68,7 +69,7 @@ Data processing happens entirely on the operator's infrastructure:
 - **Vector representations**: each chunk is converted to a 384-dimensional vector by a local embedding model (a multilingual MiniLM model run through FastEmbed/ONNX on CPU). Model weights are stored locally in a cache volume. No content is sent to any embedding service.
 - **Semantic search**: a query vector is compared against stored vectors in the local database.
 - **Hybrid search**: a lexical (BM25) channel runs in parallel with the semantic channel; results are fused. An optional reranking cross-encoder also runs locally and is disabled by default.
-- **MCP request handling**: the MCP server exposes read-only tools (search, index/source status, source and knowledge-base listings). A client may present its own API key; the server forwards it to the REST API, which enforces access control. By default the MCP key requirement is disabled, and keyless requests are served with the service key and marked in the journal as anonymous-channel requests.
+- **MCP request handling**: the MCP server exposes read-only tools (search, index/source status, source and knowledge-base listings); when the optional agent-memory feature is enabled, it also exposes lesson tools that include write operations (save, update, confirm, invalidate), enforced with the same access control as the REST API. A client may present its own API key; the server forwards it to the REST API, which enforces access control. By default the MCP key requirement is disabled, and keyless requests are served with the service key and marked in the journal as anonymous-channel requests.
 - **Local and external components**: embedding and reranking are local. The only network downloads are model weights from Hugging Face at image build time or first start (these downloads contain no user data and are not telemetry). There are no external AI service calls anywhere in the product.
 
 ## 5. Data Storage
@@ -78,9 +79,10 @@ All data is stored on the operator's infrastructure:
 - **Qdrant**: the dense collection stores chunk vectors together with a payload that includes the chunk text (truncated to 8000 characters), source, repository, path, commit, title and URL. The lexical collection stores no text: only hashed terms and a mirror of key metadata. With tenant isolation enabled, each knowledge base gets its own pair of collections.
 - **SQLite backend**: for small deployments, a single SQLite file (`rag.sqlite`) stores points, payloads and the FTS5 lexical index instead of Qdrant.
 - **Local file storage**: repository clones (cache), indexer state, file graph, and optionally the API key access-control file. All of this lives in Docker volumes on the host.
+- **Agent lessons store (optional)**: when the agent-memory feature is enabled, lesson records live in a versioned JSON file on a dedicated Docker volume (`rag-lessons`); the API service is the only writer and writes atomically with a `.bak` backup. The dense `lessons` collection is only a search accelerator: it stores vectors of lesson texts plus a minimal payload (knowledge base, repository, status) and no lesson text. Lesson searches are not cached.
 - **Caching**: the search result cache is in-memory, disabled by default, and not persistent. The embedding model cache is a local volume.
 - **Query history**: there is no query history. Only the event journal described in section 3 exists, with sanitized 120-character previews.
-- **Backups**: backups are manual and operator-initiated. Two mechanisms exist: a full-instance backup script (Qdrant snapshots, indexer state, and the `.env` file with mode 600) and a per-tenant backup tool (Qdrant snapshots plus optional side files, with checksums; its manifest contains no secrets). Backup archives are created on infrastructure chosen by the operator and are the operator's responsibility.
+- **Backups**: backups are manual and operator-initiated. Two mechanisms exist: a full-instance backup script (Qdrant snapshots, indexer state, and the `.env` file with mode 600) and a per-tenant backup tool (Qdrant snapshots plus optional side files, with checksums; its manifest contains no secrets). Backup archives are created on infrastructure chosen by the operator and are the operator's responsibility. The agent-lessons volume is not part of either mechanism; when the feature is enabled, the operator must back it up separately.
 
 ## 6. Credentials and Secrets
 
@@ -139,6 +141,7 @@ The project defines fixed retention only where automation exists; elsewhere rete
 - **Event journal**: daily files are removed automatically after `RAG_EVENTS_RETENTION_DAYS` (default 7 days).
 - **Git history points** (only when history indexing is enabled): at most `RAG_HISTORY_KEEP` versions per branch/path pair (default 20); age-based cleanup is disabled by default (`RAG_HISTORY_MAX_AGE_DAYS` = 0).
 - **Current index points**: no TTL and no automatic expiry. Points live until their source is removed or the affected files disappear from a source (orphan sweep).
+- **Agent lessons (optional)**: records are never deleted automatically. Records with a TTL stop appearing in search results after expiry but remain in the store; revocation marks a record as revoked, excludes it from results and deletes its dense point. Revision history is capped at 50 revisions per record.
 - **Qdrant snapshots created on the server**: not deleted automatically.
 - **Control-plane audit log and backup archives**: not cleaned automatically; the operator decides how long to keep them.
 
@@ -151,7 +154,8 @@ Deletion mechanisms that exist in the product:
 - **Removing a source**: when a repository or external source is removed from the configuration, the indexer deletes all of its points from the index, including its history points for git sources.
 - **Removed or changed files**: the orphan sweep runs every indexing cycle and deletes points whose files no longer exist in the source state.
 - **Full reindex**: a control-plane trigger can reset indexer state and rebuild the index; stale points are then removed by the sweep.
-- **Complete instance removal**: there is no dedicated purge script. The standard path is Docker tooling: stop the services and remove the data volumes (Qdrant data, repository cache, event journal, control plane, model cache) and the `.env` file on the host. For the SQLite backend, removing the database file achieves the same.
+- **Agent lessons (optional)**: the invalidate operation revokes a record — it is excluded from search results and its dense point is deleted; the record itself remains in the store. Complete deletion is removing the lessons store file or the `rag-lessons` volume.
+- **Complete instance removal**: there is no dedicated purge script. The standard path is Docker tooling: stop the services and remove the data volumes (Qdrant data, repository cache, event journal, control plane, model cache, agent lessons store) and the `.env` file on the host. For the SQLite backend, removing the database file achieves the same.
 - **Backups**: backup archives are deleted manually by the operator.
 
 Because backups and snapshots are operator-managed, deleting indexed data from the live instance does not automatically delete existing backups. Operators must remove backup copies separately when required.
@@ -160,7 +164,7 @@ Because backups and snapshots are operator-managed, deleting indexed data from t
 
 Mechanisms that are implemented and active by default:
 
-- **API authentication**: an API key is required for search, status and metrics endpoints; unknown or missing keys are rejected. The service refuses to start without any configured key, and placeholder keys are rejected.
+- **API authentication**: an API key is required for the search, lessons, status and metrics endpoints; unknown or missing keys are rejected. The service refuses to start without any configured key, and placeholder keys are rejected.
 - **Web panel authentication**: user names with PBKDF2 password hashes, a mandatory session signing secret (the panel refuses to start without it), signed HttpOnly `SameSite=Strict` session cookies, login throttling (10 failed attempts per 5 minutes per IP), and server-side role checks (`view`/`manage` plus a separate `sensitive` permission).
 - **Network exposure**: by default the API, MCP and panel bind to loopback only; Qdrant is not published to the host network at all and requires its API key.
 - **Secret protection**: secret scrubbing before indexing, redaction in logs and error messages, exclusion of secret store files, and connector tokens kept in memory only.
@@ -169,7 +173,8 @@ Mechanisms that are implemented and active by default:
 Mechanisms that exist but are optional (disabled by default):
 
 - requiring an API key for MCP requests (`RAG_MCP_REQUIRE_KEY`);
-- scoped API keys with knowledge base, source and repository restrictions (`RAG_ACL_FILE`);
+- scoped API keys with knowledge base, source and repository restrictions (`RAG_ACL_FILE`); an optional per-key `rights` field (read/write/confirm/revoke) in the same file restricts the agent-memory operations a key may perform — without the field a key holds all rights;
+- the agent-memory feature (`RAG_LESSONS_ENABLED`), off by default;
 - tenant isolation with separate collection pairs per knowledge base (`RAG_TENANT_ISOLATION`);
 - rate limiting and daily token quotas (`RAG_RATE_LIMIT_RPM`, `RAG_QUOTA_TOKENS_PER_DAY`);
 - the `Secure` flag on panel session cookies (`RAG_WEB_COOKIE_SECURE`).
