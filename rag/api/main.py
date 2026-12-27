@@ -27,7 +27,10 @@ quota middleware below -- a per-principal request rate
 limit (``RAG_RATE_LIMIT_RPM``) and a daily token quota
 (``RAG_QUOTA_TOKENS_PER_DAY``), both off by default. /health carries no key
 and is never limited; /metrics is deliberately left unlimited (monitoring
-scrapers; the contract grants the discretion).
+scrapers; the contract grants the discretion). With the Agent Memory feature
+on (``RAG_LESSONS_ENABLED``, ADR-0004) the five /lessons* paths join the
+middleware scope and /lessons/search delivers tokens like /search; with the
+feature off the router is not registered and the behaviour is unchanged.
 """
 import json
 import time
@@ -61,9 +64,22 @@ app.include_router(metrics.router)
 # contract's keyed endpoints). /health has no
 # key (never limited); /metrics is left unlimited on purpose -- monitoring
 # scrapers must not be rate-limited (the contract grants the discretion).
+# The Agent Memory paths (ADR-0004) join the scope ONLY with the feature on:
+# with RAG_LESSONS_ENABLED off the router is not registered and the paths
+# must not consume quota state at all (byte-for-byte historical behaviour).
 
 _QUOTA_PATHS = frozenset({"/search", "/status", "/documents", "/documents/related",
                           "/retrieval/providers"})
+
+# The endpoints whose ANSWER carries the delivered tokens: the daily quota
+# records them after a successful response (the /search pattern).
+_TOKEN_PATHS = frozenset({"/search"})
+
+if settings.LESSONS_ENABLED:
+    _QUOTA_PATHS = _QUOTA_PATHS | frozenset({
+        "/lessons", "/lessons/search", "/lessons/update",
+        "/lessons/confirm", "/lessons/invalidate"})
+    _TOKEN_PATHS = _TOKEN_PATHS | frozenset({"/lessons/search"})
 
 
 def _seconds_to_utc_midnight() -> int:
@@ -149,11 +165,12 @@ class _QuotaMiddleware:
                 send, _seconds_to_utc_midnight(),
                 f"token quota exceeded: {quota} tokens per day")
             return
-        if scope.get("path") != "/search":
+        if scope.get("path") not in _TOKEN_PATHS:
             await self.app(scope, receive, send)
             return
-        # /search: buffer the answer to record the delivered tokens -- the
-        # quota is measured in response tokens, which only the answer carries
+        # /search (and /lessons/search with the feature on): buffer the
+        # answer to record the delivered tokens -- the quota is measured in
+        # response tokens, which only the answer carries
         captured = {"status": 0, "body": bytearray()}
 
         async def send_wrapped(message):
@@ -209,3 +226,37 @@ def _check_acl_file_permissions():
     POSIX mode to inspect.
     """
     deps._journal_acl_file_permissions(settings.ACL_FILE.strip())
+
+
+# ---------------- agent memory / lessons learned (ADR-0004) ----------------
+#
+# Additive and OFF by default: with RAG_LESSONS_ENABLED unset the lessons
+# router is NOT registered (the /lessons* paths do not exist -- 404), the
+# lessons file is never opened and the dense collection is never created, so
+# the behaviour is byte-for-byte the historical one. With the feature on the
+# five paths join the quota middleware scope (above) and /lessons/search
+# delivers tokens like /search.
+
+if settings.LESSONS_ENABLED:
+    from rag import lessons as lessons_core
+    from rag.api.routes import lessons as lessons_routes
+    from rag.api.services import lessons as lessons_svc
+
+    app.include_router(lessons_routes.router)
+
+    @app.on_event("startup")
+    def _lessons_startup():
+        """Fail-fast read of the lessons store, then best-effort accelerator.
+
+        A broken or unreadable lessons file stops the api at startup (the
+        RAG_ACL_FILE pattern: with the feature enabled a corrupt store must
+        never run). The dense collection guarantee and the point reconcile
+        are best effort -- a vector store outage degrades lessons search to
+        the in-process BM25 channel, never the startup (JSON is the truth,
+        the collection the accelerator).
+        """
+        try:
+            lessons_core.load_store(settings.LESSONS_FILE)
+        except lessons_core.LessonStoreError as e:
+            raise RuntimeError(f"lessons store is broken: {e}") from None
+        lessons_svc.ensure_ready()

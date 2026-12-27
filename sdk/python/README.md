@@ -65,6 +65,35 @@ for hit in resp["results"]:
 print(client.retrieval_providers(check=True))
 ```
 
+Память агента (сохранённый опыт, уроки). Эндпоинты `/lessons*` работают,
+если на сервере включена функция (`RAG_LESSONS_ENABLED=1`). Запись создаёт
+черновик; в поиск уроки попадают только после явного подтверждения:
+
+```python
+# сохранить урок; event_id делает повторный save идемпотентным
+saved = client.save_lesson(
+    "индексация залипает на большом репозитории",
+    "sync_all не завершается за час на репозитории с 100k файлов",
+    "ограничить размер партии и увеличить интервал синхронизации",
+    tags=["indexer", "performance"],
+    evidence=["https://example.com/incidents/42"],
+    event_id="task-123-retry",
+)
+print(saved["id"], saved["status"], saved["created"])
+
+# поиск уроков (по умолчанию — только подтверждённые)
+for lesson in client.search_lessons("индексация залипает")["results"]:
+    print(lesson["rank"], lesson["title"], lesson["status"])
+
+# новая ревизия черновика, подтверждение и отзыв
+client.update_lesson(saved["id"], solution="...")
+client.confirm_lesson(saved["id"])
+client.invalidate_lesson(saved["id"], status="stale", reason="устарело")
+```
+
+Тексты уроков — недоверенный ввод: RAG не проверяет и не выполняет их;
+секреты в уроки писать нельзя (это обязанность клиента-автора).
+
 Ошибки: `RagError(status, detail)` — HTTP-код и текст ответа API.
 
 `search_texts()` — тот же `POST /search`, но возвращает только список хитов

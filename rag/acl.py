@@ -19,7 +19,8 @@ File format (version 1)::
       "version": 1,
       "keys": [
         {"name": "team-a", "key": "<secret>",
-         "kb": ["team-a"], "source": ["git"], "repo": ["org/app"]},
+         "kb": ["team-a"], "source": ["git"], "repo": ["org/app"],
+         "rights": ["read", "write"]},
         {"name": "reader", "key": "<secret>", "source": ["youtrack"]}
       ]
     }
@@ -36,6 +37,10 @@ pattern):
   or empty = the dimension is unrestricted. A key with all three unrestricted
   is unscoped (legacy full access) and is marked (startup journal warning +
   /status listing), per the confirmed key lifecycle.
+- ``rights``: optional list of operation names from ``RIGHTS`` (ADR-0004,
+  Agent Memory). Absent = every right (the legacy full-access default; env
+  keys keep it). An unknown name or an explicitly empty list is a config
+  error: the field narrows operations, it must never widen them silently.
 - Unknown fields in an entry are rejected: a typo in a scope field
   (``"kbs"`` instead of ``"kb"``) must not silently grant full access.
 
@@ -54,8 +59,13 @@ from pathlib import Path
 # the scope dimensions, in the order the clauses are emitted
 SCOPES = ("kb", "source", "repo")
 
+# operation rights of a key (ADR-0004, Agent Memory / Lessons Learned): a key
+# without the ``rights`` field holds every right (the legacy full-access
+# default, env keys included); the field only ever narrows operations.
+RIGHTS = ("read", "write", "confirm", "revoke")
+
 # the only fields an ACL file entry may carry (unknown fields are a config error)
-_ENTRY_FIELDS = frozenset({"name", "key", *SCOPES})
+_ENTRY_FIELDS = frozenset({"name", "key", "rights", *SCOPES})
 
 
 class AclError(ValueError):
@@ -70,12 +80,22 @@ class ScopeError(Exception):
     """
 
 
+class RightError(ScopeError):
+    """A key reaches the endpoint but lacks the operation right (HTTP 403).
+
+    A subclass of :class:`ScopeError`, so existing scope-denial handlers keep
+    working unchanged (ADR-0004, Agent Memory).
+    """
+
+
 @dataclass(frozen=True)
 class Principal:
     """An authenticated API key and its access scope.
 
     ``kb`` / ``source`` / ``repo`` hold the allowed values of the matching
-    payload field; ``None`` means the dimension is unrestricted. The secret is
+    payload field; ``None`` means the dimension is unrestricted. ``rights``
+    holds the allowed operation names (ADR-0004); ``None`` means every right
+    (the legacy full-access default, env keys included). The secret is
     deliberately NOT part of the principal: it stays in the store so it can
     never leak through a log line or a response field by accident.
     """
@@ -84,6 +104,7 @@ class Principal:
     kb: tuple[str, ...] | None = None
     source: tuple[str, ...] | None = None
     repo: tuple[str, ...] | None = None
+    rights: tuple[str, ...] | None = None
 
     @property
     def unscoped(self) -> bool:
@@ -98,7 +119,7 @@ class Principal:
         identical visibility anyway, so a name collision can never leak data
         across principals through the result cache.
         """
-        return (self.name, self.kb, self.source, self.repo)
+        return (self.name, self.kb, self.source, self.repo, self.rights)
 
 
 @dataclass
@@ -151,6 +172,32 @@ def _scope_list(entry: dict, dim: str, path: str, name: str) -> tuple[str, ...] 
     return tuple(v.strip() for v in raw) or None  # an empty list = unrestricted
 
 
+def _rights_list(entry: dict, path: str, name: str) -> tuple[str, ...] | None:
+    """The operation rights: absent -> None (every right), else a sorted tuple.
+
+    The field only narrows operations (ADR-0004): an unknown right name or an
+    explicitly empty list is a config error, never a silent widening. Sorted
+    at parse time so two spellings of the same set share one scope signature.
+    """
+    raw = entry.get("rights")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(v, str) and v.strip() for v in raw):
+        raise AclError(
+            f"ACL file {path}: entry {name!r}: 'rights' must be a list of right names")
+    rights = tuple(v.strip() for v in raw)
+    if not rights:
+        raise AclError(
+            f"ACL file {path}: entry {name!r}: 'rights' must not be empty "
+            "(omit the field for full access)")
+    unknown = [v for v in rights if v not in RIGHTS]
+    if unknown:
+        raise AclError(
+            f"ACL file {path}: entry {name!r}: unknown rights {unknown} "
+            f"(allowed: {list(RIGHTS)})")
+    return tuple(sorted(rights))
+
+
 def parse_acl_file(text: str, path: str) -> list[tuple[str, Principal]]:
     """Parse and validate the ACL file JSON into ``(secret, principal)`` pairs.
 
@@ -200,6 +247,7 @@ def parse_acl_file(text: str, path: str) -> list[tuple[str, Principal]]:
             kb=_scope_list(entry, "kb", path, name),
             source=_scope_list(entry, "source", path, name),
             repo=_scope_list(entry, "repo", path, name),
+            rights=_rights_list(entry, path, name),
         )
         out.append((secret, principal))
     return out
@@ -295,6 +343,20 @@ def check_scope(principal: Principal, flt: dict | None) -> None:
             if v not in allowed:
                 raise ScopeError(
                     f"access denied: filters.{dim} value {v!r} is outside the key scope")
+
+
+def check_right(principal: Principal, right: str) -> None:
+    """Raise ``RightError`` when the principal lacks an operation right.
+
+    A principal without the ``rights`` field (None) holds every right -- the
+    legacy full-access default (env keys and keys written before ADR-0004).
+    Rights narrow operations only; they never replace the scope check
+    (ADR-0004, Agent Memory).
+    """
+    if principal.rights is None:
+        return
+    if right not in principal.rights:
+        raise RightError(f"access denied: key lacks the '{right}' right")
 
 
 def mask_secret(secret: str) -> str:

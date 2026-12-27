@@ -53,10 +53,13 @@ RAG — **retrieval-only**: внутри нет LLM, только поиск п�
 `tokens`.
 
 MCP-сервер (порт `8081`, streamable HTTP, endpoint `/mcp`) предоставляет
-**13 инструментов** (`search`, `search_code`, `search_documents`,
-`search_issues`, `search_logs`, `search_test_cases`, `get_document`,
-`get_related`, `list_repos`, `list_sources`, `list_knowledge_bases`,
-`get_index_status`, `get_source_status`), 2 ресурса и 2 промпта. Полный
+**18 инструментов**: 13 поиска и состояния (`search`, `search_code`,
+`search_documents`, `search_issues`, `search_logs`, `search_test_cases`,
+`get_document`, `get_related`, `list_repos`, `list_sources`,
+`list_knowledge_bases`, `get_index_status`, `get_source_status`) и 5 памяти
+агентов (`save_lesson`, `search_lessons`, `update_lesson`, `confirm_lesson`,
+`invalidate_lesson`; работают при включённой на API `RAG_LESSONS_ENABLED`),
+2 ресурса и 2 промпта. Полный
 список и сигнатуры — в [MCP.md](MCP.md); набор инструментов настраивается
 переменной `RAG_MCP_TOOLS` ([CONFIGURATION.md](CONFIGURATION.md)).
 
@@ -761,7 +764,7 @@ async def main() -> None:
             "url": "http://host.docker.internal:8081/mcp",
         }
     })
-    tools = await client.get_tools()          # 13 tools from the RAG server
+    tools = await client.get_tools()          # 18 tools from the RAG server
     search_code = next(t for t in tools if t.name == "search_code")
     result = await search_code.ainvoke({"query": "backup restore", "limit": 2})
     print(result)
@@ -968,7 +971,7 @@ Dify подключится, импортирует инструменты, и �
 | `mcp_initialize` | MCP `initialize` → serverInfo `rag`, протокол, заголовок `mcp-session-id` | всегда |
 | `mcp_initialized_notify` | `notifications/initialized` → 200/202/204 | после initialize |
 | `mcp_tools_list` | `tools/list` → непустой набор, обязательны `search_code` и `search` | после initialize |
-| `mcp_tools_complete` | `tools/list` содержит все 13 канонических имён инструментов | подмножество (`RAG_MCP_TOOLS` / control-файл) → WARN |
+| `mcp_tools_complete` | `tools/list` содержит все 18 канонических имён инструментов | подмножество (`RAG_MCP_TOOLS` / control-файл) → WARN |
 | `mcp_resources_list` | `resources/list` → непустой массив (`rag://status`, `rag://sources`) | пустой массив → WARN |
 | `mcp_prompts_list` | `prompts/list` → непустой массив (`investigate_issue`, `explore_repo`) | пустой массив → WARN |
 | `mcp_tool_call` | `tools/call search_code` → контент без ошибки | индекс пуст → WARN |

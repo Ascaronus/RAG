@@ -1,8 +1,11 @@
 """The MCP server: a thin proxy exposing the retrieval index over MCP.
 
-Tool surface: 13 read-only tools — search_code/list_repos plus the universal
-search, the specialized search presets, the document tools (get_document/
-get_related) and the status tools (RAG_MCP_TOOLS selects a subset) — two
+Tool surface: 18 tools — 13 read-only (search_code/list_repos plus the
+universal search, the specialized search presets, the document tools
+(get_document/get_related) and the status tools) and 5 agent-memory tools
+(save_lesson/search_lessons/update_lesson/confirm_lesson/invalidate_lesson;
+they proxy the /lessons* REST surface and work only when the API has
+RAG_LESSONS_ENABLED on) — RAG_MCP_TOOLS selects a subset — two
 resources (rag://status, rag://sources) and two prompts (investigate_issue,
 explore_repo). Resources and prompts always register regardless of
 RAG_MCP_TOOLS.

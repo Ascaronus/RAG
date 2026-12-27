@@ -57,13 +57,15 @@ retention.
 | `search` | каждый вызов `/search` (включая нулевые результаты и ошибки) | `request_id`, `channel`, `principal`, `query_preview`, `filters`, `duration_ms`, `results`, `hybrid`, `first_source`, `first_url`, `tokens`, `cached`, `ok`, `error` |
 | `embed_search` | вызов эмбеддинга запроса | `request_id`, `channel`, `query_preview`, `model`, `duration_ms`, `ok`, `error` |
 | `retrieval_route` | маршрутизация многорежимного поиска: по одному событию на провайдера (включая исключённых до вызова) | `request_id`, `provider`, `status` (`ok`/`empty`/`error`/`skipped`), `reason` (`acl`/`breaker`, если исключён до вызова), `failure_kind` (категория сбоя: `config`/`blocked`/`dns`/`network`/`timeout`/`status`/`size`/`protocol`/`deadline`/`parse`/`acl`/`breaker`/`internal`), `elapsed_ms`, `hits`. Текст запроса и адреса не пишутся |
-| `error` | ошибки уровня API (например, недоступен Qdrant в `/status`) | `component`, `operation`, `source`, `message` (до 300 символов), `request_id`, `principal` |
+| `lesson_save` / `lesson_search` / `lesson_update` / `lesson_confirm` / `lesson_invalidate` | операции памяти агентов `/lessons*` (при включённой `RAG_LESSONS_ENABLED`), включая отклонённые (право/валидация/конфликт) | `request_id`, `channel`, `principal`, `ok`, `error`, `duration_ms` и поля операции: `lesson_save` — `lesson_id`, `status`, `revision`, `created`, `duplicate`, `possible_duplicates` (число); `lesson_search` — `query_preview`, `results`, `tokens`, `hybrid`; остальные — `lesson_id`, `status`, `revision`, `found`. Содержимое уроков не пишется, запрос — только обрезанное превью (`events.preview`) |
+| `error` | ошибки уровня API (например, недоступен Qdrant в `/status`); для памяти — деградировавшие, но успешные операции (`lessons_point_sync`, `lessons_collection`, `lessons_startup`, `lessons_dense`) | `component`, `operation`, `source`, `message` (до 300 символов, секреты вырезаны), `request_id`, `principal` |
 | `acl_reload_error` | ошибка горячей перезагрузки ACL-файла `RAG_ACL_FILE`: api остаётся на прежнем store | `component` (`api`), `operation` (`acl_reload`), `message` (путь файла и текст валидации, секреты вырезаны), `request_id` (`null`) |
 
 Поле `principal` — **имя** principal'а API-ключа (не секрет); есть у
-событий `search` и `error`, так что `request_id` привязан к ключу, сделавшему вызов
-(реализация — `rag/api/services/search.py`; `None`, если событие вне зоны
-аутентифицированного запроса).
+событий `search`, `error` и всех `lesson_*`, так что `request_id` привязан к
+ключу, сделавшему вызов
+(реализация — `rag/api/services/search.py`, `rag/api/services/lessons.py`;
+`None`, если событие вне зоны аутентифицированного запроса).
 
 **`indexing`** (пишет `rag-indexer`):
 

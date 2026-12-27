@@ -34,7 +34,8 @@
 Основной способ. Стек описан в [`docker-compose.yml`](../docker-compose.yml):
 пять сервисов (`rag-qdrant`, `rag-indexer`, `rag-api`, `rag-mcp`, `rag-web`),
 сеть `tamir-rag-net`, тома `rag-qdrant-data`, `rag-repos`, `rag-embed-cache`,
-`rag-events`, `rag-control`.
+`rag-events`, `rag-control` и `rag-lessons` (хранилище памяти агентов,
+создаётся всегда, используется при `RAG_LESSONS_ENABLED`).
 
 ```bash
 git clone https://github.com/Ascaronus/RAG.git
@@ -317,7 +318,8 @@ docker compose up -d --build
 ```
 
 Данные переживают обновление: тома (`rag-qdrant-data`, `rag-repos`,
-`rag-embed-cache`) не трогаются, полная переиндексация не требуется —
+`rag-embed-cache`, а при включённой памяти агентов — `rag-lessons`) не
+трогаются, полная переиндексация не требуется —
 переиндексируются только изменённые файлы. Порядок обновления и откат —
 также в [FAQ.md](FAQ.md).
 

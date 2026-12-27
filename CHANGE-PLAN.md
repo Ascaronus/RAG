@@ -3809,3 +3809,103 @@ SECURITY.md (раздел «Серверное принуждение скоуп
   `get_related`);
 - `notes` возможностей local-провайдера retrieval — единый строковый элемент
   (`GET /retrieval/providers`; исправление сделано после 0.8.4a2).
+
+## Фича: память агентов / Lessons Learned (RAG-11) (27 дек 2026)
+
+Задача RAG-11: накопление проверенного опыта агентов. Архитектура —
+ADR-0004 (`docs/adr/0004-agent-memory-lessons.md`): источник истины —
+версионированные JSON-записи (`RAG_LESSONS_FILE`, дефолт
+`/lessons/lessons.json`, том `rag-lessons`, единственный писатель — api);
+dense-коллекция `lessons` (`RAG_LESSONS_COLLECTION`) — ускоритель поиска
+(перестраивается reconcile'ом на старте api); лексический BM25 считается
+in-process по тому же корпусу; слияние — RRF; токен-бюджет применяется после
+слияния (хит, не влезающий в бюджет, пропускается, а не усекается);
+реранкер stage-2 отложен. Фича **выключена по умолчанию**
+(`RAG_LESSONS_ENABLED`): при выключенном флаге роутер `/lessons*` не
+регистрируется (404), поведение остальных эндпоинтов байт-в-байт прежнее.
+
+**Ядро** (`rag/lessons.py`; импорты только stdlib + `rag.lexical`): схема и
+валидация записей (title/context/solution обязательны, лимиты полей, теги
+и evidence списками с капами), жизненный цикл draft → confirmed / stale /
+revoked (confirmed/revoked неизменяемы — 409), TTL (`ttl_seconds` при
+сохранении; истёкшие исключаются из выдачи всегда), идемпотентность по
+`event_id` в пределах области kb+repo, дедуп содержимого по хешу,
+`possible_duplicates` (Jaccard ≥ `RAG_LESSONS_SIM_THRESHOLD`, без LLM),
+ревизии с `history` (кап 50), видимость по скоупам принципала (kb/repo),
+in-process BM25, атомарное сохранение (tmp + `os.replace` + `.bak`),
+fail-fast битого хранилища.
+
+**REST** (`rag/api/routes/lessons.py` + `rag/api/services/lessons.py`): пять
+POST-эндпоинтов (`/lessons`, `/lessons/search`, `/lessons/update`,
+`/lessons/confirm`, `/lessons/invalidate`); неизвестный или невидимый `id` →
+200 `{"ok": false, "found": false}` (никогда не 404: существование чужой
+записи не раскрывается); автопростановка `kb`/`repo` для скоупованных ключей
+(иначе 400 «explicit kb/repo required»), явное значение вне скоупа — 403 до
+чтения хранилища; пути покрыты квотами (`_QUOTA_PATHS`, `_TOKEN_PATHS`:
+токены `/lessons/search` учитываются в дневной квоте как у `/search`);
+журналирование событий `lesson_save`/`lesson_search`/`lesson_update`/
+`lesson_confirm`/`lesson_invalidate` (метаданные: имя principal'а, обрезанные
+превью, содержимое уроков не пишется); аддитивная секция `lessons` в
+`/status` (глобальные счётчики по статусам); fail-fast битого хранилища на
+старте + reconcile dense-точек. `RAG_LESSONS_FILE` исключён из скана секретов
+(`resolve_secret_file_refs`) во всех четырёх точках импорта настроек
+(api/mcp/web/indexer) — это путь к хранилищу, а не секретная ссылка.
+
+**Права ключей** (`rag/acl.py`): опциональное поле `rights` в `acl.json`
+(`read`/`write`/`confirm`/`revoke`; отсутствие поля = все права, полная
+обратная совместимость; неизвестное имя права — fail-fast валидации);
+`RightError` (подкласс `ScopeError`) → 403. Панель `rights` не отображает и
+не редактирует, но смена скоупов и ротация секрета запись сохраняют (копия
+всего dict'а).
+
+**MCP + SDK** (`rag/mcp/server.py`, `rag/mcp/toolnames.py`): пять
+инструментов (`save_lesson`, `search_lessons`, `update_lesson`,
+`confirm_lesson`, `invalidate_lesson`) зарегистрированы всегда — baseline
+`RAG_MCP_TOOLS` теперь 18; аннотации по контракту ADR-0004 (search —
+readOnly/idempotent; save/update — неидемпотентны; confirm/invalidate —
+идемпотентны; все destructive=false, openWorld=false); результаты
+`search_lessons` оборачиваются маркировкой недоверенного контента при
+`RAG_UNTRUSTED_MARK`. SDK Python и TypeScript: по пять методов с теми же
+именами (TypeScript — camelCase + интерфейсы), README обоих SDK обновлены.
+
+**Инфраструктура**: том `rag-lessons` в `docker-compose.yml` + монтирование
+в api на запись (единственный писатель); при выключенной фиче монтирование
+безвредно. Бамп версии 0.8.4a3 -> 0.8.4a4 (VERSION, `rag.__version__`,
+appVersion чарта).
+
+**Тесты**: новые `tests/test_lessons.py` (49 — ядро),
+`tests/test_lessons_api.py` (64 — REST-контракт: права, скоупы, неизменяемость,
+dense-индексация при confirm и удаление при invalidate, деградация dense,
+бюджет, секция /status, квоты, startup fail-fast/reconcile, 404 при выключенной
+фиче), `tests/test_lessons_mcp.py` (36 — регистрация 5 инструментов,
+аннотации, payload-сборка, рендер и маркировка, методы SDK Python) — итого 149.
+Дополнены `tests/test_acl.py` (rights/check_right), `tests/test_mcp_tools.py`
+(18 инструментов), `scripts/verify-integrations.py` (`_EXPECTED_TOOLS` — 18
+канонических имён). Полный прогон (Windows): **2963 passed, 2 failed,
+4 skipped**; оба падения предсуществующие (CRLF-трансляция в
+`test_local_files`/`test_obsidian` — на Linux/CI зелёные, задокументированы
+ранее); интермиттентный timing-тест `test_indexer_duration` в этом прогоне
+зелёный.
+
+**Документация**: ADR-0004 (новый) + docs/README.md (строка индекса);
+API.md (раздел «Память агентов», права в аутентификации, секция `lessons`
+в `/status`, каталог эндпоинтов); CONFIGURATION.md (4 переменные `RAG_LESSONS_*`,
+квоты, `RAG_MCP_TOOLS` — 18 имён); MCP.md (5 инструментов, вводная, аннотации,
+SDK); AGENTS.md (инструменты, раздел «Память агентов», `rights` в ACL,
+панель); SECURITY.md (поверхность ключом, скоупы и права, журнал, недоверенный
+контент); MONITORING.md (события `lesson_*`, поле `principal`);
+BACKUP-RESTORE.md (том `rag-lessons`, ограничение бандлов, сводка);
+TESTING.md (129 файлов, группа «память агентов», 18 tools); WEB-PANEL.md
+(`rights` не редактируется панелью, сохраняются при CRUD); INSTALLATION.md
+(том); RESOURCES.md (том); ARCHITECTURE.md (ключи, права); README.md /
+README.ru.md (строка фичи, 18 инструментов); FAQ.md, DEVELOPMENT.md,
+integrations.md (счётчики инструментов). QUICKSTART.md, SEARCH.md,
+INDEXING.md, RETRIEVAL.md, SOURCES.md, PROVIDERS.md, CONNECTORS.md,
+CONTROL.md, TROUBLESHOOTING.md, PLUGIN-SDK.md, BENCHMARKS.md — без изменений
+(фича опциональна и выключена по умолчанию, состав сервисов не менялся).
+
+**Осознанные ограничения первой итерации** (в задаче отражены в комментарии):
+авто-сбор опыта из диалогов (collector) и готовые примеры (examples) отложены;
+хранилище уроков не входит в бандлы `rag.backup`/`scripts/backup.sh` —
+бэкап на уровне тома задокументирован; реранкер stage-2 для поиска уроков
+отложен (ADR-0004).

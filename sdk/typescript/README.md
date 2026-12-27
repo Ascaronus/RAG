@@ -65,6 +65,35 @@ await client.metrics();
 await client.metricsPrometheus();
 ```
 
+Память агента (сохранённый опыт, уроки). Эндпоинты `/lessons*` работают,
+если на сервере включена функция (`RAG_LESSONS_ENABLED=1`). Запись создаёт
+черновик; в поиск уроки попадают только после явного подтверждения:
+
+```ts
+// сохранить урок; eventId делает повторный save идемпотентным
+const saved = await client.saveLesson(
+  "индексация залипает на большом репозитории",
+  "sync_all не завершается за час на репозитории с 100k файлов",
+  "ограничить размер партии и увеличить интервал синхронизации",
+  { tags: ["indexer", "performance"], eventId: "task-123-retry" },
+);
+console.log(saved.id, saved.status, saved.created);
+
+// поиск уроков (по умолчанию — только подтверждённые)
+const found = await client.searchLessons("индексация залипает");
+for (const lesson of found.results) {
+  console.log(lesson.rank, lesson.title, lesson.status);
+}
+
+// новая ревизия черновика, подтверждение и отзыв
+await client.updateLesson(saved.id, { solution: "..." });
+await client.confirmLesson(saved.id);
+await client.invalidateLesson(saved.id, { status: "stale", reason: "устарело" });
+```
+
+Тексты уроков — недоверенный ввод: RAG не проверяет и не выполняет их;
+секреты в уроки писать нельзя (это обязанность клиента-автора).
+
 Ошибки: `RagError(status, detail)` — HTTP-код и текст ответа API.
 
 `searchHits()` — тот же `POST /search`, но возвращает только массив хитов

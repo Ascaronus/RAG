@@ -9,9 +9,11 @@ Usage:
         print(hit["rank"], hit["repo"], hit["path"], hit["score"])
 
 The client is a thin typed wrapper over the REST contract: POST /search,
-POST /status, GET /health, GET /metrics, GET /metrics/prometheus. All
-requests carry the x-api-key header and the X-RAG-Channel marker so the
-panel can tell where a query came from.
+POST /status, GET /health, GET /metrics, GET /metrics/prometheus, and the
+agent-memory surface (POST /lessons, /lessons/search, /lessons/update,
+/lessons/confirm, /lessons/invalidate -- enabled on the server with
+RAG_LESSONS_ENABLED). All requests carry the x-api-key header and the
+X-RAG-Channel marker so the panel can tell where a query came from.
 """
 from __future__ import annotations
 
@@ -127,3 +129,165 @@ class RagClient:
     def metrics_prometheus(self) -> str:
         """GET /metrics/prometheus. Same numbers as /metrics, Prometheus text exposition format (raw text)."""
         return self._request("GET", "/metrics/prometheus", raw=True)
+
+    # -- agent memory (lessons) ------------------------------------------------
+
+    def save_lesson(
+        self,
+        title: str,
+        context: str,
+        solution: str,
+        *,
+        result: str | None = None,
+        mistakes: str | None = None,
+        tags: list[str] | None = None,
+        source: str | None = None,
+        evidence: list[str] | None = None,
+        author: str | None = None,
+        kb: str | None = None,
+        repo: str | None = None,
+        confidence: float | None = None,
+        ttl_seconds: int | None = None,
+        event_id: str | None = None,
+    ) -> dict:
+        """POST /lessons. Save a lesson record; it is stored as a draft.
+
+        ``event_id`` makes the save idempotent within the access area: a
+        repeated save with the same event_id returns the existing record.
+        The record becomes searchable only after ``confirm_lesson``.
+        Optional fields ride along only when set.
+        """
+        body: dict[str, Any] = {"title": title, "context": context,
+                                "solution": solution}
+        if result is not None:
+            body["result"] = result
+        if mistakes is not None:
+            body["mistakes"] = mistakes
+        if tags is not None:
+            body["tags"] = tags
+        if source is not None:
+            body["source"] = source
+        if evidence is not None:
+            body["evidence"] = evidence
+        if author is not None:
+            body["author"] = author
+        if kb is not None:
+            body["kb"] = kb
+        if repo is not None:
+            body["repo"] = repo
+        if confidence is not None:
+            body["confidence"] = confidence
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        if event_id is not None:
+            body["event_id"] = event_id
+        return self._request("POST", "/lessons", body)
+
+    def search_lessons(
+        self,
+        query: str,
+        *,
+        top_k: int | None = None,
+        max_tokens: int | None = None,
+        hybrid: bool | None = None,
+        status: str | list[str] | None = None,
+        tags: list[str] | None = None,
+        kb: str | list[str] | None = None,
+        repo: str | list[str] | None = None,
+        min_confidence: float | None = None,
+    ) -> dict:
+        """POST /lessons/search. Hybrid search over the lesson corpus.
+
+        Returns the full payload (results, token budget, channel counts).
+        Without ``status`` only confirmed records are returned; optional
+        fields ride along only when set.
+        """
+        body: dict[str, Any] = {"query": query}
+        if top_k is not None:
+            body["top_k"] = top_k
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
+        if hybrid is not None:
+            body["hybrid"] = hybrid
+        if status is not None:
+            body["status"] = status
+        if tags is not None:
+            body["tags"] = tags
+        if kb is not None:
+            body["kb"] = kb
+        if repo is not None:
+            body["repo"] = repo
+        if min_confidence is not None:
+            body["min_confidence"] = min_confidence
+        return self._request("POST", "/lessons/search", body)
+
+    def update_lesson(
+        self,
+        id: str,
+        *,
+        title: str | None = None,
+        context: str | None = None,
+        solution: str | None = None,
+        result: str | None = None,
+        mistakes: str | None = None,
+        tags: list[str] | None = None,
+        source: str | None = None,
+        evidence: list[str] | None = None,
+        author: str | None = None,
+        confidence: float | None = None,
+        ttl_seconds: int | None = None,
+    ) -> dict:
+        """POST /lessons/update. A new revision of a draft/stale record.
+
+        Only the fields passed replace the stored ones; confirmed and
+        revoked records are immutable (the API answers 409). Optional
+        fields ride along only when set.
+        """
+        body: dict[str, Any] = {"id": id}
+        if title is not None:
+            body["title"] = title
+        if context is not None:
+            body["context"] = context
+        if solution is not None:
+            body["solution"] = solution
+        if result is not None:
+            body["result"] = result
+        if mistakes is not None:
+            body["mistakes"] = mistakes
+        if tags is not None:
+            body["tags"] = tags
+        if source is not None:
+            body["source"] = source
+        if evidence is not None:
+            body["evidence"] = evidence
+        if author is not None:
+            body["author"] = author
+        if confidence is not None:
+            body["confidence"] = confidence
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        return self._request("POST", "/lessons/update", body)
+
+    def invalidate_lesson(
+        self,
+        id: str,
+        *,
+        status: str | None = None,
+        reason: str | None = None,
+    ) -> dict:
+        """POST /lessons/invalidate. Withdraw a record ("revoked", the
+        server default) or mark it stale; it leaves the search issuance.
+        Optional fields ride along only when set.
+        """
+        body: dict[str, Any] = {"id": id}
+        if status is not None:
+            body["status"] = status
+        if reason is not None:
+            body["reason"] = reason
+        return self._request("POST", "/lessons/invalidate", body)
+
+    def confirm_lesson(self, id: str) -> dict:
+        """POST /lessons/confirm. The explicit confirmation step: the
+        record becomes searchable (RAG never confirms on its own).
+        """
+        return self._request("POST", "/lessons/confirm", {"id": id})

@@ -11,9 +11,12 @@
  *   }
  *
  * The client is a thin wrapper over the REST contract: POST /search,
- * POST /status, GET /health, GET /metrics, GET /metrics/prometheus. Every
- * request carries the x-api-key header and the X-RAG-Channel marker (runs in
- * Node 18+, Deno, Bun and modern browsers with fetch).
+ * POST /status, GET /health, GET /metrics, GET /metrics/prometheus, and the
+ * agent-memory surface (POST /lessons, /lessons/search, /lessons/update,
+ * /lessons/confirm, /lessons/invalidate -- enabled on the server with
+ * RAG_LESSONS_ENABLED). Every request carries the x-api-key header and the
+ * X-RAG-Channel marker (runs in Node 18+, Deno, Bun and modern browsers
+ * with fetch).
  */
 
 export interface ProviderSource {
@@ -96,6 +99,120 @@ export interface SearchOptions {
   hybrid?: boolean;
   /** Retrieval provider names to search (the plan's default when omitted). */
   providers?: string[];
+}
+
+// -- agent memory (lessons) ---------------------------------------------------
+
+/** One lesson hit of POST /lessons/search (the REST JSON shape, verbatim). */
+export interface LessonHit {
+  rank: number;
+  id: string;
+  score: number;
+  rrf?: number;
+  dense_rank: number;
+  lex_rank: number;
+  title: string;
+  status: string;
+  revision: number;
+  tags: string[];
+  kb: string | null;
+  repo: string | null;
+  source: string;
+  evidence: string[];
+  author: string;
+  confidence: number | null;
+  created_at: string;
+  updated_at: string;
+  expires_at: string | null;
+  context: string;
+  solution: string;
+  result: string;
+  mistakes: string;
+  tokens: number;
+}
+
+export interface LessonSearchResponse {
+  query: string;
+  results: LessonHit[];
+  tokens: number;
+  budget: number;
+  hybrid: boolean;
+  dense_hits: number;
+  lexical_hits: number;
+  merged: number;
+  /** Always present: links the answer to the server log. */
+  request_id?: string;
+}
+
+export interface SearchLessonsOptions {
+  topK?: number;
+  maxTokens?: number;
+  hybrid?: boolean;
+  /** Status names (one or a list); omitted = confirmed records only. */
+  status?: string | string[];
+  tags?: string[];
+  kb?: string | string[];
+  repo?: string | string[];
+  minConfidence?: number;
+}
+
+export interface SaveLessonOptions {
+  result?: string;
+  mistakes?: string;
+  tags?: string[];
+  source?: string;
+  evidence?: string[];
+  author?: string;
+  kb?: string;
+  repo?: string;
+  confidence?: number;
+  ttlSeconds?: number;
+  /** Idempotency key: a repeated save with it returns the existing record. */
+  eventId?: string;
+}
+
+export interface UpdateLessonOptions {
+  title?: string;
+  context?: string;
+  solution?: string;
+  result?: string;
+  mistakes?: string;
+  tags?: string[];
+  source?: string;
+  evidence?: string[];
+  author?: string;
+  confidence?: number;
+  ttlSeconds?: number;
+}
+
+export interface InvalidateLessonOptions {
+  /** "revoked" (the server default) or "stale". */
+  status?: string;
+  reason?: string;
+}
+
+export interface LessonSaveResponse {
+  ok: boolean;
+  id: string;
+  status: string;
+  revision: number;
+  created: boolean;
+  duplicate: boolean;
+  possible_duplicates: { id: string; title: string }[];
+  /** Always present: links the answer to the server log. */
+  request_id?: string;
+}
+
+/** The answer of /lessons/update, /lessons/confirm and /lessons/invalidate. */
+export interface LessonMutationResponse {
+  ok: boolean;
+  /** False for an unknown or invisible id (never a 404). */
+  found?: boolean;
+  id?: string;
+  revision?: number;
+  status?: string;
+  /** Always present: links the answer to the server log. */
+  request_id?: string;
 }
 
 export class RagError extends Error {
@@ -209,5 +326,82 @@ export class RagClient {
   /** GET /metrics/prometheus — same numbers as /metrics in Prometheus text exposition format. */
   metricsPrometheus(): Promise<string> {
     return this.requestText("GET", "/metrics/prometheus");
+  }
+
+  // -- agent memory (lessons) ---------------------------------------------------
+
+  /** POST /lessons: save a lesson record (draft); eventId makes it idempotent. */
+  saveLesson(
+    title: string,
+    context: string,
+    solution: string,
+    opts: SaveLessonOptions = {},
+  ): Promise<LessonSaveResponse> {
+    const body: Record<string, unknown> = { title, context, solution };
+    if (opts.result !== undefined) body.result = opts.result;
+    if (opts.mistakes !== undefined) body.mistakes = opts.mistakes;
+    if (opts.tags !== undefined) body.tags = opts.tags;
+    if (opts.source !== undefined) body.source = opts.source;
+    if (opts.evidence !== undefined) body.evidence = opts.evidence;
+    if (opts.author !== undefined) body.author = opts.author;
+    if (opts.kb !== undefined) body.kb = opts.kb;
+    if (opts.repo !== undefined) body.repo = opts.repo;
+    if (opts.confidence !== undefined) body.confidence = opts.confidence;
+    if (opts.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+    if (opts.eventId !== undefined) body.event_id = opts.eventId;
+    return this.request<LessonSaveResponse>("POST", "/lessons", body);
+  }
+
+  /** POST /lessons/search: hybrid search over the lesson corpus. */
+  searchLessons(
+    query: string,
+    opts: SearchLessonsOptions = {},
+  ): Promise<LessonSearchResponse> {
+    const body: Record<string, unknown> = { query };
+    if (opts.topK !== undefined) body.top_k = opts.topK;
+    if (opts.maxTokens !== undefined) body.max_tokens = opts.maxTokens;
+    if (opts.hybrid !== undefined) body.hybrid = opts.hybrid;
+    if (opts.status !== undefined) body.status = opts.status;
+    if (opts.tags !== undefined) body.tags = opts.tags;
+    if (opts.kb !== undefined) body.kb = opts.kb;
+    if (opts.repo !== undefined) body.repo = opts.repo;
+    if (opts.minConfidence !== undefined) body.min_confidence = opts.minConfidence;
+    return this.request<LessonSearchResponse>("POST", "/lessons/search", body);
+  }
+
+  /** POST /lessons/update: a new revision of a draft/stale record. */
+  updateLesson(
+    id: string,
+    opts: UpdateLessonOptions = {},
+  ): Promise<LessonMutationResponse> {
+    const body: Record<string, unknown> = { id };
+    if (opts.title !== undefined) body.title = opts.title;
+    if (opts.context !== undefined) body.context = opts.context;
+    if (opts.solution !== undefined) body.solution = opts.solution;
+    if (opts.result !== undefined) body.result = opts.result;
+    if (opts.mistakes !== undefined) body.mistakes = opts.mistakes;
+    if (opts.tags !== undefined) body.tags = opts.tags;
+    if (opts.source !== undefined) body.source = opts.source;
+    if (opts.evidence !== undefined) body.evidence = opts.evidence;
+    if (opts.author !== undefined) body.author = opts.author;
+    if (opts.confidence !== undefined) body.confidence = opts.confidence;
+    if (opts.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+    return this.request<LessonMutationResponse>("POST", "/lessons/update", body);
+  }
+
+  /** POST /lessons/invalidate: withdraw ("revoked", the server default) or mark stale. */
+  invalidateLesson(
+    id: string,
+    opts: InvalidateLessonOptions = {},
+  ): Promise<LessonMutationResponse> {
+    const body: Record<string, unknown> = { id };
+    if (opts.status !== undefined) body.status = opts.status;
+    if (opts.reason !== undefined) body.reason = opts.reason;
+    return this.request<LessonMutationResponse>("POST", "/lessons/invalidate", body);
+  }
+
+  /** POST /lessons/confirm: the explicit confirmation step. */
+  confirmLesson(id: string): Promise<LessonMutationResponse> {
+    return this.request<LessonMutationResponse>("POST", "/lessons/confirm", { id });
   }
 }

@@ -62,6 +62,11 @@ _EXPECTED_TOOLS = (
     "search_code", "list_repos", "search", "search_issues", "search_test_cases",
     "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
     "get_index_status", "get_source_status", "get_document", "get_related",
+    # agent memory / lessons learned (ADR-0004): the server registers these
+    # always; with the feature off on the api side the calls degrade with the
+    # API error, so they belong to the canonical set unconditionally.
+    "save_lesson", "search_lessons", "update_lesson",
+    "invalidate_lesson", "confirm_lesson",
 )
 
 # Contract fields every /search hit must carry at the top level: the shape

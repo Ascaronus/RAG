@@ -14,7 +14,15 @@ from rag.secrets import resolve_secret_file_refs
 # secret is read below. Only the reference NAMES reach the log, never the
 # values; a reference to an unreadable file is a warning, not a crash
 # (fail-safe: the service keeps running without that secret).
-_resolved_refs, _ref_warnings = resolve_secret_file_refs(os.environ)
+# RAG_LESSONS_FILE is excluded from the scan: it is the PATH of the lessons
+# JSON store (ADR-0004), not a secret reference -- a missing file is the
+# normal first-start state (the store is created on the first save), so
+# scanning it would warn on every fresh start and, once the store exists,
+# load the whole store content into the environment. The variable itself is
+# read as a plain path setting below.
+_secret_scan = {k: v for k, v in os.environ.items()
+                if k != "RAG_LESSONS_FILE"}
+_resolved_refs, _ref_warnings = resolve_secret_file_refs(_secret_scan)
 if _resolved_refs:
     os.environ.update(_resolved_refs)
     print(f"[secrets] resolved {len(_resolved_refs)} secret file reference(s): "
@@ -151,6 +159,18 @@ JUNK_PATHS = [s.strip().lower() for s in os.environ.get("RAG_JUNK_PATHS", "").sp
 # search behaves exactly as before. The API only reports the flag in /status;
 # the indexer owns the actual indexing.
 HISTORY_ENABLED = os.environ.get("RAG_HISTORY_ENABLED", "").strip().lower() not in ("", "0", "false", "no")
+
+# ---------------- agent memory / lessons learned (ADR-0004) ----------------
+# Opt-in lessons store (POST /lessons* endpoints, rag/lessons.py core + the
+# api service/router). OFF by default: with the flag unset the endpoints are
+# not registered and nothing about the lessons surface exists. LESSONS_FILE is
+# the versioned JSON store (a dedicated writable volume); LESSONS_COLLECTION
+# is the dense collection mirroring the searchable lessons; LESSONS_SIM_THRESHOLD
+# is the Jaccard term-overlap floor for the ``possible_duplicates`` hint.
+LESSONS_ENABLED = os.environ.get("RAG_LESSONS_ENABLED", "").strip().lower() not in ("", "0", "false", "no")
+LESSONS_FILE = os.environ.get("RAG_LESSONS_FILE", "/lessons/lessons.json")
+LESSONS_COLLECTION = os.environ.get("RAG_LESSONS_COLLECTION", "lessons")
+LESSONS_SIM_THRESHOLD = float(os.environ.get("RAG_LESSONS_SIM_THRESHOLD", "0.5"))
 
 # ---------------- stage-2 reranker (TB-50) ----------------
 # Optional cross-encoder pass over the top-N stage-1 candidates. OFF by default:

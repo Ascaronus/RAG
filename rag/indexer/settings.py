@@ -18,7 +18,12 @@ from rag.secrets import resolve_secret_file_refs  # noqa: E402
 # non-empty path fills ``<BASE>`` when the direct value is unset, before any
 # secret is read below. Only the reference NAMES reach the log, never the
 # values; a reference to an unreadable file is a warning, not a crash.
-_resolved_refs, _ref_warnings = resolve_secret_file_refs(os.environ)
+# RAG_LESSONS_FILE is excluded from the scan: it is the PATH of the lessons
+# JSON store (ADR-0004), not a secret reference (same exclusion as in
+# rag/api/settings.py).
+_secret_scan = {k: v for k, v in os.environ.items()
+                if k != "RAG_LESSONS_FILE"}
+_resolved_refs, _ref_warnings = resolve_secret_file_refs(_secret_scan)
 if _resolved_refs:
     os.environ.update(_resolved_refs)
     print(f"[secrets] resolved {len(_resolved_refs)} secret file reference(s): "

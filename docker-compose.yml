@@ -128,6 +128,10 @@ services:
       # panel triggers `python -m rag.backup snapshot/restore` here through
       # the docker socket with a fixed argv (rag/web/backups.py)
       - rag-backups:/backups
+      # agent memory (ADR-0004): the lessons JSON store; api is the only
+      # writer (single-writer model). Off by default (RAG_LESSONS_ENABLED);
+      # the mount is harmless while the feature is disabled.
+      - rag-lessons:/lessons
       # stage-2 reranker (TB-50): weights are baked into the image at build time
       # (docker/api.Dockerfile downloads the pinned HF model into /app/rerank-model);
       # a host bind mount would shadow them and diverge from the GHCR image. The
@@ -272,3 +276,8 @@ volumes:
   # service (manifest listing); snapshots are self-contained directories
   rag-backups:
     name: rag-backups
+  # agent memory (ADR-0004): the versioned lessons JSON store, mounted
+  # read-write by the api service only (single writer); join volume-level
+  # backups when the feature is enabled (RAG_LESSONS_ENABLED)
+  rag-lessons:
+    name: rag-lessons

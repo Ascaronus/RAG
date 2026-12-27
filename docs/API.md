@@ -21,10 +21,15 @@ RAG — retrieval-only поисковый сервис: API отдаёт най�
 - Единственное исключение — `GET /health`: работает без ключа (probes готовности).
 - Все эндпоинты, кроме `/health`, отвечают `401` без корректного ключа.
 - Именованные ключи со скоупами: если задан `RAG_ACL_FILE`, ключ
-  резолвится в principal со списками допуска `kb`/`source`/`repo`; явный запрос
-  вне скоупа отвечает `403` (см. раздел «Аутентификация» ниже).
+  резолвится в principal со списками допуска `kb`/`source`/`repo` и
+  (опционально) правами `rights` (`read`/`write`/`confirm`/`revoke` —
+  разграничение операций памяти); явный запрос вне скоупа отвечает `403`
+  (см. раздел «Аутентификация» ниже).
 - Каждый вызов `/search` привязан к `request_id` (поле ответа), который связывает
   ответ, журнал событий и серверный лог.
+- Механизм памяти агентов (уроки, `POST /lessons*`) — опционален: пути
+  существуют только при `RAG_LESSONS_ENABLED` (см. раздел «Память агентов»
+  ниже и [ADR-0004](adr/0004-agent-memory-lessons.md)).
 
 ## Каталог эндпоинтов
 
@@ -35,12 +40,19 @@ RAG — retrieval-only поисковый сервис: API отдаёт най�
 | `GET` | `/retrieval/providers` | Реестр провайдеров поиска: возможности, ревизии контракта, состояние breaker, статистика (`?check=1` — зонд доступности) | `x-api-key` |
 | `POST` | `/documents` | Полное извлечение документа: все чанки одного документа по `source`+`path` (+`repo`), склеенные в порядке чанков | `x-api-key` |
 | `POST` | `/documents/related` | Связанные документы: граф связей (git) + похожие документы через поисковый конвейер | `x-api-key` |
-| `POST` | `/status` | Статистика коллекции, facets, lexical-канал, конфигурация поиска, freshness источников, секция `retrieval` | `x-api-key` |
+| `POST` | `/lessons` | Сохранить урок в память агентов (черновик; идемпотентность по `event_id`) — только при `RAG_LESSONS_ENABLED` | `x-api-key` |
+| `POST` | `/lessons/search` | Поиск подтверждённых уроков: dense + BM25, RRF, токен-бюджет — только при `RAG_LESSONS_ENABLED` | `x-api-key` |
+| `POST` | `/lessons/update` | Новая ревизия черновика/устаревшего урока (подтверждённые неизменяемы, `409`) — только при `RAG_LESSONS_ENABLED` | `x-api-key` |
+| `POST` | `/lessons/confirm` | Подтверждение урока (явная операция, право `confirm`) — только при `RAG_LESSONS_ENABLED` | `x-api-key` |
+| `POST` | `/lessons/invalidate` | Отзыв (`revoked`) или пометка устаревшим (`stale`) — только при `RAG_LESSONS_ENABLED` | `x-api-key` |
+| `POST` | `/status` | Статистика коллекции, facets, lexical-канал, конфигурация поиска, freshness источников, секция `retrieval`, секция `lessons` (при включённой памяти) | `x-api-key` |
 | `GET` | `/metrics` | JSON-агрегация журнала событий: метрики запросов 1ч/24ч/7д + состояние индексатора | `x-api-key` |
 | `GET` | `/metrics/prometheus` | Те же числа в Prometheus text exposition format | `x-api-key` |
 
-Других роутеров в `rag/api/routes/` нет: `main.py` подключает ровно эти шесть
-роутеров (`health`, `status`, `search`, `retrieval`, `documents`, `metrics`).
+Других роутеров в `rag/api/routes/` нет: `main.py` подключает эти роутеры
+(`health`, `status`, `search`, `retrieval`, `documents`, `metrics`) плюс
+условно `lessons` — только при `RAG_LESSONS_ENABLED` (при выключенной
+функции путей `/lessons*` нет: `404`, поведение байт-в-байт прежнее).
 
 ## Аутентификация
 
@@ -85,6 +97,25 @@ curl -sS -H 'x-api-key: <API_KEY>' -H 'Content-Type: application/json' \
 `403` до чтения хранилища, документ вне скоупа неотличим от отсутствующего.
 Формат файла ключей и полное поведение — [AGENTS.md](AGENTS.md), переменная —
 [CONFIGURATION.md](CONFIGURATION.md).
+
+### Права ключей (rights)
+
+Запись `acl.json` может нести опциональное поле `rights` — список из
+`read`, `write`, `confirm`, `revoke`:
+
+| Право | Операции |
+|---|---|
+| `read` | `POST /lessons/search` |
+| `write` | `POST /lessons`, `POST /lessons/update` |
+| `confirm` | `POST /lessons/confirm` |
+| `revoke` | `POST /lessons/invalidate` |
+
+Отсутствие поля = все права (полная обратная совместимость); env-ключи
+остаются legacy-принципалами с полным доступом. Неизвестное имя права —
+ошибка конфигурации на старте (fail-fast, как опечатки в скоупах). Ключ без
+нужного права получает `403` (`RightError` — подкласс `ScopeError`). Права
+разграничивают операции памяти агентов (см. раздел «Память агентов» ниже);
+на остальные эндпоинты не влияют.
 
 ## `POST /search`
 
@@ -538,6 +569,128 @@ curl -sS -X POST http://127.0.0.1:8080/documents/related \
 | `429` | Превышение rate limit или дневной токен-квоты (как у `/search`) |
 | `502` | Ошибка Qdrant при проверке существования документа |
 
+## Память агентов (Lessons Learned)
+
+Опциональный механизм накопления проверенного опыта агентов: уроки хранятся
+как версионированные записи в JSON-файле (`RAG_LESSONS_FILE`, единственный
+писатель — api-сервис), семантический поиск ускоряется dense-коллекцией
+`RAG_LESSONS_COLLECTION`, лексический канал (BM25) считается in-process по
+тому же корпусу, слияние — RRF. Решение и обоснование —
+[ADR-0004](adr/0004-agent-memory-lessons.md).
+
+Пути существуют **только при `RAG_LESSONS_ENABLED`** (по умолчанию выкл.):
+при выключенной функции все `/lessons*` отвечают `404`, поведение остальных
+эндпоинтов байт-в-байт прежнее. Все пять эндпоинтов — POST, заголовок
+`x-api-key`, канал журнала из `X-RAG-Channel`; каждая операция журналируется
+событием (`lesson_save`/`lesson_search`/`lesson_update`/`lesson_confirm`/
+`lesson_invalidate`) с `principal` и `request_id`; пути входят в набор,
+защищаемый квотами (rate limit + дневная токен-квота), а токены выдачи
+`/lessons/search` учитываются в дневной квоте как у `/search`.
+
+**Жизненный цикл записи**: `save` создаёт черновик (`draft`); `confirm` —
+явная операция уполномоченного клиента (право `confirm`; RAG не подтверждает
+опыт сам) переводит запись в `confirmed`; `invalidate` — в `revoked`
+(по умолчанию) или `stale` (право `revoke`); `update` создаёт новую ревизию
+только у `draft`/`stale` (`confirmed`/`revoked` неизменяемы — `409`).
+Поиск по умолчанию отдаёт только `confirmed` и неистёкшие записи (TTL
+(`ttl_seconds` при сохранении, `0` — бессрочно)); истёкшие записи
+исключаются из выдачи всегда. Неизвестный или невидимый принципалу `id` —
+`200` с `{"ok": false, "found": false}` (никогда не `404`: существование
+чужой записи не раскрывается — тот же принцип, что у `POST /documents`).
+
+### `POST /lessons` — сохранить урок
+
+```json
+{
+  "title": "...",            // обязательно, ≤ 300 символов
+  "context": "...",          // обязательно, ≤ 8000
+  "solution": "...",         // обязательно, ≤ 8000
+  "result": "...",           // опционально, ≤ 4000
+  "mistakes": "...",         // опционально, ≤ 4000 (антипаттерны, ошибки)
+  "tags": ["..."],           // до 20 шт, ≤ 50 символов каждая
+  "source": "...",           // метка источника опыта (≤ 300)
+  "evidence": ["..."],       // до 20 ссылок/идентификаторов (≤ 500 каждая)
+  "author": "...",           // агент/клиент (≤ 300)
+  "kb": "...", "repo": "...",// область доступа (≤ 200)
+  "confidence": 0.0,         // опционально, 0..1
+  "ttl_seconds": 0,          // 0 = бессрочно
+  "event_id": "..."          // идемпотентность в пределах области (≤ 200)
+}
+```
+
+Ответ `200`: `{"ok": true, "id", "status": "draft", "revision": 1,
+"created": true, "duplicate": false, "possible_duplicates": [{"id","title"}],
+"request_id"}`. Повторный `save` с тем же `event_id` в той же области
+идемпотентен (`created: false`); совпадение хеша содержимого в той же области
+— `duplicate: true` без создания второй записи. `possible_duplicates` —
+эвристика без LLM: записи той же области с Jaccard-пересечением терминов
+≥ `RAG_LESSONS_SIM_THRESHOLD` (дефолт `0.5`) и другим хешем содержимого; обе
+записи сохраняются, новая помечается флагом `possible_duplicate`. Для
+скоупованного ключа ограниченное измерение (`kb`/`repo`) без явного значения
+проставляется сервером, если у ключа в этом измерении ровно одно разрешённое
+значение, иначе `400` («explicit kb/repo required»); явное значение вне
+скоупа — `403` до чтения хранилища.
+
+### `POST /lessons/search` — поиск уроков
+
+```json
+{
+  "query": "...",            // обязательно (пустой — 400 до эмбеддинга)
+  "top_k": 3,                // 1..20
+  "max_tokens": 2048,
+  "hybrid": true,            // false = только dense
+  "status": ["confirmed"],   // допустимы draft/stale/revoked и список
+  "tags": ["..."], "kb": "...", "repo": "...",
+  "min_confidence": 0.0
+}
+```
+
+Конвейер: dense-канал (коллекция `lessons`, принудительные клаузы скоупов и
+`status=confirmed`; сбой dense деградирует в lexical-only, не `502`) →
+in-process BM25 по видимому корпусу → RRF → токен-бюджет (хит, не влезающий
+в бюджет, пропускается). Форма ответа как у `/search`: `{"query", "results",
+"tokens", "budget", "hybrid", "dense_hits", "lexical_hits", "merged",
+"request_id"}`. Хит урока: `rank`, `id`, `score`, `rrf`, `dense_rank`,
+`lex_rank`, `title`, `status`, `revision`, `tags`, `kb`, `repo`, `source`,
+`evidence`, `author`, `confidence`, `created_at`, `updated_at`, `expires_at`,
+`context`, `solution`, `result`, `mistakes`, `tokens`. Тексты уроков —
+недоверенный вход: через MCP они маркируются (см. [MCP.md](MCP.md)).
+
+### `POST /lessons/update` — новая ревизия
+
+`{"id": "...", "title"?, "context"?, "solution"?, "result"?, "mistakes"?,
+"tags"?, "source"?, "evidence"?, "author"?, "confidence"?, "ttl_seconds"?}`
+→ `{"ok": true, "id", "revision": N+1, "request_id"}`. Переданные поля
+заменяются, остальные сохраняются; прежний снимок уходит в `history` записи
+(кап 50 ревизий). `confirmed`/`revoked` — `409`; пустой набор полей — `400`.
+
+### `POST /lessons/confirm` — подтверждение
+
+`{"id": "..."}` → `{"ok": true, "id", "status": "confirmed",
+"request_id"}`. Требуется право `confirm` (иначе `403`); при переходе в
+`confirmed` запись индексируется dense-точкой (сбой индексации операцию не
+роняет — запись уже подтверждена). Повторный вызов идемпотентен.
+
+### `POST /lessons/invalidate` — отзыв/устаревание
+
+`{"id": "...", "status": "revoked" | "stale", "reason": "..."}` →
+`{"ok": true, "id", "status", "request_id"}`. Требуется право `revoke`;
+dense-точка записи удаляется; `reason` ≤ 1000 символов, неизвестный статус —
+`400`.
+
+### Коды ошибок (все `/lessons*`)
+
+| Код | Когда |
+|---|---|
+| `400` | Пустой/невалидный payload, пустой query, неизвестный статус, «explicit kb/repo required» |
+| `401` | Нет/неверный `x-api-key` |
+| `403` | Ключ без необходимого права (`rights`) или явный фильтр вне скоупа ключа |
+| `404` | Фича выключена (`RAG_LESSONS_ENABLED` не задан) |
+| `409` | Неизменяемость: `update`/`confirm` у `confirmed`/`revoked` |
+| `422` | Тело не соответствует модели запроса (валидация FastAPI) |
+| `429` | Rate limit или дневная токен-квота (как у `/search`) |
+| `503` | Хранилище уроков битое/недоступное (сервис деградировал) |
+
 ## `POST /status`
 
 Сводка состояния индекса и конфигурация поиска (`rag/api/services/status.py`).
@@ -659,6 +812,12 @@ curl -sS -X POST http://127.0.0.1:8080/status -H 'x-api-key: <API_KEY>'
   прежняя. В этом режиме `points`, `by_repo`/`by_source`/`by_kb`, `lexical` и
   `history` агрегируются по коллекциям principal'а, а записи `sources` скрыты
   вне его repo/source-скоупов.
+- `lessons` — аддитивная секция памяти агентов: присутствует только при
+  включённой функции (`RAG_LESSONS_ENABLED`): `{"enabled": true, "records": N,
+  "by_status": {"draft": n, "confirmed": n, "stale": n, "revoked": n}}` —
+  общее число записей и счётчики по статусам (счётчики глобальны, не по
+  принципалу). При сбое чтения хранилища секция опускается (статус не падает);
+  при выключенной функции секции нет и форма ответа прежняя.
 - `rerank_requested` — переключатель панели (control-том), `rerank_effective` — режим,
   который `/search` использует сейчас; `rerank_model_available`/`rerank_model_loaded` —
   наличие и загрузка файлов модели (стадия ленивая), `rerank_last_error` — последняя
@@ -776,7 +935,7 @@ curl -sS http://127.0.0.1:8080/metrics/prometheus -H 'x-api-key: <API_KEY>'
 
 ## Связанные документы
 
-- [MCP.md](MCP.md) — MCP-обёртка над этим API (13 инструментов, 2 ресурса,
+- [MCP.md](MCP.md) — MCP-обёртка над этим API (18 инструментов, 2 ресурса,
   2 промпта); [integrations.md](integrations.md) — подключение внешних
   инструментов.
 - [WEB-PANEL.md](WEB-PANEL.md) — backend панели управления (прокси к этому API,

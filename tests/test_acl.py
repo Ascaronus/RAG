@@ -405,7 +405,7 @@ def test_authenticate_valid_and_invalid():
 
 def test_principal_fields_carry_no_secret():
     fields = {f.name for f in dataclasses.fields(Principal)}
-    assert fields == {"name", "kb", "source", "repo"}
+    assert fields == {"name", "kb", "source", "repo", "rights"}
     p = Principal(name="alpha", kb=("team-a",))
     assert "secret-a" not in repr(p)
     assert "secret-a" not in str(p)
@@ -423,7 +423,8 @@ def test_principal_unscoped_property():
 def test_principal_scope_signature_is_hashable_deterministic_and_secret_free():
     p = Principal(name="alpha", kb=("team-a",), source=("git",), repo=("org/app",))
     sig = p.scope_signature()
-    assert sig == ("alpha", ("team-a",), ("git",), ("org/app",))
+    # the trailing None is the absent ``rights`` field (ADR-0004): every right
+    assert sig == ("alpha", ("team-a",), ("git",), ("org/app",), None)
     # hashable: usable as a cache-key component
     assert {p.scope_signature(): p}[sig] is p
     # deterministic across equal principals

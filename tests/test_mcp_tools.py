@@ -127,10 +127,15 @@ def _capture_payload(monkeypatch, response=None):
 
 
 # Every tool name the default (unset RAG_MCP_TOOLS) surface must expose.
+# Kept in sync with rag.mcp.toolnames.TOOL_NAMES (the canonical list); the
+# drift is guarded by tests/test_mcp_tools_control.py.
 ALL_TOOL_NAMES = {
     "search_code", "list_repos", "search", "search_issues", "search_test_cases",
     "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
     "get_index_status", "get_source_status", "get_document", "get_related",
+    # agent memory / lessons learned (ADR-0004)
+    "save_lesson", "search_lessons", "update_lesson", "invalidate_lesson",
+    "confirm_lesson",
 }
 
 TOOL_TITLES = {
@@ -147,6 +152,30 @@ TOOL_TITLES = {
     "get_source_status": "Get source status",
     "get_document": "Get full document",
     "get_related": "Get related documents",
+    # agent memory / lessons learned (ADR-0004)
+    "search_lessons": "Search saved lessons",
+    "save_lesson": "Save a lesson",
+    "update_lesson": "Update a lesson revision",
+    "confirm_lesson": "Confirm a lesson",
+    "invalidate_lesson": "Invalidate a lesson",
+}
+
+# The lesson tools write the memory store (ADR-0004): readOnlyHint False for
+# the mutations and the idempotency hints per the contract -- save/update are
+# not idempotent (a repeated update creates a new revision), confirm/
+# invalidate are (a repeated call leaves the same state). Every tool carries
+# all four hints as explicit booleans.
+LESSON_TOOL_HINTS = {
+    "search_lessons": {"readOnlyHint": True, "destructiveHint": False,
+                       "idempotentHint": True, "openWorldHint": False},
+    "save_lesson": {"readOnlyHint": False, "destructiveHint": False,
+                    "idempotentHint": False, "openWorldHint": False},
+    "update_lesson": {"readOnlyHint": False, "destructiveHint": False,
+                      "idempotentHint": False, "openWorldHint": False},
+    "confirm_lesson": {"readOnlyHint": False, "destructiveHint": False,
+                       "idempotentHint": True, "openWorldHint": False},
+    "invalidate_lesson": {"readOnlyHint": False, "destructiveHint": False,
+                          "idempotentHint": True, "openWorldHint": False},
 }
 
 # The five search tools added by the universal-interface increment.
@@ -276,7 +305,8 @@ def _is_mcp_tool_call(node):
     )
 
 
-def _assert_direct_tool_annotations(function_node, expected_title):
+def _assert_direct_tool_annotations(function_node, expected_title,
+                                    expected_hints=None):
     """Validate one direct decorator and literal ToolAnnotations fields."""
     assert len(function_node.decorator_list) == 1
     decorator = function_node.decorator_list[0]
@@ -303,12 +333,15 @@ def _assert_direct_tool_annotations(function_node, expected_title):
     title = fields["title"]
     assert isinstance(title, ast.Constant)
     assert isinstance(title.value, str) and title.value == expected_title
-    expected_hints = {
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    }
+    if expected_hints is None:
+        # the historical default: every retrieval/status/document tool only
+        # reads the index
+        expected_hints = {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
     for field, expected in expected_hints.items():
         value = fields[field]
         assert isinstance(value, ast.Constant)
@@ -327,7 +360,8 @@ def test_all_tools_have_direct_literal_annotation_decorators():
     decorator_calls = []
     for name, title in TOOL_TITLES.items():
         function_node = functions[name]
-        _assert_direct_tool_annotations(function_node, title)
+        _assert_direct_tool_annotations(function_node, title,
+                                        LESSON_TOOL_HINTS.get(name))
         decorator_calls.extend(function_node.decorator_list)
 
     # No second decorator or out-of-decorator mcp.tool registration is allowed.

@@ -297,9 +297,12 @@ Qdrant-специфичные операции (payload-индексы, snapshot
   `change-me` отклоняются, без валидного ключа API не стартует
   (`not_configured`). `GET /health` — единственный эндпоинт без ключа;
   `POST /search`, `POST /status`, `GET /metrics`, `GET /metrics/prometheus` — за
-  ключом (`x-api-key`). Ключи не печатаются ни в ответах, ни в логах.
+  ключом (`x-api-key`); при включённой памяти агентов (`RAG_LESSONS_ENABLED`) —
+  также пять путей `/lessons*`. Ключи не печатаются ни в ответах, ни в логах.
 - **Именованные ключи со скоупами** (opt-in через `RAG_ACL_FILE`):
-  именованные ключи с допусками по трём направлениям — kb/source/repo;
+  именованные ключи с допусками по трём направлениям — kb/source/repo, и
+  опциональным полем `rights` (права на операции памяти агентов:
+  `read`/`write`/`confirm`/`revoke`; отсутствие поля = все права);
   env-ключи `RAG_API_KEYS`/`RAG_API_KEY` остаются legacy unscoped. Панель
   управляет ключами (`/control/acl/keys`), API перечитывает ACL-файл на лету
   по изменению mtime. Подробности — в [AGENTS.md](AGENTS.md)

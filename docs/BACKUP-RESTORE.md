@@ -16,6 +16,9 @@ RAG — retrieval-only сервис: генерации нет, «ответов
   инкрементальной синхронизации: хэши файлов, свежесть, статистика);
 - **конфигурация и секреты** — `.env` (API-ключи, токены источников),
   `docker-compose.yml`, `VERSION`;
+- **память агентов** (при включённой `RAG_LESSONS_ENABLED`) — `lessons.json`
+  на томе `rag-lessons`: версионированные уроки, источник истины (dense-
+  коллекция `lessons` производна и перестраивается api на старте);
 - **служебные данные** — журнал событий и control plane (восстанавливать,
   как правило, не требуется: они производные и ротируемые).
 
@@ -33,6 +36,7 @@ RAG — retrieval-only сервис: генерации нет, «ответов
 | `rag-control` (`/control`) | command/ack-файлы, `audit.jsonl` (аудит control-команд), `resources.json` (сохранённые лимиты), конфигурационные файлы панели (`users.json`, `schedule.json`, `sources.json`, `mcp_tools.json`, `models.json`, `retrieval_providers.json`) | опционально: аудит может быть нужен для разбора инцидентов |
 | `rag-embed-cache` (`/root/.cache/fastembed`) | кэш весов модели эмбеддингов | НЕ критично: модель перекачивается при необходимости |
 | `rag-sqlite-data` (`/data`, опциональный) | единственный файл БД `rag.sqlite` при `RAG_VECTOR_BACKEND=sqlite` | обязательно, если используется sqlite-бэкенд |
+| `rag-lessons` (`/lessons`, опциональный) | хранилище памяти агентов: `lessons.json` (версионированные уроки, источник истины) + `.bak` — только при `RAG_LESSONS_ENABLED` | обязательно, если память включена: накопленный опыт невосстановим (dense-коллекция `lessons` — лишь ускоритель, api перестраивает её на старте; сам JSON и `.bak` пишутся единственным писателем — api-сервисом, в бандлы `rag.backup` пока не входят) |
 
 ## Скрипт `scripts/backup.sh` — реальное поведение
 
@@ -134,6 +138,11 @@ python -m rag.backup snapshot --out <dir> \
   бандл файлы ACL-хранилища (`RAG_ACL_FILE`), графа связей (`graph.json`) и
   состояния индексатора (`state.json`, в distributed-режиме per-worker файл).
   Копируются как сырые байты: содержимое не парсится и не логируется.
+- Хранилище памяти агентов (`RAG_LESSONS_FILE`, том `rag-lessons`) в бандл
+  НЕ входит — ограничение первой итерации (ADR-0004): при включённой
+  `RAG_LESSONS_ENABLED` копируйте его отдельно на уровне тома (см.
+  «Что бэкапить обязательно (сводно)»); восстановление — копирование
+  `lessons.json` на том до старта api, dense-точки перестроятся reconcile'ом.
 - Результат: файлы снапшотов + `<dir>/manifest.json` (version, created, items:
   kind/collection/file/sha256/size). Манифест пишется атомарно и содержит
   только имена, пути и суммы — без секретов. Скачанные файлы дополнительно
@@ -215,6 +224,11 @@ docker exec). Каталог внутри контейнеров — `/backups` 
 - `docker-compose.yml` и `VERSION` — в архив не входят, храните вместе с
   репозиторием (версия стека — единственный источник истины для образов);
 - snapshots Qdrant + `state.json` — делает `backup.sh`;
+- при `RAG_LESSONS_ENABLED` — том `rag-lessons` (уровень томов:
+  `docker run --rm -v rag-lessons:/data:ro -v <куда>:/. alpine tar czf
+  lessons.tar.gz -C /data .`); в `backup.sh` и бандлы `rag.backup` не входит;
+  восстановление — скопировать `lessons.json` (или `.bak`) на том до старта
+  api, dense-точки подтверждённых уроков перестроятся сами;
 - при `RAG_VECTOR_BACKEND=sqlite` — файл `rag.sqlite` (см. ниже);
 - опционально: `audit.jsonl` с control-тома, если нужен долгий аудит.
 

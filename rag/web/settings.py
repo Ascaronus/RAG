@@ -21,8 +21,12 @@ from rag.secrets import resolve_secret_file_refs
 # panel settings are read below. Only the reference NAMES reach the log,
 # never the values; a reference to an unreadable file is a warning, not a
 # crash. (The API settings module runs the same bootstrap when it is
-# imported below; the pass is idempotent.)
-_resolved_refs, _ref_warnings = resolve_secret_file_refs(os.environ)
+# imported below; the pass is idempotent.) RAG_LESSONS_FILE is excluded from
+# the scan: it is the PATH of the lessons JSON store (ADR-0004), not a
+# secret reference (same exclusion as in rag/api/settings.py).
+_secret_scan = {k: v for k, v in os.environ.items()
+                if k != "RAG_LESSONS_FILE"}
+_resolved_refs, _ref_warnings = resolve_secret_file_refs(_secret_scan)
 if _resolved_refs:
     os.environ.update(_resolved_refs)
     print(f"[secrets] resolved {len(_resolved_refs)} secret file reference(s): "

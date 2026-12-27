@@ -79,7 +79,7 @@ RAG/
 │   │   └── extractors/      # извлечение текста: pdf, office, odf, rtf, epub, изображения (внешний OCR)
 │   ├── mcp/                 # MCP-сервер (тонкий прокси к API, python -m rag.mcp)
 │   │   ├── auth.py          # идентичность клиента: ContextVar + ClientKeyMiddleware
-│   │   ├── server.py        # FastMCP: 13 tools, 2 resources, 2 prompts (RAG_MCP_TOOLS)
+│   │   ├── server.py        # FastMCP: 18 tools (13 read-only + 5 agent memory), 2 resources, 2 prompts (RAG_MCP_TOOLS)
 │   │   └── __main__.py      # transport: streamable-http (default) или stdio
 │   ├── web/                 # backend веб-панели (uvicorn rag.web.main:app, :8082 наружу)
 │   │   ├── main.py          # FastAPI: auth, events, overview, connection, resources, control
