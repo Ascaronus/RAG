@@ -43,7 +43,8 @@ python -m pytest tests/
   `/health`, `/metrics`), `indexer/` (инкрементальная индексация, коннекторы
   источников `sources/`, экстракторы документов `extractors/`), `mcp/`
   (MCP-сервер — тонкий прокси к API), `web/` (бэкенд веб-панели); общие модули
-  (`lexical.py`, `chunking.py`, `store.py`, `sqlite_store.py`, `tuning.py` и т.д.).
+  (`lexical.py`, `chunking.py`, `store.py`, `sqlite_store.py`, `lessons.py`,
+  `tuning.py` и т.д.).
 - `tests/` — тесты pytest (запускаются из корня репозитория).
 - `bench/` — бенчмарки индексации и поиска (режим `--fake` работает без живого стенда).
 - `eval/` — харнесс оценки качества retrieval; golden set приватный, в git не коммитится.
