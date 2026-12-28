@@ -129,7 +129,7 @@ curl -sS -X POST http://127.0.0.1:8080/search \
 Ожидаемо: в ответе секция `providers` (маршрутизация), у хитов — поля
 `provider` и `sources`; txtai-хиты несут фрагменты засеянного корпуса
 (запрос намеренно на русском — модель мультиязычная). Полный контракт
-ответа — в [docs/RETRIEVAL.md](../../docs/RETRIEVAL.md).
+ответа — в [docs/RETRIEVAL.md](../../../docs/RETRIEVAL.md).
 
 ## Замечания по конфигурации
 
@@ -176,5 +176,5 @@ curl -sS -X POST http://127.0.0.1:8080/search \
   затрагивает; для мультитентантного развёртывания движок должен сам
   применять область доступа или провайдер надо исключить из плана.
 - Полная схема адаптера и правила маршрутизации —
-  [docs/RETRIEVAL.md](../../docs/RETRIEVAL.md), переменные окружения —
-  [docs/CONFIGURATION.md](../../docs/CONFIGURATION.md).
+  [docs/RETRIEVAL.md](../../../docs/RETRIEVAL.md), переменные окружения —
+  [docs/CONFIGURATION.md](../../../docs/CONFIGURATION.md).
