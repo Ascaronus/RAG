@@ -2,6 +2,7 @@
 import html
 import json
 import re
+import subprocess
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -13,7 +14,7 @@ ET.register_namespace("", namespace)
 xhtml = "http://www.w3.org/1999/xhtml"
 ET.register_namespace("xhtml", xhtml)
 sitemap = ET.parse(root / "sitemap.xml")
-# Only the product pages have language variants. Check links before appending docs.
+# Verify the product sitemap before adding documentation.
 landing_pages = sitemap.getroot().findall(f"{{{namespace}}}url")
 landing_urls = {page.findtext(f"{{{namespace}}}loc") for page in landing_pages}
 assert len(landing_urls) == len(landing_pages) == 15 and origin in landing_urls
@@ -27,6 +28,13 @@ for page in landing_pages:
     assert all(href == (origin if lang == "en" else origin + lang + "/")
                for lang, href in variants.items())
 assert f"Sitemap: {origin}sitemap.xml" in (root / "robots.txt").read_text().splitlines()
+
+# The website owns the localized templates, search indexes and article SEO.
+# Older website revisions still use the Jekyll metadata pass below.
+renderer = Path("website-source/documentation/publish.sh")
+if renderer.is_file():
+    subprocess.run(["bash", str(renderer)], check=True)
+    raise SystemExit(0)
 
 for route, (title, description) in metadata.items():
     path = root / route
