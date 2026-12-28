@@ -412,7 +412,7 @@ from rag.indexer.extractors import (
   цикл не роняет. Контракт регистрации — [PROVIDERS.md](PROVIDERS.md),
   раздел «Сторонние плагины (entry points)». SDK и полный гайд —
   [PLUGIN-SDK.md](PLUGIN-SDK.md), готовый пример пакета-коннектора —
-  [`examples/plugins/echo-source`](../examples/plugins/echo-source).
+  [`examples/plugins/echo-source`](../examples/plugins/echo-source/).
 
 ## Связанные документы
 

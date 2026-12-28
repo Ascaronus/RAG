@@ -708,8 +708,8 @@ Python SDK (`sdk/python/rag_lessons_collector.py`, по умолчанию вы�
 доставка черновика через MCP-инструмент `save_lesson` — транспорт по
 умолчанию — или REST; клиент `sdk/python/rag_mcp_client.py`); готовые
 адаптеры (хуки Claude Code / Codex / Gemini CLI, плагин OpenCode) и матрица
-совместимости — в `examples/agent-lessons/`. Примеры и схема событий — в
-`sdk/python/README.md`.
+совместимости — в [`examples/agent-lessons/`](../examples/agent-lessons/README.md). Примеры и схема событий — в
+[`sdk/python/README.md`](../sdk/python/README.md).
 Схемы интеграций с внешними LLM-сервисами (Ollama, LM Studio,
 OpenAI-compatible) — в [integrations.md](integrations.md).
 
