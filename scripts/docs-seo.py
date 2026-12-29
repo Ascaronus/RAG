@@ -34,6 +34,22 @@ assert f"Sitemap: {origin}sitemap.xml" in (root / "robots.txt").read_text().spli
 renderer = Path("website-source/documentation/publish.sh")
 if renderer.is_file():
     subprocess.run(["bash", str(renderer)], check=True)
+    # Validate the actual publication artifact after the external renderer returns.
+    rendered = ET.parse(root / "sitemap.xml").getroot()
+    entries = rendered.findall(f"{{{namespace}}}url")
+    published = {entry.findtext(f"{{{namespace}}}loc") for entry in entries}
+    assert len(published) == len(entries) and landing_urls < published
+    for url in published:
+        assert url.startswith(origin), url
+        relative = url.removeprefix(origin)
+        assert ".." not in relative.split("/") and not relative.startswith("/"), url
+        path = root / (relative + "index.html" if url.endswith("/") else relative)
+        head = path.read_text(encoding="utf-8").split("</head>", 1)[0]
+        assert f'<link rel="canonical" href="{url}">' in head, url
+        assert 'name="robots" content="noindex' not in head, url
+        if url not in landing_urls:
+            assert '"TechArticle"' in head and '"BreadcrumbList"' in head, url
+    print(f"Verified {len(published)} canonical pages in the final sitemap")
     raise SystemExit(0)
 
 for route, (title, description) in metadata.items():
