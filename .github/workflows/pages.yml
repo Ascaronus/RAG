@@ -35,6 +35,8 @@ permissions:
 
 jobs:
   build:
+    outputs:
+      security_hash: ${{ steps.disclosure.outputs.digest }}
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -117,10 +119,18 @@ jobs:
               assert path.read_text().count(beacon) == 1, path
           print(f"Added Cloudflare to {len(pages)} HTML files and verified {len(urls)} sitemap entries")
           PY
-      - uses: actions/upload-pages-artifact@v4
+      - name: Package Pages and verify archived security.txt
+        id: disclosure
+        run: |
+          bash website-source/scripts/package-pages.sh _site
+          echo "digest=$(sha256sum _site/.well-known/security.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name != 'pull_request'
         with:
-          path: _site
+          name: github-pages
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          if-no-files-found: error
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -140,6 +150,23 @@ jobs:
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify live security.txt after Pages deployment
+        env:
+          EXPECTED: ${{ needs.build.outputs.security_hash }}
+        run: |
+          url=https://ragengine.dev/.well-known/security.txt
+          for attempt in {1..12}; do
+            if result=$(curl -sS --max-time 15 -H 'Cache-Control: no-cache' -o live.txt -w '%{http_code} %{content_type}' "$url") &&
+               [[ "${result,,}" =~ ^200[[:space:]]text/plain([[:space:]]*\;|$) ]] &&
+               echo "$EXPECTED  live.txt" | sha256sum --check -; then
+              exit 0
+            fi
+            echo "Attempt $attempt: $result; waiting for the published file"
+            sleep 10
+          done
+          echo "::error::Published security.txt failed status, MIME type or content verification"
+          exit 1
 
   audit:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
