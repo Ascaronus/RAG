@@ -123,6 +123,24 @@ jobs:
         id: disclosure
         run: |
           bash website-source/scripts/package-pages.sh _site
+          # Verify the packaged pages, including every locale and guide.
+          python3 - <<'PY'
+          import os, tarfile
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          from urllib.parse import urlsplit
+          policy = Path('website-source/scripts/csp.txt').read_text().strip()
+          tag = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'.encode()
+          urls = ET.parse('_site/sitemap.xml').findall('.//{*}loc')
+          with tarfile.open(Path(os.environ['RUNNER_TEMP']) / 'artifact.tar') as archive:
+              for url in urls:
+                  path = urlsplit(url.text).path
+                  name = '.' + path + ('index.html' if path.endswith('/') else '')
+                  page = archive.extractfile(name).read()
+                  if page.count(tag) != 1 or tag not in page.split(b'<script', 1)[0]:
+                      raise ValueError(f'Missing or misplaced CSP in {name}')
+          print(f'Checked CSP in {len(urls)} archived pages')
+          PY
           echo "digest=$(sha256sum _site/.well-known/security.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name != 'pull_request'
