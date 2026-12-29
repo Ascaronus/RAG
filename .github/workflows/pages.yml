@@ -36,6 +36,7 @@ permissions:
 jobs:
   build:
     outputs:
+      artifact_name: ${{ steps.disclosure.outputs.artifact_name }}
       security_hash: ${{ steps.disclosure.outputs.digest }}
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
@@ -122,10 +123,13 @@ jobs:
       - name: Package Pages and verify archived security.txt
         id: disclosure
         run: |
+          # A rebuilt run can retain its earlier Pages archive. Pass the exact
+          # build name to deploy, including when only deploy is retried.
+          echo "artifact_name=github-pages-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           bash website-source/scripts/package-pages.sh _site
           # Verify the packaged pages, including every locale and guide.
           python3 - <<'PY'
-          import os, tarfile
+          import os, re, tarfile
           from pathlib import Path
           from xml.etree import ElementTree as ET
           from urllib.parse import urlsplit
@@ -133,19 +137,36 @@ jobs:
           tag = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'.encode()
           urls = ET.parse('_site/sitemap.xml').findall('.//{*}loc')
           with tarfile.open(Path(os.environ['RUNNER_TEMP']) / 'artifact.tar') as archive:
+              for qr in ('ton.svg', 'tron.svg'):
+                  asset = 'rag-page/' + qr
+                  original = (Path('website-source/docs') / asset).read_bytes()
+                  if not original or archive.extractfile('./' + asset).read() != original:
+                      raise ValueError(f'Missing or changed donation QR in {asset}')
               for url in urls:
                   path = urlsplit(url.text).path
                   name = '.' + path + ('index.html' if path.endswith('/') else '')
                   page = archive.extractfile(name).read()
                   if page.count(tag) != 1 or tag not in page.split(b'<script', 1)[0]:
                       raise ValueError(f'Missing or misplaced CSP in {name}')
-          print(f'Checked CSP in {len(urls)} archived pages')
+                  if path.endswith('/'):
+                      if b'id="donation"' not in page or b'id="pay-TON"' not in page or b'id="pay-TRON"' not in page:
+                          raise ValueError(f'Missing donation dialog or network in {name}')
+                  else:
+                      # Some guides use unprefixed legacy routes. Use the document language.
+                      lang = re.search(rb'<html\b[^>]*\blang="([^"]+)"', page)
+                      if not lang:
+                          raise ValueError(f'Missing language in {name}')
+                      locale = lang[1].decode()
+                      home = '/' if locale == 'en' else f'/{locale}/'
+                      if f'href="{home}#donate"'.encode() not in page:
+                          raise ValueError(f'Missing localized donation link in {name}')
+          print(f'Checked CSP and donation links in {len(urls)} archived pages')
           PY
           echo "digest=$(sha256sum _site/.well-known/security.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name != 'pull_request'
         with:
-          name: github-pages
+          name: ${{ steps.disclosure.outputs.artifact_name }}
           path: ${{ runner.temp }}/artifact.tar
           retention-days: 1
           if-no-files-found: error
@@ -168,6 +189,8 @@ jobs:
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact_name }}
 
       - name: Verify live security.txt after Pages deployment
         env:
