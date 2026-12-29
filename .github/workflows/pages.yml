@@ -82,7 +82,9 @@ jobs:
       - name: Verify published pages and assets
         run: |
           cmp website-source/build/pages/index.html _site/index.html
-          grep -Fq 'href="./rag-page/style.css"' _site/index.html
+          # Support the previous site revision and content-versioned CSS during rollout.
+          css_version=$(sha256sum _site/rag-page/style.css | cut -c1-12)
+          grep -Fq -e 'href="./rag-page/style.css"' -e "href=\"./rag-page/style.css?v=$css_version\"" _site/index.html
           for locale in ar de es fr it ja ko pl pt-BR ru tr uk zh-CN zh-TW; do
             cmp "website-source/build/pages/$locale/index.html" "_site/$locale/index.html"
           done
