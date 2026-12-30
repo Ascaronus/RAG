@@ -423,3 +423,37 @@ def test_no_lesson_ids_says_nothing(monkeypatch, capsys):
     _feed(monkeypatch, {"hook_event_name": "Stop", "session_id": "sid-1"})
     assert hook.main(["--cli", "claude-code", "--enabled"]) == 0
     assert capsys.readouterr().out == ""
+
+
+def test_suggestion_carries_titles_gist_and_scope(monkeypatch, capsys):
+    # RAG-73: the fixed question format -- the draft title and gist (the
+    # collector scrubbed them before the queue) plus a concrete scope
+    # proposal from the environment defaults, so the agent can ask the
+    # owner in human words without extra queries
+    monkeypatch.setenv("RAG_LESSONS_KB", "infra")
+    monkeypatch.setenv("RAG_LESSONS_REPO", "Ascaronus/RAG")
+    _install_fake_run(monkeypatch, stdout=_status(
+        ["lsn-8"], lessons=[{"id": "lsn-8",
+                             "title": "Fix the lock timeout",
+                             "excerpt": "Goal: make the suite green",
+                             "kb": "", "repo": ""}]))
+    _feed(monkeypatch, {"hook_event_name": "Stop", "session_id": "sid-1"})
+    assert hook.main(["--cli", "claude-code", "--enabled"]) == 0
+    out = capsys.readouterr().out
+    assert "lsn-8" in out
+    assert "Fix the lock timeout" in out
+    assert "Goal: make the suite green" in out
+    assert "kb=infra, repo=Ascaronus/RAG (proposed)" in out
+    assert "publish / revoke / keep as draft" in out
+    assert "AskUserQuestion" in out  # the claude-code question tool
+
+
+def test_suggestion_without_scope_default(monkeypatch, capsys):
+    # no RAG_LESSONS_KB/REPO: the proposal asks the owner instead of
+    # inventing a scope
+    _install_fake_run(monkeypatch, stdout=_status(["lsn-1"]))
+    _feed(monkeypatch, {"hook_event_name": "Stop", "session_id": "sid-1"})
+    assert hook.main(["--cli", "gemini", "--enabled"]) == 0
+    out = capsys.readouterr().out
+    assert "ask the owner where to save (no default configured)" in out
+    assert "ask_user" in out

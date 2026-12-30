@@ -38,8 +38,10 @@ Guarantees: opt-in -- with neither ``--enabled`` nor a truthy
 ``RAG_LESSONS_COLLECTOR_ENABLED`` the script exits 0 without spawning
 anything (no process, no network, no output). ``main`` never raises and the
 exit code is ALWAYS 0: a broken hook can never change the outcome of the
-agent's task. Event content and secrets are never printed (the collector
-scrubs before the queue; the bridge prints counters and ids only). String
+agent's task. Raw event content and secrets are never printed (the
+collector scrubs before the queue); the suggestion carries the lesson ids
+with their scrubbed titles/excerpts and the scope proposal, so the agent
+can ask the owner in human words without extra queries (RAG-73). String
 fields are cut to 1800 chars (the schema limit is 2000) and the command /
 error excerpts to 600, so no payload can be rejected for size alone.
 
@@ -90,11 +92,13 @@ _QUESTION_TOOLS = {
     "codex": "request_user_input",
     "gemini": "ask_user",
 }
-_SUGGESTION = ("RAG lesson draft saved (id={ids}). Ask the owner now with "
-               "an interactive in-session question ({tool}): publish, "
-               "revoke or keep the draft, and which access scope (kb/repo) "
-               "to set (or none); call confirm_lesson only with the "
-               "explicit owner consent.")
+_SUGGESTION = ("RAG lesson draft(s) saved: {lessons}. Ask the owner NOW "
+               "with an interactive in-session question ({tool}): describe "
+               "each lesson in human words (the title and gist above), "
+               "offer publish / revoke / keep as draft, and propose the "
+               "save scope: {scope}. Repeat the question until the owner "
+               "answers; call confirm_lesson only with the explicit owner "
+               "consent.")
 
 
 # --- small helpers -----------------------------------------------------------------
@@ -375,11 +379,60 @@ def _hook_task_id(cli: str, payload, events: list) -> str:
     return ""
 
 
-def _report(cli: str, result) -> int:
-    """Print the confirm suggestion when the bridge saved a lesson draft.
+def _status_lessons(status: dict) -> list:
+    """The saved drafts of one bridge status: the rich ``lessons`` form
+    (id + title + excerpt) when present, else the legacy ``lesson_ids``.
+    """
+    lessons = status.get("lessons")
+    if isinstance(lessons, list) and lessons:
+        return [item for item in lessons if isinstance(item, dict)
+                and item.get("id")]
+    ids = status.get("lesson_ids")
+    if isinstance(ids, list):
+        return [{"id": item} for item in ids if item]
+    return []
 
-    Only the lesson ids and a fixed sentence reach the CLI stdout -- never
-    event content, never secrets.
+
+def _lessons_text(lessons: list) -> str:
+    """One compact line per draft: id, title and gist (scrubbed by the
+    collector before the queue, so no secret shapes can ride along).
+    """
+    parts = []
+    for item in lessons[:10]:
+        chunk = f"id={_cut(item.get('id', ''), 100)}"
+        title = _cut(item.get("title", ""), 200).strip()
+        if title:
+            chunk += f": {title}"
+        excerpt = _cut(item.get("excerpt", ""), 200).strip()
+        if excerpt:
+            chunk += f" -- {excerpt}"
+        parts.append(chunk)
+    return "; ".join(parts)
+
+
+def _scope_proposal() -> str:
+    """The concrete save-scope proposal from the environment defaults
+    (the same RAG_LESSONS_KB / RAG_LESSONS_REPO the bridge saves with).
+    """
+    kb = (os.environ.get("RAG_LESSONS_KB") or "").strip()
+    repo = (os.environ.get("RAG_LESSONS_REPO") or "").strip()
+    if kb and repo:
+        return f"kb={kb}, repo={repo} (proposed)"
+    if kb:
+        return f"kb={kb} (proposed); repo: ask the owner"
+    if repo:
+        return f"repo={repo} (proposed); kb: ask the owner"
+    return "ask the owner where to save (no default configured)"
+
+
+def _report(cli: str, result) -> int:
+    """Print the owner-question suggestion when the bridge saved drafts.
+
+    The lesson ids, their scrubbed titles/excerpts (RAG-73: the agent
+    needs the draft content to ask in human words without extra queries)
+    and a fixed sentence reach the CLI stdout -- never raw event content,
+    never secrets: the collector scrubs the events before the queue, and
+    the status carries only the delivered draft fields.
     """
     stdout = getattr(result, "stdout", "") or ""
     status = None
@@ -397,17 +450,17 @@ def _report(cli: str, result) -> int:
             break
     if not isinstance(status, dict):
         return 0
-    lesson_ids = status.get("lesson_ids")
-    if not isinstance(lesson_ids, list) or not lesson_ids:
+    lessons = _status_lessons(status)
+    if not lessons:
         return 0  # nothing was saved: say nothing
-    ids = ", ".join(_cut(item, 100) for item in lesson_ids)
     if cli == "generic":
         print(raw_line)  # the bridge status as-is, one line
         return 0
     tool = _QUESTION_TOOLS.get(
         cli, "your CLI's question tool, or a structured question in the "
              "session chat")
-    suggestion = _SUGGESTION.format(ids=ids, tool=tool)
+    suggestion = _SUGGESTION.format(lessons=_lessons_text(lessons),
+                                    tool=tool, scope=_scope_proposal())
     if cli == "codex":
         # Codex: plain text on the Stop stdout is invalid, JSON only
         # (systemMessage is the supported channel for this event)

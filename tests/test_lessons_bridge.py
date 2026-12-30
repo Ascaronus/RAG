@@ -1,14 +1,16 @@
 """CLI-agnostic lessons bridge (offline, fake delivery client).
 
 Covers: the opt-in flag (disabled -> build_client never runs, no output),
-the task_end happy path (status JSON, lesson ids), end-to-end scrubbing (a
-fake token and a fake e-mail appear only as [REDACTED] in the delivered
-payload and in the queue file), duplicate-event idempotency across two
-runs, delivery failure recovery (events stay queued, a later run delivers
-them exactly once), --force without task_end, stdin parsing (object /
-array / {"events": [...]}), --task-id injection, --quiet, --no-queue, the
-default queue location and --event-file. The network is never touched:
-build_client is monkeypatched to a fake client.
+the task_end happy path (status JSON, lesson ids AND the rich lessons
+entries with titles/excerpts), end-to-end scrubbing (a fake token and a
+fake e-mail appear only as [REDACTED] in the delivered payload and in the
+queue file), duplicate-event idempotency across two runs, delivery failure
+recovery (events stay queued, a later run delivers them exactly once),
+--force without task_end, stdin parsing (object / array / {"events": [...]}),
+--task-id injection, --quiet, --no-queue, the default queue location,
+--event-file and the read-only --reconcile status check (RAG-73: draft /
+resolved / unknown from the REST and the MCP rendered shapes). The network
+is never touched: build_client is monkeypatched to a fake client.
 """
 import importlib.util
 import io
@@ -42,17 +44,34 @@ _FAKE_EMAIL = "ops@example.com"
 
 
 class FakeClient:
-    """Records save_lesson calls; returns a fake lesson id (or raises)."""
+    """Records save_lesson calls; returns a fake lesson id (or raises).
+
+    ``search_lessons`` backs the --reconcile tests: the requested status
+    key ("" for confirmed, the comma-joined list for multi-status
+    searches) maps to the returned REST-style hits.
+    """
 
     def __init__(self, fail=False):
         self.save_calls = []
         self.fail = fail
+        self.search_calls = []
+        self.search_answers = {}
+        self.fail_search = False
 
     def save_lesson(self, **kwargs):
         if self.fail:
             raise RuntimeError("api down")
         self.save_calls.append(kwargs)
         return {"ok": True, "id": "fakeid123", "status": "draft"}
+
+    def search_lessons(self, query, **opts):
+        self.search_calls.append((query, opts))
+        if self.fail_search:
+            raise RuntimeError("search down")
+        requested = opts.get("status")
+        key = (",".join(requested) if isinstance(requested, list)
+               else str(requested or "confirmed"))
+        return {"results": self.search_answers.get(key, [])}
 
 
 def _task_end_event(**overrides):
@@ -142,9 +161,18 @@ def test_enabled_task_end_delivers(monkeypatch, tmp_path, capsys):
         "ok": True, "enabled": True, "accepted": 1, "delivered": 1,
         "errors": 0, "pending": 0, "exhausted": 0, "rejected": 0,
         "rejected_reasons": [], "lesson_ids": ["fakeid123"],
-        "note": "lesson draft saved; call confirm_lesson only with the "
-                "explicit owner consent",
+        # the rich form (RAG-73): the delivered draft's scrubbed title and
+        # excerpt, so an adapter can ask the owner without extra queries
+        "lessons": [{
+            "id": "fakeid123",
+            "title": "Fix the lock timeout",
+            "excerpt": "Goal: make the suite green",
+            "kb": "", "repo": "",
+        }],
+        "note": bridge.NOTE,
     }
+    # the note itself carries the owner-question format (criterion 3)
+    assert "publish / revoke / keep as draft" in bridge.NOTE
     assert len(client.save_calls) == 1
     payload = client.save_calls[0]
     assert payload["title"] == "Fix the lock timeout"
@@ -332,3 +360,112 @@ def test_default_queue_file_is_created_under_home(monkeypatch, tmp_path,
                         "--event", json.dumps(_task_end_event())]) == 0
     queue_path = tmp_path / ".rag" / "lessons-queue.json"
     assert queue_path.exists()  # the directory is created on write
+
+
+# ---------------- 7) the read-only status reconciliation (RAG-73) ------------------------
+
+def _reconcile_payload(*pairs):
+    return json.dumps([{"id": lesson_id, "title": title}
+                       for lesson_id, title in pairs])
+
+
+def test_reconcile_draft_state_needs_only_one_search(monkeypatch, tmp_path,
+                                                     capsys):
+    client = FakeClient()
+    _setup(monkeypatch, tmp_path, client)
+    client.search_answers["draft"] = [
+        {"id": "fakeid123", "status": "draft"}]
+    assert bridge.main(["--reconcile",
+                        _reconcile_payload(("fakeid123", "Fix the lock"))]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["ok"] is True
+    assert status["reconciled"] == 1
+    assert status["results"] == [{"id": "fakeid123", "state": "draft"}]
+    # a draft hit is positive evidence: the all-status search never runs
+    assert len(client.search_calls) == 1
+    assert client.search_calls[0][0] == "Fix the lock"
+    assert client.save_calls == []  # read-only: nothing is ever saved
+
+
+def test_reconcile_resolved_state_on_server_evidence(monkeypatch, tmp_path,
+                                                     capsys):
+    client = FakeClient()
+    _setup(monkeypatch, tmp_path, client)
+    client.search_answers["draft"] = []  # gone from the drafts ...
+    client.search_answers["draft,confirmed,revoked,stale"] = [
+        {"id": "fakeid123", "status": "confirmed"}]  # ... confirmed instead
+    assert bridge.main(["--reconcile",
+                        _reconcile_payload(("fakeid123", "Fix the lock"))]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["results"] == [{"id": "fakeid123", "state": "resolved"}]
+    assert len(client.search_calls) == 2  # draft search, then all-status
+
+
+def test_reconcile_unknown_without_evidence(monkeypatch, tmp_path, capsys):
+    client = FakeClient()
+    _setup(monkeypatch, tmp_path, client)
+    # neither search finds the id: no evidence -> unknown (the reminder
+    # stays; a resolved draft is never dropped on a guess)
+    assert bridge.main(["--reconcile",
+                        _reconcile_payload(("fakeid123", "Fix the lock"))]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["results"] == [{"id": "fakeid123", "state": "unknown"}]
+    assert len(client.search_calls) == 2
+
+
+def test_reconcile_unknown_without_title(monkeypatch, tmp_path, capsys):
+    client = FakeClient()
+    _setup(monkeypatch, tmp_path, client)
+    # no title -> no query possible -> unknown, no search at all
+    assert bridge.main(["--reconcile",
+                        json.dumps([{"id": "fakeid123"}])]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["results"] == [{"id": "fakeid123", "state": "unknown"}]
+    assert client.search_calls == []
+
+
+def test_reconcile_search_failure_is_unknown(monkeypatch, tmp_path, capsys):
+    client = FakeClient()
+    _setup(monkeypatch, tmp_path, client)
+    client.fail_search = True
+    assert bridge.main(["--reconcile",
+                        _reconcile_payload(("fakeid123", "Fix the lock"))]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["results"] == [{"id": "fakeid123", "state": "unknown"}]
+
+
+def test_reconcile_rejects_bad_payload_without_building_client(
+        monkeypatch, tmp_path, capsys):
+    built = []
+    monkeypatch.setattr(bridge, "build_client",
+                        lambda args: built.append(args) or FakeClient())
+    assert bridge.main(["--reconcile", "not json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["ok"] is False
+    assert built == []  # the client factory never ran (no network possible)
+
+
+def test_reconcile_parses_the_mcp_rendered_text(monkeypatch, tmp_path,
+                                                capsys):
+    # the MCP transport answer is the RENDERED tool text, not JSON hits:
+    # the pair pattern reads status=... / id ... from the server render
+    class McpStyleClient(FakeClient):
+        def search_lessons(self, query, **opts):
+            self.search_calls.append((query, opts))
+            requested = opts.get("status")
+            key = (",".join(requested) if isinstance(requested, list)
+                   else str(requested or "confirmed"))
+            if key == "draft":
+                return {"ok": True,
+                        "text": "No lessons found matching the query."}
+            return {"ok": True, "text": (
+                "### 1. Fix the lock timeout  "
+                "(status=confirmed, revision=1, score=0.500)\n"
+                "id fakeid123\n")}
+
+    client = McpStyleClient()
+    _setup(monkeypatch, tmp_path, client)
+    assert bridge.main(["--reconcile",
+                        _reconcile_payload(("fakeid123", "Fix the lock"))]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["results"] == [{"id": "fakeid123", "state": "resolved"}]

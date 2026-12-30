@@ -28,11 +28,21 @@ network call happens, exit 0, stdout stays empty unless ``--json``).
 can never change the outcome of the agent's task. Event field values, the
 API key and the queue file content are never printed; the status line
 carries only counters, safe collector reason strings and the saved lesson
-ids. The draft decision itself (publish / revoke / keep, access scope) is
-made agent-side: the saved lesson ids ride in the status output and the
-CLI adapter surfaces a reminder, so the agent asks the owner directly (in
-OpenCode via the question tool) and calls the MCP tools with the explicit
-answer.
+ids with their scrubbed titles/excerpts (the adapter needs them to ask
+the owner in human words without extra queries). The draft decision
+itself (publish / revoke / keep, access scope) is made agent-side: the
+saved lessons ride in the status output and the CLI adapter surfaces a
+reminder, so the agent asks the owner directly (in OpenCode via the
+question tool) and calls the MCP tools with the explicit answer.
+
+``--reconcile`` is the read-only status check for pending drafts (RAG-73):
+it takes a JSON array of ``{"id", "title"}`` and reports per id whether
+the record is still a ``draft``, is ``resolved`` (confirmed/revoked/stale
+on the server) or is ``unknown`` (no title to search by, a search failure
+or no positive evidence -- the reminder then stays). It never collects
+events, never writes and is not gated by the collector flag; it exists so
+a repeating reminder can stop when the owner resolved the draft outside
+the session.
 
 Environment:
     RAG_LESSONS_COLLECTOR_ENABLED  opt-in flag (truthy: 1/true/yes/on)
@@ -51,6 +61,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -66,8 +77,24 @@ DEFAULT_SOURCE = "agent-collector/v1"
 DEFAULT_QUEUE = ".rag/lessons-queue.json"  # joined onto the home directory
 DEFAULT_API_URL = "http://127.0.0.1:8080"
 TRUTHY = ("1", "true", "yes", "on")
-NOTE = ("lesson draft saved; call confirm_lesson only with the "
-        "explicit owner consent")
+# The status note is the adapter's instruction for the owner question
+# (RAG-73 criterion 3): a human description of the lesson, the three
+# decision options and a concrete save-scope proposal.
+NOTE = ("lesson draft(s) saved; ask the owner NOW via the CLI question "
+        "tool: describe each lesson in human words (title + gist), offer "
+        "publish / revoke / keep as draft, and propose a concrete save "
+        "scope (kb/repo); repeat until the owner answers; call "
+        "confirm_lesson only with the explicit owner consent")
+# The rich status entries: title/excerpt caps mirror the plugin's pending
+# record limits (examples/agent-lessons/opencode/reminder.mjs).
+_EXCERPT_LEN = 240
+_TITLE_LEN = 300
+_SCOPE_LEN = 200
+# --reconcile: the four server statuses and the rendered-text pair pattern
+# of the MCP search answer ("### N. title  (status=..., ...)" then "id ...").
+_RECONCILE_STATUSES = ["draft", "confirmed", "revoked", "stale"]
+_MCP_PAIR_RE = re.compile(
+    r"status=(draft|confirmed|revoked|stale)[^\n]*\nid ([^\s]+)")
 
 
 # --- argument parsing -------------------------------------------------------------
@@ -119,6 +146,13 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="print nothing on stdout (overrides --json)")
     parser.add_argument("--json", action="store_true",
                         help="always print the status JSON on one line")
+    parser.add_argument("--reconcile", default=None, metavar="JSON",
+                        help='read-only status check for pending drafts: a '
+                             'JSON array of {"id": ..., "title": ...}; the '
+                             'status line reports {"ok": true, "results": '
+                             '[{"id", "state"}]} with state draft/resolved/'
+                             'unknown (no events are collected, the '
+                             'collector flag does not gate it)')
     return parser
 
 
@@ -166,22 +200,62 @@ class _IdCapturingClient:
     """Proxy around the delivery client: captures the saved lesson ids.
 
     ``save_lesson`` is intercepted (the response ``id`` rides into
-    ``lesson_ids`` for the status output); every other attribute is
+    ``lesson_ids`` for the status output, and the delivered title/context
+    into the rich ``lessons`` entries so an adapter can ask the owner in
+    human words without extra queries); every other attribute is
     delegated to the wrapped client unchanged.
     """
 
-    def __init__(self, client, lesson_ids):
+    def __init__(self, client, lesson_ids, lessons=None):
         self._client = client
         self._lesson_ids = lesson_ids
+        self._lessons = lessons
 
     def save_lesson(self, **kwargs):
         response = self._client.save_lesson(**kwargs)
         if isinstance(response, dict) and response.get("id"):
-            self._lesson_ids.append(str(response["id"]))
+            lesson_id = str(response["id"])
+            self._lesson_ids.append(lesson_id)
+            if self._lessons is not None:
+                self._lessons.append({
+                    "id": lesson_id,
+                    "title": _cut(kwargs.get("title"), _TITLE_LEN),
+                    "excerpt": _excerpt(kwargs.get("context")),
+                    "kb": _cut(kwargs.get("kb"), _SCOPE_LEN),
+                    "repo": _cut(kwargs.get("repo"), _SCOPE_LEN),
+                })
         return response
 
     def __getattr__(self, name):
         return getattr(self._client, name)
+
+
+def _cut(value, limit: int) -> str:
+    """Stringify and cut; never raises (the capture is best effort)."""
+    try:
+        if value is None:
+            return ""
+        text = value if isinstance(value, str) else str(value)
+        return text[:limit]
+    except Exception:  # noqa: BLE001 - a broken value only loses the label
+        return ""
+
+
+def _excerpt(context) -> str:
+    """The first non-empty line of the draft context, cut to the cap.
+
+    The context is the collector's deterministic assembly ("Goal: ...",
+    "Repro: ...", "Error: ..." lines) over ALREADY scrubbed events, so
+    the excerpt carries no secret shapes; it exists so the reminder can
+    describe the lesson in human words without a search round trip.
+    """
+    if not isinstance(context, str):
+        return ""
+    for line in context.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:_EXCERPT_LEN]
+    return ""
 
 
 # --- event sources -------------------------------------------------------------------
@@ -255,24 +329,117 @@ def _collect_events(args):
     return events, reasons
 
 
+# --- the read-only status reconciliation (RAG-73) -----------------------------------
+
+def _find_status(response, lesson_id: str) -> str:
+    """The record's status from one search answer, or "" when absent.
+
+    Two client shapes are handled: the REST/JSON answer (``results`` is a
+    list of hits with ``id``/``status``) and the MCP answer (the RENDERED
+    text of the tool: every hit renders as a "### N. title (status=...,
+    ...)" header followed by an "id ..." line). The MCP pairing relies on
+    the server's own deterministic render; anything else yields "" (the
+    caller treats it as no evidence, never as resolved).
+    """
+    if not isinstance(response, dict):
+        return ""
+    results = response.get("results")
+    if isinstance(results, list):
+        for hit in results:
+            if isinstance(hit, dict) and str(hit.get("id", "")) == lesson_id:
+                return str(hit.get("status") or "")
+        return ""
+    text = response.get("text")
+    if isinstance(text, str):
+        for status, found in _MCP_PAIR_RE.findall(text):
+            if found == lesson_id:
+                return status
+    return ""
+
+
+def _reconcile(args, quiet) -> int:
+    """Check pending draft ids against the server; print the states.
+
+    Read-only: no events are collected, nothing is written, the collector
+    flag does not gate it. A state is only ever "resolved" on positive
+    evidence (the id found in a search that excludes drafts); every doubt
+    (no title, a search failure, no hit at all) stays "unknown" so a
+    repeating reminder is never dropped on a guess. Never raises.
+    """
+    try:
+        entries = json.loads(args.reconcile)
+    except (json.JSONDecodeError, TypeError):
+        entries = None
+    if not isinstance(entries, list):
+        if not quiet:
+            print(json.dumps({
+                "ok": False,
+                "error": "reconcile payload must be a JSON array of "
+                         '{"id": ..., "title": ...} objects',
+            }))
+        return 0
+    client = build_client(args)
+    results = []
+    for entry in entries[:50]:
+        if not isinstance(entry, dict):
+            continue
+        lesson_id = _cut(entry.get("id"), 100).strip()
+        title = _cut(entry.get("title"), 200).strip()
+        if not lesson_id:
+            continue
+        state = "unknown"
+        if title:
+            try:
+                draft_hit = _find_status(
+                    client.search_lessons(query=title, top_k=20,
+                                          status="draft"),
+                    lesson_id)
+                if draft_hit == "draft":
+                    state = "draft"
+                else:
+                    # the record exists but is not a draft -> resolved;
+                    # absence of any hit stays unknown (no evidence)
+                    any_hit = _find_status(
+                        client.search_lessons(query=title, top_k=20,
+                                              status=list(
+                                                  _RECONCILE_STATUSES)),
+                        lesson_id)
+                    if any_hit and any_hit != "draft":
+                        state = "resolved"
+            except Exception:  # noqa: BLE001 - a search failure is unknown
+                state = "unknown"
+        results.append({"id": lesson_id, "state": state})
+    if not quiet:
+        print(json.dumps({
+            "ok": True,
+            "enabled": True,
+            "reconciled": len(results),
+            "results": results,
+        }, ensure_ascii=False))
+    return 0
+
+
 # --- the run -------------------------------------------------------------------------
 
 def _run(args, quiet) -> int:
+    if args.reconcile is not None:
+        return _reconcile(args, quiet)
     if not _resolve_enabled(args):
         if args.json and not quiet:
             print(json.dumps({
                 "ok": True, "enabled": False, "accepted": 0, "delivered": 0,
                 "errors": 0, "pending": 0, "exhausted": 0, "rejected": 0,
-                "rejected_reasons": [], "lesson_ids": [],
+                "rejected_reasons": [], "lesson_ids": [], "lessons": [],
                 "note": "collector disabled",
             }, ensure_ascii=False))
         return 0
 
     events, reasons = _collect_events(args)
     lesson_ids = []
+    lesson_records = []
     client = build_client(args)
     collector = LessonCollector(
-        _IdCapturingClient(client, lesson_ids),
+        _IdCapturingClient(client, lesson_ids, lesson_records),
         kb=args.kb, repo=args.repo, author=args.author, source=args.source,
         enabled=True, queue_path=_resolve_queue(args))
     before = collector.stats()  # counters restored from the queue file
@@ -300,6 +467,10 @@ def _run(args, quiet) -> int:
         "rejected": rejected,
         "rejected_reasons": reject_reasons,
         "lesson_ids": lesson_ids,
+        # the rich form (RAG-73): the same records with their scrubbed
+        # titles/excerpts and saved scope, so an adapter can ask the owner
+        # in human words without an extra search round trip
+        "lessons": lesson_records,
         "note": NOTE,
     }
     if not quiet:

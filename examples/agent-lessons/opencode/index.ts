@@ -10,6 +10,18 @@
  * here. The saved lesson is only a DRAFT -- confirming it (confirm_lesson)
  * is the owner's explicit decision, never this plugin's.
  *
+ * Reminder model (RAG-73): every saved draft -- through the bridge OR
+ * saved directly via the MCP save_lesson tool in this session -- creates a
+ * pending entry (id + title + excerpt + scope) that is injected into the
+ * context at EVERY build until the draft is resolved. The reminder is not
+ * a one-time message: it repeats until the owner decides. A draft stops
+ * reminding when (a) a confirm_lesson / invalidate_lesson tool call for
+ * its id succeeds in this session (resolution marker), (b) the owner
+ * explicitly keeps it and the agent records that with update_lesson, or
+ * (c) the throttled server reconciliation (bridge --reconcile) finds the
+ * record no longer a draft. The pure logic lives in reminder.mjs and is
+ * covered by reminder.test.mjs (node --test).
+ *
  * Options (plugins[].options in opencode.json(c), see opencode.snippet.jsonc):
  *   enabled     boolean   default: env RAG_LESSONS_COLLECTOR_ENABLED (truthy:
  *                         1/true/yes/on), otherwise false -- collection is
@@ -21,27 +33,35 @@
  *                         RAG_LESSONS_PYTHON, otherwise "python" on win32
  *                         and "python3" elsewhere
  *   mcpUrl      string    MCP endpoint for the bridge; default: env RAG_MCP_URL
- *   kb          string    lesson scope filter; default: env RAG_LESSONS_KB
- *   repo        string    lesson scope filter; default: env RAG_LESSONS_REPO
+ *   kb          string    lesson scope filter AND the default scope proposal
+ *                         in the reminder; default: env RAG_LESSONS_KB
+ *   repo        string    lesson scope filter AND the default scope proposal
+ *                         in the reminder; default: env RAG_LESSONS_REPO
  *   timeoutMs   number    bridge timeout in milliseconds (default 25000)
  *
  * Registration: copy this directory to `.opencode/plugins/rag-lessons/`
  * (the host provides the `@opencode/plugin` module), or reference it from
  * the `plugins` array in opencode.json(c) with `options` (the object form
- * in opencode.snippet.jsonc next to this file).
+ * in opencode.snippet.jsonc next to this file). The directory holds
+ * reminder.mjs (the pure reminder logic) -- copy the whole directory.
  *
  * Guarantees: opt-in (off by default -- nothing is subscribed and nothing
  * is spawned); no handler ever throws into the host (every callback and
- * every storage/push call is wrapped); the bridge call is fire-and-forget
- * (a missing interpreter, a spawn error or a timeout never touches the
- * agent loop); only lesson ids are handled, never event content. After a
- * draft is saved the plugin notifies the session (best-effort push) and
- * injects a one-time reminder into the next context build, asking the
- * owner whether to confirm the draft and which access scope (kb/repo) to
- * set.
+ * every storage/push/spawn call is wrapped); the bridge calls are
+ * fire-and-forget (a missing interpreter, a spawn error or a timeout never
+ * touches the agent loop); the reminder is best effort -- the draft
+ * decision itself (publish / revoke / keep, scope) is always the owner's.
  */
 import { Plugin } from "@opencode/plugin"
 import { spawn } from "child_process"
+import {
+  buildReminderBlock,
+  classifyLessonToolEvent,
+  mergeEntries,
+  normalizeEntry,
+  parseReconcileResults,
+  parseSavedLessons,
+} from "./reminder.mjs"
 
 const TRUTHY = new Set(["1", "true", "yes", "on"])
 const PENDING_KEY = "rag-lessons-pending"
@@ -50,6 +70,12 @@ const MAX_EXCERPT = 600
 const MAX_FIELD = 1800
 const DEFAULT_TIMEOUT_MS = 25000
 const MAX_TRACKED_SESSIONS = 256
+// The server status reconciliation (bridge --reconcile) runs at most once
+// per this interval per session: the context hook stays synchronous and
+// cheap, a resolved draft stops reminding within one interval at the latest.
+const RECONCILE_MIN_INTERVAL_MS = 60_000
+const RECONCILE_MAX_ENTRIES = 20
+const RECONCILE_TITLE_MAX = 200
 
 // Minimal typing on purpose: the host event schema may drift between CLI
 // versions, so every field below is read defensively (`any` + optional
@@ -136,7 +162,10 @@ export default Plugin.define({
       const attempts = new Map<string, any[]>() // sessionID -> buffered attempts
       const completed = new Map<string, number>() // sessionID -> finished runs
       const attemptSeq = new Map<string, number>() // sessionID -> attempt counter
-      const pending = new Map<string, string[]>() // sessionID -> lesson ids
+      // sessionID -> pending draft entries (id/title/excerpt/scope); the
+      // reminder REPEATS until an entry is resolved (RAG-73)
+      const pending = new Map<string, any[]>()
+      const lastReconcile = new Map<string, number>() // sessionID -> ts
 
       const cleanup = () => {
         controller.abort()
@@ -164,7 +193,7 @@ export default Plugin.define({
 
       const persistPending = () => {
         try {
-          const snapshot: Record<string, string[]> = {}
+          const snapshot: Record<string, any[]> = {}
           for (const [key, value] of pending) snapshot[key] = value
           const result: any = ctx?.storage?.set?.(PENDING_KEY, snapshot)
           if (result && typeof result.catch === "function") {
@@ -180,9 +209,15 @@ export default Plugin.define({
         const resolved: any =
           stored && typeof stored.then === "function" ? await stored : stored
         if (resolved && typeof resolved === "object") {
-          for (const [sid, ids] of Object.entries(resolved)) {
-            if (Array.isArray(ids) && ids.length > 0) {
-              pending.set(String(sid), ids.map((id) => cut(id, 100)))
+          for (const [sid, value] of Object.entries(resolved)) {
+            // the legacy store format is a bare id list; normalizeEntry
+            // accepts both shapes
+            if (!Array.isArray(value) || value.length === 0) continue
+            const entries = value
+              .map((raw: any) => normalizeEntry(raw))
+              .filter((entry: any) => entry !== null)
+            if (entries.length > 0) {
+              pending.set(String(sid), entries)
             }
           }
           evictOldest(pending)
@@ -191,23 +226,26 @@ export default Plugin.define({
         // a missing/corrupt store only loses old reminders
       }
 
-      const rememberPending = (sid: string, ids: string[]) => {
-        if (!sid || ids.length === 0) return
-        const known = pending.get(sid) ?? []
-        const merged = [...known]
-        for (const id of ids) {
-          if (!merged.includes(id)) merged.push(id)
-        }
+      const rememberPending = (sid: string, incoming: any[]) => {
+        if (!sid) return
+        const merged = mergeEntries(pending.get(sid) ?? [], incoming)
+        if (merged.length === 0) return
         pending.set(sid, merged)
         evictOldest(pending)
         persistPending()
         // proactive notification: best effort (no channel / unknown session
-        // is a no-op); the context hook below is the reliable reminder
+        // is a no-op); the repeating context injection below is the
+        // reliable reminder
+        const ids = merged.map((entry: any) => entry.id)
         try {
           const result: any = ctx?.experimental?.push?.send?.({
             id: `rag-lesson-${ids[0]}`,
             sessionID: sid,
-            body: `Lesson draft saved (${ids.join(", ")}): ask the owner via the question tool (publish/revoke/keep + scope).`,
+            body:
+              `Lesson draft(s) saved (${ids.join(", ")}): ask the owner via ` +
+              "the question tool -- describe each lesson, offer publish / " +
+              "revoke / keep as draft and propose the kb/repo scope; repeat " +
+              "until the owner answers.",
           })
           if (result && typeof result.catch === "function") {
             result.catch(() => {})
@@ -217,10 +255,98 @@ export default Plugin.define({
         }
       }
 
-      // one-time context injection per saved draft (registered exactly once):
-      // remind the agent to ask the owner via the question tool (the
-      // interactive in-session dialog); confirm_lesson stays the owner's
-      // explicit decision
+      // Drop one resolved lesson id from EVERY session's pending list
+      // (the owner may decide in any session of this host).
+      const forgetLessonId = (lessonId: string): boolean => {
+        if (!lessonId) return false
+        let removed = false
+        for (const [sid, entries] of pending) {
+          const kept = entries.filter((entry: any) => entry.id !== lessonId)
+          if (kept.length !== entries.length) {
+            removed = true
+            if (kept.length === 0) pending.delete(sid)
+            else pending.set(sid, kept)
+          }
+        }
+        if (removed) persistPending()
+        return removed
+      }
+
+      // -- the server status reconciliation (bridge --reconcile) --------------
+
+      // Best-effort check against the server: a pending entry whose record
+      // is no longer a draft (confirmed / revoked / stale) stops reminding
+      // even when the decision happened outside this session. Entries
+      // without a title cannot be searched for -> left to the tool markers.
+      const maybeReconcile = (sid: string) => {
+        try {
+          const now = Date.now()
+          const last = lastReconcile.get(sid) ?? 0
+          if (now - last < RECONCILE_MIN_INTERVAL_MS) return
+          const entries = (pending.get(sid) ?? []).filter(
+            (entry: any) => entry.title,
+          )
+          if (entries.length === 0) return
+          lastReconcile.set(sid, now)
+          evictOldest(lastReconcile)
+          const payload = JSON.stringify(
+            entries.slice(0, RECONCILE_MAX_ENTRIES).map((entry: any) => ({
+              id: entry.id,
+              title: cut(entry.title, RECONCILE_TITLE_MAX),
+            })),
+          )
+          const args: string[] = ["--reconcile", payload]
+          if (options.mcpUrl) args.push("--mcp-url", options.mcpUrl)
+          args.push("--timeout", String(options.timeoutMs / 1000))
+          args.push("--json")
+          const child = spawn(options.python, [options.bridge, ...args], {
+            timeout: options.timeoutMs,
+          })
+          child.on("error", () => {})
+          child.stdin?.on("error", () => {})
+          child.stdout?.on("error", () => {})
+          child.stderr?.resume()
+          let out = ""
+          child.stdout?.on("data", (chunk: any) => {
+            out += cut(chunk, 100000)
+          })
+          child.on("close", () => {
+            try {
+              const lines = out.split(/\r?\n/)
+              for (let i = lines.length - 1; i >= 0; i--) {
+                const line = lines[i].trim()
+                if (!line.startsWith("{")) continue
+                let status: any = null
+                try {
+                  status = JSON.parse(line)
+                } catch {
+                  continue
+                }
+                for (const row of parseReconcileResults(status)) {
+                  if (row.state === "resolved") forgetLessonId(row.id)
+                }
+                break
+              }
+            } catch {
+              // an unparsable answer changes nothing (the marker path and
+              // the next interval still apply)
+            }
+          })
+          try {
+            child.stdin?.end() // reconcile reads no events: close stdin at once
+          } catch {
+            // the child may already be dead: the error handler covers it
+          }
+        } catch {
+          // reconciliation is best effort; the reminder never depends on it
+        }
+      }
+
+      // Repeating context injection (registered exactly once): every build
+      // with unresolved drafts pushes the reminder -- the agent asks the
+      // owner via the question tool (the interactive in-session dialog) in
+      // the fixed format (description + publish/revoke/keep + kb/repo
+      // proposal). confirm_lesson stays the owner's explicit decision.
       const contextReg = ctx?.session?.hook?.("context", (event: any) => {
         try {
           const sid = cut(
@@ -231,29 +357,19 @@ export default Plugin.define({
             200,
           )
           if (!sid) return
-          const ids = pending.get(sid)
-          if (!ids || ids.length === 0) return
+          const entries = pending.get(sid)
+          if (!entries || entries.length === 0) return
           const system = event?.system
           if (!Array.isArray(system)) return // nothing to inject into
           system.push({
             type: "text",
-            text:
-              `Pending RAG lesson draft(s) ${ids.join(", ")} from this session: ` +
-              "ask the owner NOW via the question tool (the interactive " +
-              "in-session question dialog): publish, revoke or keep the " +
-              "draft, and which access scope (kb/repo) to set (or none). " +
-              "Call confirm_lesson (tamir-rag MCP tool) ONLY with the " +
-              "owner's explicit yes; on refusal or no answer leave the " +
-              "draft untouched. The scope is fixed at save time " +
-              "(confirm_lesson takes only the id, update_lesson has no " +
-              "kb/repo): to publish WITH a scope, fetch the draft content " +
-              "(search_lessons, status=draft), re-save it with save_lesson " +
-              "passing the chosen kb/repo and no event_id; confirm the " +
-              "returned id and invalidate_lesson the old draft only when " +
-              "the re-save created a different record.",
+            text: buildReminderBlock(entries, {
+              kb: options.kb,
+              repo: options.repo,
+            }),
           })
-          pending.delete(sid) // one-time injection: forget after delivery
-          persistPending()
+          // the entries STAY pending: the reminder repeats until resolved
+          maybeReconcile(sid)
         } catch {
           // the reminder is best effort
         }
@@ -296,15 +412,11 @@ export default Plugin.define({
                 } catch {
                   continue // keep looking for the status line
                 }
-                if (
-                  status &&
-                  Array.isArray(status.lesson_ids) &&
-                  status.lesson_ids.length > 0
-                ) {
-                  rememberPending(
-                    taskId,
-                    status.lesson_ids.map((id: any) => cut(id, 100)),
-                  )
+                // the rich form (id + title + excerpt + scope) when the
+                // bridge carries it; the legacy id-only form still works
+                const saved = parseSavedLessons(status)
+                if (saved.length > 0) {
+                  rememberPending(taskId, saved)
                 }
                 break
               }
@@ -358,7 +470,7 @@ export default Plugin.define({
         // deduplicates by event id -- a later run's task_end would be
         // silently dropped while an earlier one is still queued. The bus
         // event id (present in CLI 2.1.4) is unique per emission and is
-        // preferred whenever the schema provides it.
+        // preferred whenever the schema provides one.
         const count = completed.get(sid) ?? 0
         completed.set(sid, count + 1)
         evictOldest(completed)
@@ -485,6 +597,54 @@ export default Plugin.define({
         }
       })
       if (toolReg) registrations.push(toolReg)
+
+      // -- the lesson tools: resolution markers and direct MCP saves -----------
+
+      // A second execute.after handler (independent of the error buffer
+      // above) watches the lesson tools of the tamir-rag MCP server:
+      // - confirm_lesson / invalidate_lesson / update_lesson success for a
+      //   pending id -> the resolution marker: the reminder stops (RAG-73
+      //   criterion 1; an update_lesson revision is how an explicit
+      //   "keep as draft" decision is recorded);
+      // - save_lesson success -> a draft saved DIRECTLY via MCP in this
+      //   session is captured into pending with the title/excerpt from the
+      //   tool input, so it reminds too (criterion 4). The capture is
+      //   best effort: when the host schema hides the tool input, the
+      //   entry keeps its id only and the reminder points at the session
+      //   content.
+      const lessonToolReg = ctx?.tool?.hook?.("execute.after", (event: any) => {
+        try {
+          const classified = classifyLessonToolEvent(event)
+          if (!classified) return
+          const sid = cut(
+            event?.sessionID ??
+              event?.data?.sessionID ??
+              event?.properties?.sessionID ??
+              "",
+            200,
+          )
+          if (classified.kind === "resolve") {
+            for (const lessonId of classified.ids) forgetLessonId(lessonId)
+            return
+          }
+          // kind === "save": a direct MCP draft of this session
+          if (!sid || classified.ids.length === 0) return
+          rememberPending(
+            sid,
+            classified.ids.map((lessonId: string) => ({
+              id: lessonId,
+              title: classified.title,
+              excerpt: classified.excerpt,
+              kb: classified.kb,
+              repo: classified.repo,
+              via: "mcp",
+            })),
+          )
+        } catch {
+          // a tool hook never breaks the agent
+        }
+      })
+      if (lessonToolReg) registrations.push(lessonToolReg)
 
       return cleanup
     } catch {
