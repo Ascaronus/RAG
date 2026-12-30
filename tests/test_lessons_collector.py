@@ -721,6 +721,17 @@ def test_sdk_report_lesson_feedback_body(monkeypatch):
         "note": "did not help", "agent": "agent-x"})
 
 
+def test_sdk_list_documents_body(monkeypatch):
+    client, calls = _sdk_client(monkeypatch)
+    client.list_documents()
+    # no arguments: the empty body rides and the server defaults apply
+    assert calls[-1] == ("POST", "/documents/list", {})
+    # only the fields passed ride along
+    client.list_documents(filters={"source": "youtrack"}, limit=50, offset=100)
+    assert calls[-1] == ("POST", "/documents/list", {
+        "filters": {"source": "youtrack"}, "limit": 50, "offset": 100})
+
+
 # ---------------- 16) concurrent delivery never blocks the collector -------------
 
 def test_delivery_does_not_hold_the_lock():

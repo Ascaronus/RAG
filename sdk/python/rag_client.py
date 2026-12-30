@@ -9,10 +9,11 @@ Usage:
         print(hit["rank"], hit["repo"], hit["path"], hit["score"])
 
 The client is a thin typed wrapper over the REST contract: POST /search,
-POST /status, GET /health, GET /metrics, GET /metrics/prometheus, and the
-agent-memory surface (POST /lessons, /lessons/search, /lessons/update,
-/lessons/confirm, /lessons/invalidate, /lessons/feedback -- enabled on the
-server with RAG_LESSONS_ENABLED). All requests carry the x-api-key header and
+POST /status, GET /health, GET /metrics, GET /metrics/prometheus, the
+document inventory (POST /documents/list), and the agent-memory surface
+(POST /lessons, /lessons/search, /lessons/update, /lessons/confirm,
+/lessons/invalidate, /lessons/feedback -- enabled on the server with
+RAG_LESSONS_ENABLED). All requests carry the x-api-key header and
 the X-RAG-Channel marker so the panel can tell where a query came from.
 """
 from __future__ import annotations
@@ -129,6 +130,31 @@ class RagClient:
     def metrics_prometheus(self) -> str:
         """GET /metrics/prometheus. Same numbers as /metrics, Prometheus text exposition format (raw text)."""
         return self._request("GET", "/metrics/prometheus", raw=True)
+
+    # -- document inventory ------------------------------------------------------
+
+    def list_documents(self, *, filters: dict | None = None,
+                       limit: int | None = None,
+                       offset: int | None = None) -> dict:
+        """POST /documents/list. The paginated inventory of indexed documents.
+
+        Returns the full payload: a page of ``documents`` (one entry per
+        (source, repo, path) identity with its chunk and token counts),
+        ``total`` for the whole filtered inventory, the echoed ``limit``/
+        ``offset`` and ``next_offset`` (the offset of the next page,
+        ``None`` at the end). ``filters`` carries the /search filter keys
+        (source, repo, kind, path_prefix, ...); the key's scopes apply
+        server-side exactly as for /search. Only the fields passed ride
+        along -- the server defaults are limit 100 and offset 0.
+        """
+        body: dict[str, Any] = {}
+        if filters is not None:
+            body["filters"] = filters
+        if limit is not None:
+            body["limit"] = limit
+        if offset is not None:
+            body["offset"] = offset
+        return self._request("POST", "/documents/list", body)
 
     # -- agent memory (lessons) ------------------------------------------------
 

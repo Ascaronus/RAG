@@ -22,8 +22,8 @@ client, embedding model, reranker) in ``rag.api.deps``. Started with
 ``uvicorn rag.api.main:app``.
 
 Quotas (epic TB-64, item 4): the authenticated endpoints /search, /status and
-the document surface (/documents, /documents/related) go through the ASGI
-quota middleware below -- a per-principal request rate
+the document surface (/documents, /documents/list, /documents/related) go
+through the ASGI quota middleware below -- a per-principal request rate
 limit (``RAG_RATE_LIMIT_RPM``) and a daily token quota
 (``RAG_QUOTA_TOKENS_PER_DAY``), both off by default. /health carries no key
 and is never limited; /metrics is deliberately left unlimited (monitoring
@@ -60,16 +60,16 @@ app.include_router(metrics.router)
 # from rag.config, so a flip is honored without a restart.
 #
 # Scope: /search, /status, the document surface /documents +
-# /documents/related and the retrieval registry /retrieval/providers (the
-# contract's keyed endpoints). /health has no
+# /documents/list + /documents/related and the retrieval registry
+# /retrieval/providers (the contract's keyed endpoints). /health has no
 # key (never limited); /metrics is left unlimited on purpose -- monitoring
 # scrapers must not be rate-limited (the contract grants the discretion).
 # The Agent Memory paths (ADR-0004) join the scope ONLY with the feature on:
 # with RAG_LESSONS_ENABLED off the router is not registered and the paths
 # must not consume quota state at all (byte-for-byte historical behaviour).
 
-_QUOTA_PATHS = frozenset({"/search", "/status", "/documents", "/documents/related",
-                          "/retrieval/providers"})
+_QUOTA_PATHS = frozenset({"/search", "/status", "/documents", "/documents/list",
+                          "/documents/related", "/retrieval/providers"})
 
 # The endpoints whose ANSWER carries the delivered tokens: the daily quota
 # records them after a successful response (the /search pattern).
