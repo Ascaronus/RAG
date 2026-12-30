@@ -200,7 +200,7 @@
   |---|---|
   | git | непустой `RAG_REPOS` (формат `owner/repo`); для приватных репозиториев — `GITHUB_TOKEN` |
   | GitLab | `GITLAB_TOKEN` и `GITLAB_PROJECTS` (числовые id или URL-пути) |
-  | YouTrack | `YOUTRACK_TOKEN` и scope: `YOUTRACK_PROJECT` (shortName проекта) и/или `YOUTRACK_QUERY`; источник без scope не создаётся |
+  | YouTrack | `YOUTRACK_TOKEN` и scope: `YOUTRACK_PROJECTS` (shortName через запятую), `YOUTRACK_PROJECT` (один shortName) и/или `YOUTRACK_QUERY`; источник без scope не создаётся |
   | Kiwi TCMS | `KIWI_USER` и `KIWI_PASSWORD` (плюс `KIWI_URL`) |
   | Jira | `JIRA_URL`, `JIRA_TOKEN` и scope: `JIRA_JQL` или `JIRA_PROJECTS` |
   | Confluence | `CONFLUENCE_URL`, `CONFLUENCE_TOKEN` и scope: `CONFLUENCE_CQL` или `CONFLUENCE_SPACES` |
@@ -210,8 +210,10 @@
 
 - Решение:
   1. Проверьте набор переменных по таблице; для YouTrack особенно часто
-     забываемый пункт — `YOUTRACK_PROJECT` вместе с `YOUTRACK_TOKEN`
-     (одного токена недостаточно).
+     забываемый пункт — scope (`YOUTRACK_PROJECTS`/`YOUTRACK_PROJECT`)
+     вместе с `YOUTRACK_TOKEN` (одного токена недостаточно). Пустая выборка
+     защищённых источников (YouTrack) при непустом состоянии видна как
+     `partial` в `sources` ответа `POST /status` и событием в журнале.
   2. Примените изменения: `docker compose up -d` (переменные читаются из
      `.env` при создании контейнеров).
   3. Смотрите результат в `sources` ответа `POST /status`:

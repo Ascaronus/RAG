@@ -289,8 +289,9 @@ dense-поиск — brute-force cosine (годится для тысяч чан
 |---|---|---|
 | `YOUTRACK_URL` | `https://youtrack.example.com` (пример) | Базовый URL инстанса. |
 | `YOUTRACK_TOKEN` | пусто | Bearer-токен. Секрет. |
-| `YOUTRACK_PROJECT` | `ABC` (пример) | shortName проекта (задачи вида `NN-1`). обязателен вместе со `YOUTRACK_QUERY`: источник без scope не создаётся. |
-| `YOUTRACK_QUERY` | пусто | Дополнительный фильтр поиска (по умолчанию — все задачи проекта). |
+| `YOUTRACK_PROJECTS` | пусто | shortName проектов через запятую (например `RAG,TB`) — несколько проектов одного инстанса индексируются как один источник. Невалидные записи отбрасываются с предупреждением. |
+| `YOUTRACK_PROJECT` | `ABC` (пример) | Один shortName проекта (задачи вида `NN-1`); устаревшая форма, те же записи что и в `YOUTRACK_PROJECTS`. Источник без scope не создаётся. |
+| `YOUTRACK_QUERY` | пусто | Сырой запрос поиска; полностью заменяет выборку по проектам (по умолчанию — все задачи настроенных проектов). |
 | `RAG_YT_ATTACHMENTS` | пусто | Включение источника вложений задач (`youtrack-att`): `1`/`on`/`true`/`yes`. Требует `YOUTRACK_TOKEN` и scope. |
 
 ### Kiwi TCMS
@@ -1154,7 +1155,7 @@ RAG_SYNC_WINDOW=22:00-06:00      # ночное окно индексации (�
 # --- Коннекторы --------------------------------------------------------------
 YOUTRACK_URL=https://youtrack.example.com
 YOUTRACK_TOKEN=<токен>
-YOUTRACK_PROJECT=ABC
+YOUTRACK_PROJECTS=ABC,DEF    # или одиночный YOUTRACK_PROJECT=ABC
 KIWI_URL=https://tcms.example.com
 KIWI_USER=qa
 KIWI_PASSWORD=<пароль>

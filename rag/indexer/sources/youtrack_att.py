@@ -5,9 +5,9 @@ test spreadsheets) from issue attachments and hands them to the indexer as text.
 are skipped: OCR of scans and images — out of scope for this task.
 
 - Gate: RAG_YT_ATTACHMENTS (1/on/true/yes) + YOUTRACK_TOKEN + a scope
-  (YOUTRACK_PROJECT or YOUTRACK_QUERY) — without them the source is not created
-  (like youtrack/kiwi/web). YOUTRACK_URL/YOUTRACK_PROJECT/YOUTRACK_QUERY — the
-  same as the youtrack connector (same API, same project).
+  (YOUTRACK_PROJECTS, YOUTRACK_PROJECT or YOUTRACK_QUERY) — without them the
+  source is not created (like youtrack/kiwi/web). YOUTRACK_URL and the scope
+  variables — the same as the youtrack connector (same API, same selection).
 - Extraction — the `extractors` layer (pypdf/python-docx/openpyxl/python-pptx,
   a separate image layer): a PDF without a text layer (scan) — a deterministic
   skip with a log; a corrupt file — skip with a log; a missing library
@@ -24,7 +24,7 @@ are skipped: OCR of scans and images — out of scope for this task.
 - Secrets are scrubbed by the indexer (scrub_secrets in app.py) before chunking.
 
 env: RAG_YT_ATTACHMENTS (empty — source disabled), YOUTRACK_URL,
-YOUTRACK_TOKEN, YOUTRACK_PROJECT, YOUTRACK_QUERY.
+YOUTRACK_TOKEN, YOUTRACK_PROJECTS, YOUTRACK_PROJECT, YOUTRACK_QUERY.
 """
 import json
 import time
@@ -46,7 +46,7 @@ from rag.indexer.extractors import (
 
 from .base import USER_AGENT, Doc, Source
 from .registry import register_source
-from .youtrack import DEFAULT_URL
+from .youtrack import DEFAULT_URL, parse_youtrack_scope
 
 REQUEST_TIMEOUT = 30         # API issue selection
 DOWNLOAD_TIMEOUT = 60        # file download
@@ -83,16 +83,26 @@ class _Transient(Exception):
 class YouTrackAttSource(Source):
     name = "youtrack-att"
     kind = "attachment"
+    # same protection as the youtrack connector (RAG-72): an empty selection
+    # means a scope/token/API anomaly, not "every attachment vanished"
+    empty_cycle_protected = True
 
-    def __init__(self, base_url: str, token: str, project: str, query: str = ""):
+    def __init__(self, base_url: str, token: str, projects, query: str = ""):
         self.base = base_url.rstrip("/")
         self.host = urllib.parse.urlparse(self.base).netloc
         # slug = host, the same as the youtrack connector: app.py's sweep distinguishes
         # sources by the payload.source pair (the filter is added there too).
         self.slug = self.host
-        self.project = project
+        # several projects of one instance, like the youtrack connector; a single
+        # shortName is accepted too. `project` stays as the first shortName for
+        # the number/space fallbacks.
+        if isinstance(projects, str):
+            projects = [projects]
+        self.projects = [str(p).strip() for p in (projects or []) if str(p).strip()]
+        self.project = self.projects[0] if self.projects else ""
         self.token = token  # memory only; never enters logs/exceptions/payload
-        self.query = (query or f"project:{self.project}").strip()
+        # the raw query (YOUTRACK_QUERY) replaces the per-project selection
+        self.query = (query or "").strip()
         self._items: list[tuple[str, str, dict]] = []  # (number, space, attachment)
         self._docs: list[Doc] = []
         self._errors: list[str] = []
@@ -182,13 +192,8 @@ class YouTrackAttSource(Source):
             return self.base + url
         return url
 
-    def sync(self) -> None:
-        """Selecting issues with attachments, downloading and extraction — all in one call
-        (like the web connector: documents() only returns prepared docs)."""
-        self._items = []
-        self._docs = []
-        self._errors = []
-
+    def _fetch_all(self, query: str) -> list[dict]:
+        """One selection, paginated with $skip/$top, with the identical-page stop."""
         issues: list[dict] = []
         skip = 0
         prev_ids: set[str] | None = None
@@ -197,7 +202,7 @@ class YouTrackAttSource(Source):
             # whole selection on every request (verified); real pagination is $skip/$top.
             page = self._get(
                 "/api/issues",
-                {"query": self.query, "fields": FIELDS_ATT, "format": "json",
+                {"query": query, "fields": FIELDS_ATT, "format": "json",
                  "$skip": skip, "$top": PAGE_SIZE},
             )
             if not isinstance(page, list):
@@ -216,6 +221,37 @@ class YouTrackAttSource(Source):
             if len(page) < PAGE_SIZE:
                 break
             skip += PAGE_SIZE
+        return issues
+
+    def sync(self) -> None:
+        """Selecting issues with attachments, downloading and extraction — all in one call
+        (like the web connector: documents() only returns prepared docs)."""
+        self._items = []
+        self._docs = []
+        self._errors = []
+
+        # the same scope as the youtrack connector (RAG-72): the raw query once,
+        # or every project in turn; merged and deduplicated by issue id
+        if self.query:
+            issues = self._fetch_all(self.query)
+            detail = f"query: {self.query}"
+        else:
+            issues = []
+            seen_ids: set[str] = set()
+            parts: list[str] = []
+            for project in self.projects:
+                fetched = self._fetch_all(f"project:{project}")
+                fresh = 0
+                for issue in fetched:
+                    iid = str(issue.get("id"))
+                    if iid not in seen_ids:
+                        seen_ids.add(iid)
+                        issues.append(issue)
+                        fresh += 1
+                parts.append(f"{project}={fresh}")
+            detail = ("projects: " + ", ".join(parts)) if parts else "no scope"
+        print(f"[youtrack-att:{self.slug}] issues fetched: {len(issues)} ({detail})",
+              flush=True)
 
         seen: set[tuple[str, str]] = set()  # (number, attachment id) — pagination may overlap
         for issue in issues:
@@ -356,11 +392,10 @@ def create(env: dict) -> YouTrackAttSource | None:
     token = (env.get("YOUTRACK_TOKEN") or "").strip()
     if not token:
         return None
-    project = (env.get("YOUTRACK_PROJECT") or "").strip()
-    query = (env.get("YOUTRACK_QUERY") or "").strip()
-    if not project and not query:
+    projects, query = parse_youtrack_scope(env)
+    if not projects and not query:
         # same scope gate as youtrack: without a selection the source would
         # fail with HTTP 400 invalid_query on every cycle
         return None
     url = (env.get("YOUTRACK_URL") or "").strip() or DEFAULT_URL
-    return YouTrackAttSource(url, token, project, query)
+    return YouTrackAttSource(url, token, projects, query)
