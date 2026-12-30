@@ -33,7 +33,7 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -246,6 +246,9 @@ class ServiceNowSource(Source):
             space=state,
             kind="kb-article",
             meta={"state": state, "updated_at": updated, "sys_id": sys_id},
+            # ServiceNow hands sys_updated_on without an offset (GMT by
+            # instance default); a naive stamp is read as UTC
+            updated_ts=to_unix_ts(row.get("sys_updated_on")),
         )
 
     def documents(self) -> Iterator[Doc]:

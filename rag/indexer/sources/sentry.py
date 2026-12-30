@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://sentry.io"
@@ -246,6 +246,8 @@ class SentrySource(Source):
             meta={"shortId": short_id, "level": level,
                   "project": project_slug, "count": count,
                   "firstSeen": first_seen, "lastSeen": last_seen},
+            # last activity, not first: the issue's update time
+            updated_ts=to_unix_ts(last_seen),
         )
 
     # --------------------------------------------------------------- sync

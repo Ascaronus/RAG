@@ -206,6 +206,11 @@ def index_document(plan: "ModelPlan", src: "Source", doc: "Doc") -> list[str]:
                         "text": txt[:8000],
                         "token_count": len(enc.encode_ordinary(txt[:8000])),
                         "meta": doc.meta,
+                        # the source entity's update time (unix seconds), only
+                        # when the connector reported it (Doc.updated_ts > 0):
+                        # the payload of a date-less source stays byte-for-byte
+                        # the same, like the git branch/commit_ts labels
+                        **({"updated_ts": doc.updated_ts} if doc.updated_ts else {}),
                     },
                 }
                 for i, (pid, txt, vec, _tc) in enumerate(prepared[start:start + 8], start=start)

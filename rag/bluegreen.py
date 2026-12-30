@@ -70,6 +70,8 @@ PAYLOAD_FIELDS = (
     # history labels, counters and the full-text field
     ("branch", "keyword"), ("commit_ts", "integer"), ("is_history", "bool"),
     ("token_count", "integer"),
+    # the external-source update window and the title filter (services/filters.py)
+    ("updated_ts", "integer"), ("title", "text"),
     ("text", "text"),
 )
 

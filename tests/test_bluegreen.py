@@ -196,7 +196,8 @@ def test_payload_fields_covers_the_contract_list():
     # pins the duplication of rag.indexer.store.index_payload_fields
     assert [f for f, _ in PAYLOAD_FIELDS] == [
         "repo", "path", "commit", "kind", "source", "url", "space", "hash",
-        "kb", "branch", "commit_ts", "is_history", "token_count", "text"]
+        "kb", "branch", "commit_ts", "is_history", "token_count",
+        "updated_ts", "title", "text"]
 
 
 def test_default_path_follows_repos_dir_env(monkeypatch, tmp_path):

@@ -82,7 +82,7 @@ from rag.indexer.extractors import (
     extract,
 )
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -401,6 +401,8 @@ class NextcloudSource(Source):
             space=self.user,
             kind=self.kind,
             meta=self._meta(entry),
+            # WebDAV hands the stamp as an HTTP-date (RFC 1123)
+            updated_ts=to_unix_ts(entry.get("last_modified")),
         ))
         counts["ok"] += 1
 
@@ -434,6 +436,7 @@ class NextcloudSource(Source):
             space=self.user,
             kind=self.kind,
             meta=meta,
+            updated_ts=to_unix_ts(entry.get("last_modified")),
         ))
         counts["ok"] += 1
 

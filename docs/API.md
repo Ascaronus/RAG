@@ -160,11 +160,15 @@ curl -sS -H 'x-api-key: <API_KEY>' -H 'Content-Type: application/json' \
 | `kb` | строка или список строк | База знаний из `RAG_KB_MAP` (строится индексатором) |
 | `kind` | строка или список строк | Тип точки: `code` (git/gitlab), `issue` (youtrack, jira, github), `pull_request` (github), `testcase`/`run` (kiwi), `page` (confluence, web, notion), `log` (logs), `attachment` (youtrack-att), `message` (slack), `document` (local, s3, gdrive), `api-record` (rest-api) |
 | `path_prefix` | строка | Префикс пути (полнотекстовое совпадение по payload-полю `path`) |
+| `space` | строка или список строк | Точное совпадение по payload-полю `space` — проект/категория исходной системы внешних коннекторов; git-точки отсекает (поля нет) |
+| `title` | строка | Полнотекстовое совпадение по payload-полю `title` (контракт как у `path_prefix`) |
+| `url` | строка или список строк | Точное совпадение по payload-полю `url` (keyword-индекс) |
 | `max_tokens` | число | Ограничение `token_count` точки (`range lte`) |
 | `history` | строка | Область выборки: `current` — по умолчанию, только актуальное состояние; `history` — только точки истории; `all` — и те, и другие. Любое другое значение — `400` |
 | `commit` | строка или список строк | Точное совпадение по полю `commit` точки |
 | `branch` | строка или список строк | Точное совпадение по полю `branch` точки |
 | `date_from` / `date_to` | целое | Границы диапазона даты коммита в unix-секундах (`range` по `commit_ts`); нецелое значение — `400` |
+| `updated_from` / `updated_to` | целое | Границы окна времени обновления сущности в исходной системе (unix-секунды, `range` по `updated_ts`); нецелое значение — `400`. Поле несут только внешние точки с датой в источнике — точки без него не проходят фильтр |
 
 History-фильтры применяются независимо от allow-list репозиториев.
 `commit`/`branch`/`date_from`/`date_to` срабатывают на любой точке, у которой
@@ -172,7 +176,8 @@ History-фильтры применяются независимо от allow-li
 и у текущих git-точек. Валидация — до эмбеддинга
 (`rag/api/services/search.py`): при неверном `history` —
 `detail: "filters.history must be one of: current, history, all"`, при нецелых
-датах — `detail: "filters.date_from must be an integer unix timestamp"`.
+датах (включая `updated_from`/`updated_to`) —
+`detail: "filters.date_from must be an integer unix timestamp"`.
 
 Главная ловушка фильтров (allow-list `RAG_REPOS`, `kb`, вложенность `filters`) подробно
 разобрана в [AGENTS.md](AGENTS.md#4-фильтры-и-главная-ловушка) — не дублируется здесь.
@@ -499,8 +504,9 @@ lexical-зеркала не охватываются ни в одном режи
 окном `offset`/`limit`.
 
 Фильтры — те же, что у `/search`: строится общий `build_filter`
-(`source`, `repo`, `kind`, `path_prefix`, `kb`, `history`, `commit`,
-`branch`, диапазоны дат, `max_tokens`) с allow-list `RAG_REPOS` и
+(`source`, `repo`, `kind`, `path_prefix`, `kb`, `space`, `title`, `url`,
+`history`, `commit`, `branch`, диапазоны дат, окно `updated_from`/
+`updated_to`, `max_tokens`) с allow-list `RAG_REPOS` и
 скоупами ключа: явное вне-скоуповое значение — `403` до чтения хранилища,
 некорректное значение — `400` (паттерн `/search`). Точки истории по
 умолчанию исключены (`history: "current"`); `history: "all"` включает

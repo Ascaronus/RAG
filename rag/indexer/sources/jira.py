@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -165,6 +165,8 @@ class JiraSource(Source):
                 "labels": labels,
                 "updated": str(fields.get("updated") or ""),
             },
+            # Jira hands the stamp over as ISO 8601 with a "+0300"-style offset
+            updated_ts=to_unix_ts(fields.get("updated")),
         )
 
 

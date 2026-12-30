@@ -43,7 +43,7 @@ import urllib.request
 from typing import Iterator
 
 from .azure_devops import _html_to_text
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -309,6 +309,8 @@ class TestRailSource(Source):
             meta={"suite_id": suite_id, "section_id": section_id,
                   "type": type_label, "priority": priority_label,
                   "updated_on": case.get("updated_on")},
+            # the API stamp arrives raw (unix seconds or an ISO string, both parse)
+            updated_ts=to_unix_ts(case.get("updated_on")),
         )
 
     # --------------------------------------------------------------- sync

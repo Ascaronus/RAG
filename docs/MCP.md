@@ -135,7 +135,7 @@ LLM-клиента: в них может попадать любой текст 
 | Инструмент | Назначение |
 |---|---|
 | `search_code` | поиск по проиндексированным источникам с фильтрами `repo`/`source`/`kb` |
-| `search` | универсальный поиск: полный набор фильтров API (`source`, `kind`, `repo`, `kb`, `path_prefix`, `history`) |
+| `search` | универсальный поиск: полный набор фильтров API (`source`, `kind`, `repo`, `kb`, `path_prefix`, `space`, `history`, `updated_from`/`updated_to`) |
 | `search_issues` | карточки задач и дефектов: пресет `kind="issue"` |
 | `search_test_cases` | карточки тест-кейсов: пресет `kind="testcase"` |
 | `search_documents` | документы и страницы: пресет `kind=["document", "page"]` |
@@ -206,7 +206,8 @@ search_code(query: str, repo: str = "", source: str = "", kb: str = "",
 
 ```python
 search(query: str, source: str = "", kind: str = "", repo: str = "",
-       kb: str = "", path_prefix: str = "", history: str = "",
+       kb: str = "", path_prefix: str = "", space: str = "",
+       history: str = "", updated_from: int = 0, updated_to: int = 0,
        limit: int = 3, max_tokens: int = 2048, hybrid: bool = False,
        model: str = "", models: str = "", providers: str = "") -> str
 ```
@@ -217,9 +218,15 @@ search(query: str, source: str = "", kind: str = "", repo: str = "",
   `document`, `page`, `message`, …);
 - `path_prefix` — сопоставление по подстроке поля `path` (`match(text)`, не
   строгий префикс: `tests/e2e` найдёт и `src/tests/e2e/...`);
+- `space` — точное совпадение по полю `space` исходной системы (проект
+  YouTrack/Jira, workspace, канал чата); git-точки отсекает (поля нет);
 - `history` — `""` (дефолт — API-значение `current`, только актуальное
   состояние), `"history"` (только точки истории), `"all"` (и те, и другие);
   любые другие значения считаются неустановленными и ключ не отправляется;
+- `updated_from` / `updated_to` — окно времени обновления сущности в
+  исходной системе (unix-секунды по полю `updated_ts`); `0` — граница не
+  установлена; точки без даты (git, существующие до переиндексации) не
+  проходят фильтр;
 - `model` / `models` — выбор модели эмбеддингов, семантика как у `search_code`;
 - `providers` — имена провайдеров поиска из настроенного плана через запятую
   (`local` и/или внешние RAG-движки): поиск идёт во встроенном пайплайне и/или
@@ -424,14 +431,18 @@ Similar documents:
 
 ```python
 list_documents(source: str = "", repo: str = "", kind: str = "",
-               path_prefix: str = "", limit: int = 100, offset: int = 0) -> str
+               path_prefix: str = "", space: str = "",
+               updated_from: int = 0, updated_to: int = 0,
+               limit: int = 100, offset: int = 0) -> str
 ```
 
 Полный постраничный список проиндексированных документов (инвентарь) —
 ответ на вопрос «что вообще есть в индексе», а не top-k поиска. Параметры:
 
-- `source`, `repo`, `kind`, `path_prefix` — фильтры (те же ключи, что у
-  поисковой поверхности; пустая строка — фильтр не накладывается);
+- `source`, `repo`, `kind`, `path_prefix`, `space` — фильтры (те же ключи,
+  что у поисковой поверхности; пустая строка — фильтр не накладывается);
+- `updated_from` / `updated_to` — окно времени обновления внешних точек
+  (unix-секунды; `0` — граница не установлена, семантика как у `search`);
 - `limit` — размер страницы (1..1000, default `100`);
 - `offset` — позиция в детерминированно отсортированном
   (`source`, `repo`, `path`) списке (default `0`).

@@ -89,7 +89,7 @@ from rag.indexer.extractors import (
     extract,
 )
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 API_BASE = "https://www.googleapis.com/drive/v3"
@@ -546,6 +546,7 @@ class GDriveSource(Source):
             space=folder_id,
             kind=self.kind,
             meta=self._meta(folder_id, item),
+            updated_ts=to_unix_ts(item.get("modifiedTime")),
         ))
         counts["ok"] += 1
 
@@ -571,6 +572,7 @@ class GDriveSource(Source):
             space=folder_id,
             kind=self.kind,
             meta=self._meta(folder_id, item),
+            updated_ts=to_unix_ts(item.get("modifiedTime")),
         ))
         counts["ok"] += 1
 
@@ -607,6 +609,7 @@ class GDriveSource(Source):
             space=folder_id,
             kind=self.kind,
             meta=meta,
+            updated_ts=to_unix_ts(item.get("modifiedTime")),
         ))
         counts["ok"] += 1
 

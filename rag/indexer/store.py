@@ -238,6 +238,9 @@ def index_payload_fields(name: str | None = None):
         # points when the feature is on; the indexes are additive and idempotent
         ("branch", "keyword"), ("commit_ts", "integer"), ("is_history", "bool"),
         ("token_count", "integer"),
+        # external-source update time (updated_from/updated_to filters) and the
+        # title text index (the title filter, the path_prefix match-text pattern)
+        ("updated_ts", "integer"), ("title", "text"),
         ("text", "text"),
     ):
         qdrant(
@@ -253,14 +256,17 @@ def index_payload_fields(name: str | None = None):
 # break the "additive operations only" contract. Everything here is additive: `code` is
 # not changed, on any sparse-channel trouble it is disabled and indexing proceeds as before.
 LEX_MIRROR_KEYS = ("kind", "source", "repo", "space", "path", "url", "commit", "title", "chunk",
-                   "token_count", "kb", "branch", "commit_ts", "is_history")
+                   "token_count", "kb", "branch", "commit_ts", "is_history", "updated_ts")
 LEX_FILTER_FIELDS = (
     ("kind", "keyword"), ("source", "keyword"), ("repo", "keyword"),
     ("commit", "keyword"), ("space", "keyword"), ("path", "keyword"),
+    ("url", "keyword"),
     ("kb", "keyword"),
     # history indexing (TB-63): the lexical channel mirrors the history labels
     ("branch", "keyword"), ("commit_ts", "integer"), ("is_history", "bool"),
     ("token_count", "integer"),
+    # the external-source update window and the title filter of services/filters.py
+    ("updated_ts", "integer"), ("title", "text"),
 )
 
 # Per-collection lexical state (tenant mode plans one mirror per kb): the

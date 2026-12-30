@@ -35,7 +35,7 @@ import urllib.request
 from typing import Iterator
 
 from .azure_devops import _html_to_text
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://api.qase.io/v1"
@@ -275,6 +275,7 @@ class QaseSource(Source):
                   "status": status, "automation": auto,
                   "suite_id": suite_id,
                   "updated_at": str(case.get("updated_at") or "")},
+            updated_ts=to_unix_ts(case.get("updated_at")),
         )
 
     # --------------------------------------------------------------- sync

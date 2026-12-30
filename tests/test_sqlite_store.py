@@ -287,6 +287,42 @@ def test_filter_max_tokens_range(store):
     assert got == {"g1", "g2"}  # token_count 10 and 20 pass, 30 does not
 
 
+def test_filter_space_title_url_and_updated_window(store):
+    # the external-source keys and the update window: space/url exact, title
+    # a prefix (the match.text contract of path_prefix), updated_ts a range;
+    # a point without the field never matches (the honest absent-field shape)
+    store.create_collection("code", 2)
+    store.upsert_points("code", [
+        _point("d1", [1.0, 0.0], text="api guide", source="youtrack",
+               repo="youtrack.example.com", kind="issue", kb="default",
+               path="TM-1", space="PROJ", title="API guide",
+               url="https://x.example/api", updated_ts=1000),
+        _point("d2", [0.0, 1.0], text="faq", source="youtrack",
+               repo="youtrack.example.com", kind="issue", kb="default",
+               path="TM-2", space="SUPPORT", title="FAQ",
+               url="https://x.example/faq", updated_ts=5000),
+        _point("d3", [0.5, 0.5], text="nodate", source="git",
+               repo="org/repo", kind="code", kb="default", path="src/a.py"),
+    ])
+
+    def ids(**flt_in):
+        flt = build_filter(flt_in, [])
+        got = {h["id"] for h in store.dense_search("code", [1.0, 0.0], flt, 10)["result"]}
+        return got
+
+    assert ids(space="PROJ") == {"d1"}
+    assert ids(space=["PROJ", "SUPPORT"]) == {"d1", "d2"}
+    assert ids(title="API") == {"d1"}  # prefix, like path_prefix
+    assert ids(url="https://x.example/faq") == {"d2"}
+    assert ids(updated_from=2000) == {"d2"}
+    assert ids(updated_to=2000) == {"d1"}
+    assert ids(updated_from=1000, updated_to=2000) == {"d1"}
+    assert ids(space="PROJ", updated_from=2000) == set()
+    # the count path evaluates the same constraints
+    flt = build_filter({"space": "PROJ"}, [])
+    assert store.count("code", flt)["result"]["count"] == 1
+
+
 def test_filter_repo_allowlist_shape(store):
     _filter_store(store)
     # no explicit repo: the allow-list keeps the listed repos + non-git sources

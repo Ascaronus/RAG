@@ -53,7 +53,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -236,6 +236,8 @@ class LokiSource(Source):
             meta={"query_index": qi, "stream_key": stream_key,
                   "lines": len(chunk), "first_ts_ns": first_ts,
                   "last_ts_ns": last_ts},
+            # the last line's nanosecond stamp (the helper scales ns -> s)
+            updated_ts=to_unix_ts(last_ts),
         )
 
     def _index_query(self, qi: int, logql: str) -> tuple[int, int]:

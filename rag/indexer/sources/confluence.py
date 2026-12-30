@@ -22,14 +22,15 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
 PAGE_SIZE = 100            # limit per content request
 MAX_PAGES = 50             # insurance against endless _links.next
 MAX_DOC_CHARS = 40000      # state.json protection: same limit as kiwi/web
-EXPAND = "body.storage,space"
+# version rides the expand so every page carries its update stamp (version.when)
+EXPAND = "body.storage,space,version"
 
 
 class ConfluenceSource(Source):
@@ -138,6 +139,8 @@ class ConfluenceSource(Source):
             space=space,
             kind=self.kind,
             meta={"space": space, "slug": str(page.get("slug") or "")},
+            # the page's version stamp (expand=version; ISO 8601 from the API)
+            updated_ts=to_unix_ts((page.get("version") or {}).get("when")),
         )
 
 

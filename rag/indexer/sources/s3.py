@@ -70,7 +70,7 @@ from rag.indexer.extractors import (
     extract,
 )
 
-from .base import Doc, Source
+from .base import Doc, Source, to_unix_ts
 from .registry import register_source
 
 MAX_DOC_CHARS = 40000          # state.json protection: same limit as local_files
@@ -276,6 +276,7 @@ class S3Source(Source):
             counts["empty"] += 1
             return
         doc_id = f"s3://{bucket}/{key}"
+        meta = self._meta(bucket, key, item)
         self._docs.append(Doc(
             id=doc_id,
             title=key.rsplit("/", 1)[-1],
@@ -283,7 +284,8 @@ class S3Source(Source):
             text=text[:MAX_DOC_CHARS],
             space=bucket,
             kind=self.kind,
-            meta=self._meta(bucket, key, item),
+            meta=meta,
+            updated_ts=to_unix_ts(meta.get("last_modified")),
         ))
         counts["ok"] += 1
 
@@ -319,6 +321,7 @@ class S3Source(Source):
             space=bucket,
             kind=self.kind,
             meta=meta,
+            updated_ts=to_unix_ts(meta.get("last_modified")),
         ))
         counts["ok"] += 1
 

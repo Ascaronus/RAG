@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://api.bitbucket.org"
@@ -388,6 +388,9 @@ class BitbucketSource(Source):
                   "destination": self._branch_name(pr.get("destination")),
                   "updated_on": str(pr.get("updated_on") or ""),
                   "comments": len(comments)},
+            # the PR update stamp (Bitbucket ISO, comma-decimal variant);
+            # the file docs of this source carry no date (the /src API has none)
+            updated_ts=to_unix_ts(pr.get("updated_on")),
         ))
 
     # ------------------------------------------------------------- sync

@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://dev.azure.com"
@@ -315,6 +315,7 @@ class AzureDevOpsSource(Source):
             kind="issue",
             meta={"work_item_type": wtype, "state": state,
                   "assigned_to": assigned, "changed_date": changed},
+            updated_ts=to_unix_ts(changed),
         )
 
     def _pr_doc(self, project: str, repo: dict, pr: dict,
@@ -355,6 +356,9 @@ class AzureDevOpsSource(Source):
             meta={"repo": repo_name, "status": status, "author": author,
                   "source": source, "target": target, "created_at": created,
                   "comments": len(comments)},
+            # the PR API carries creationDate; the list endpoint has no
+            # update stamp, so the creation time is the honest label
+            updated_ts=to_unix_ts(created),
         )
 
     # ------------------------------------------------------------- sync

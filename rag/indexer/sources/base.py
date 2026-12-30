@@ -6,6 +6,8 @@ Chunking, embeddings, upsert and state are on the indexer side (`app.py`),
 so all sources follow one correctness model: embed -> upsert -> delete.
 """
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import os
 from typing import Iterator
 
@@ -33,6 +35,70 @@ class Doc:
     space: str = ""
     kind: str = "issue"
     meta: dict = field(default_factory=dict)
+    # When the source system last updated the entity, in unix seconds; 0 =
+    # unknown. The indexer stamps a positive value into payload.updated_ts and
+    # the API date filters (updated_from/updated_to) work over it. Sources
+    # without a natural date keep 0 and their payload stays unchanged.
+    updated_ts: int = 0
+
+
+def to_unix_ts(value) -> int:
+    """Best-effort conversion of a source-system timestamp to unix seconds.
+
+    Accepts int/float and their string forms in any of the four epoch
+    magnitudes the connectors meet (seconds, milliseconds — YouTrack/Slack,
+    microseconds, nanoseconds — Loki), ISO 8601 strings ("2026-12-30T10:00:00Z",
+    "+03:00" and the colon-less "+0300" of Jira, the comma-decimal of
+    Atlassian, date-only), datetime instances, and the HTTP-date / RFC 1123
+    of WebDAV (Nextcloud). Naive values are read as UTC. Anything
+    unparseable returns 0 — the point then simply carries no ``updated_ts``
+    and the date filters do not match it.
+    """
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, datetime):
+        dt = value
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    if isinstance(value, (int, float)):
+        ts = float(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return 0
+        try:
+            ts = float(s)
+        except ValueError:
+            dt = None
+            for candidate in (s.replace("Z", "+00:00"),
+                              s.replace("Z", "+00:00").replace(",", ".", 1)):
+                try:
+                    dt = datetime.fromisoformat(candidate)
+                    break
+                except ValueError:
+                    continue
+            if dt is None:
+                try:
+                    dt = parsedate_to_datetime(s)  # the HTTP-date of WebDAV
+                except (TypeError, ValueError):
+                    return 0
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+    else:
+        return 0
+    if ts <= 0:
+        return 0
+    # the magnitude says the unit: seconds ~1.7e9 today, so the thresholds
+    # below are orders of magnitude apart and cannot confuse a real date
+    if ts >= 1e17:    # nanoseconds (Loki first/last_ts_ns)
+        ts /= 1e9
+    elif ts >= 1e14:  # microseconds
+        ts /= 1e6
+    elif ts >= 1e12:  # milliseconds (YouTrack, Slack epoch-ms)
+        ts /= 1e3
+    return int(ts)
 
 
 class Source:

@@ -76,7 +76,7 @@ from typing import Iterator
 
 from .azure_devops import _html_to_text
 from ._graph import GRAPH_BASE, GraphAuthError, GraphNotFound, fetch_token, graph_get
-from .base import Doc, Source
+from .base import Doc, Source, to_unix_ts
 from .registry import register_source
 
 MAX_CHANNELS = 500             # insurance cap on the channels listed per team
@@ -306,6 +306,8 @@ class TeamsSource(Source):
                     "first_created": str(first_msg.get("createdDateTime") or ""),
                     "last_created": str(last_msg.get("createdDateTime") or ""),
                 },
+                # the last message's Graph createdDateTime (ISO 8601)
+                updated_ts=to_unix_ts(last_msg.get("createdDateTime")),
             ))
             count += 1
         return count

@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://api.github.com"
@@ -317,6 +317,7 @@ class GitHubSource(Source):
             space=space,
             kind=kind,
             meta=meta,
+            updated_ts=to_unix_ts(item.get("updated_at")),
         ))
 
     # ---------------------------------------------------------- documents

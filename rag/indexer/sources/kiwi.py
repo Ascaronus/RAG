@@ -24,7 +24,7 @@ import urllib.request
 from http.cookiejar import CookieJar
 from typing import Any, Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://tcms.example.com"
@@ -191,6 +191,7 @@ class KiwiSource(Source):
             value = (case.get(key) or "").strip()
             if value:
                 parts.append(f"{label}:\n{value}")
+        dt_modified = case.get("dt_modified") or case.get("last_updated") or ""
         return Doc(
             id=f"TC-{cid}",
             title=summary,
@@ -207,8 +208,9 @@ class KiwiSource(Source):
                 "priority": priority,
                 "category": category,
                 "product": self._name("Product", case.get("product")),
-                "dt_modified": case.get("dt_modified") or case.get("last_updated") or "",
+                "dt_modified": dt_modified,
             },
+            updated_ts=to_unix_ts(dt_modified),
         )
 
     def _run_doc(self, run: dict) -> Doc:
@@ -253,6 +255,7 @@ class KiwiSource(Source):
                 "statuses": statuses,
                 "dt_modified": run.get("dt_modified") or run.get("last_updated") or "",
             },
+            updated_ts=to_unix_ts(run.get("dt_modified") or run.get("last_updated")),
         )
 
 

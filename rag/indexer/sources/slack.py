@@ -40,7 +40,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 API_BASE = "https://slack.com/api"
@@ -369,6 +369,8 @@ class SlackSource(Source):
                     "first_ts": first_ts,
                     "last_ts": last_ts,
                 },
+                # the last message's Slack ts (epoch seconds with a fraction)
+                updated_ts=to_unix_ts(last_ts),
             ))
             count += 1
         return count

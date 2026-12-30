@@ -85,7 +85,7 @@ from rag.indexer.extractors import (
 )
 
 from ._graph import GRAPH_BASE, GraphAuthError, GraphNotFound, fetch_token, graph_get
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -414,6 +414,7 @@ class SharePointSource(Source):
                 "size": item.get("size"),
                 "modified": str(item.get("lastModifiedDateTime") or ""),
             },
+            updated_ts=to_unix_ts(item.get("lastModifiedDateTime")),
         )
 
     # --------------------------------------------------------------- sync

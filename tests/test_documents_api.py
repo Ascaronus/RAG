@@ -1354,6 +1354,49 @@ def test_list_documents_filters_and_invalid_value_400(client, monkeypatch):
     assert "history" in r.json()["detail"]
 
 
+def test_list_documents_space_title_url_and_updated_window(client, monkeypatch):
+    # the new filter keys narrow the inventory through the same matcher:
+    # space/title/url exact-or-prefix shapes and the updated_ts window
+    store = FakeStore([
+        _point("p1", path="docs/API.md", kind="code", title="API guide",
+               url="https://x.example/docs/api", space="DOCS"),
+        _point("p2", path="docs/FAQ.md", kind="code", title="FAQ",
+               url="https://x.example/docs/faq", space="DOCS"),
+        _point("p3", path="TM-1", source="youtrack",
+               repo="youtrack.tamir.rs", kind="issue", title="Login fails",
+               url="https://youtrack.tamir.rs/TM-1", space="TM",
+               updated_ts=1000),
+        _point("p4", path="TM-2", source="youtrack",
+               repo="youtrack.tamir.rs", kind="issue", title="API guide",
+               space="TM", updated_ts=5000),
+        # a date-less document: the window filters drop it, like any
+        # absent-field constraint
+        _point("p5", path="TM-3", source="youtrack",
+               repo="youtrack.tamir.rs", kind="issue", title="No date here"),
+    ], matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+
+    def total(**filters):
+        r = client.post("/documents/list", json={"filters": filters},
+                        headers=HEADERS)
+        assert r.status_code == 200
+        return r.json()["total"]
+
+    assert total() == 5
+    assert total(space="DOCS") == 2
+    assert total(space="TM") == 2
+    assert total(title="API") == 2  # the prefix contract: API guide + API
+    assert total(url="https://x.example/docs/api") == 1
+    assert total(updated_from=2000) == 1  # only TM-2 carries a stamp in range
+    assert total(updated_to=2000) == 1  # only TM-1
+    assert total(source="youtrack", updated_from=2000) == 1
+    # an invalid window bound is a 400 before the scan, like /search
+    r = client.post("/documents/list",
+                    json={"filters": {"updated_from": "x"}}, headers=HEADERS)
+    assert r.status_code == 400
+    assert "updated_from" in r.json()["detail"]
+
+
 def test_list_documents_history_points_need_explicit_scope(client, monkeypatch):
     # the default history scope excludes history points (the /search default)
     store = FakeStore([

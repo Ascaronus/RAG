@@ -4405,3 +4405,91 @@ POST-эндпоинтов, скоупы), `docs/TESTING.md` (покрытие: t
 
 Деплой на стенд — пересборка серверного образа (`rag/` изменён) и
 пересоздание контейнеров api и mcp.
+
+## Релиз: 0.8.4a11 (30 дек 2026)
+
+Версия 0.8.4a11 (бамп выполнен в релизном коммите). Состав относительно
+0.8.4a10 — недостающие ключи фильтров (`space`, `title`, `url`) и окно
+времени обновления сущности для внешних коннекторов (`updated_ts` +
+фильтры `updated_from`/`updated_to`). Изучены источники дат всех
+коннекторов: где исходная система отдаёт дату изменения — она проставляется
+в точку; где даты нет — осознанно пропущено и задокументировано.
+
+Ядро (`rag/`):
+
+- `rag/indexer/sources/base.py`: поле `Doc.updated_ts` (unix-секунды, 0 =
+  нет даты) и хелпер `to_unix_ts(value)` — нормализация unix-секунд/мс/мкс/нс
+  по величине, ISO 8601 (`Z`, `+03:00`, смещение без двоеточия `+0300` у
+  Jira, запятая-разделитель Atlassian, строка только с датой), HTTP-date
+  RFC 1123 (WebDAV), `datetime`, наивные значения — UTC; нераспознанное — 0;
+- `rag/indexer/indexing.py`: при `doc.updated_ts > 0` поле дописывается в
+  payload каждой точки документа; у источников без даты payload остаётся
+  байт-в-байт прежним (паттерн условных полей ветки/commit_ts);
+- `rag/indexer/store.py`, `rag/bluegreen.py`: payload-индексы
+  `("updated_ts", integer)` и `("title", text)` в dense- и lex-зеркале,
+  `("url", keyword)` в `LEX_FILTER_FIELDS`; создание аддитивно и
+  идемпотентно (Qdrant строит индекс и на существующих данных);
+- `rag/api/services/filters.py`: ключи `space` (any-shape), `title`
+  (match-text, контракт как `path_prefix`), `url` (точное any-shape),
+  `updated_from`/`updated_to` (range по `updated_ts`, нецелое — ValueError);
+  `hash`/`chunk` осознанно не добавлены (служебные поля);
+- `rag/api/services/search.py`: валидация `updated_from`/`updated_to` до
+  эмбеддинга — нецелое значение 400 (вместе с `date_from`/`date_to`);
+- `rag/mcp/server.py`: параметры `space`, `updated_from`, `updated_to` у
+  `search` и `list_documents` (0 = граница не установлена); `title`/`url`/
+  `date_from`/`date_to` — только REST (осознанно); SDK не менялся
+  (фильтры — свободный словарь/Record).
+
+Коннекторы (27 мест, импортируют `to_unix_ts`): youtrack (unix-мс), kiwi
+(`dt_modified`/`last_updated`), github (`updated_at`), gitea
+(`updated_at`), azure-devops (`changed_date` у work items, `creationDate` у
+PR), jira (`updated`, `+0300`), linear (`updated_at`), sentry (`lastSeen`),
+qase (`updated_at`), testrail (`updated_on` raw), notion
+(`last_edited_time`), mattermost (`create_at` мс), confluence
+(`version.when`, запрос расширен `expand=version`), s3 (`last_modified`),
+gdrive (`modifiedTime`), sharepoint (`lastModifiedDateTime`), nextcloud
+(`last_modified` RFC 1123), local_files (+obsidian: `st.st_mtime`), slack
+(`last_ts` epoch-сек строкой), telegram/discord (`date`, точность день UTC),
+teams (`createdDateTime` последнего сообщения), rss (`pubDate`/`updated`),
+loki (`last_ts_ns`, наносекунды), servicenow (`sys_updated_on` наивное →
+UTC), bitbucket (только PR `updated_on`), rest-api (`updated_at` из
+маппинга эндпоинта; `fetched_at` — время скачивания, не дата сущности).
+
+Без `updated_ts` (осознанно): git/gitlab (своя ось — `commit_ts`), файлы
+bitbucket (API `/src` без даты), web (`Last-Modified` не читается), logs,
+postgres/mysql, elasticsearch/opensearch, youtrack-att.
+
+Ограничение (задокументировано): существующие точки `updated_ts` не несут —
+оконные фильтры сработают после переиндексации (как kb-бэкфилл; отдельный
+скрипт не нужен). Семантика `space`/`title`/`url` у коннекторов своя
+(канал чата, workflow-состояние, не-веб-url) — отражено в доках.
+
+Тесты:
+
+- `tests/test_updated_ts.py` (новый): матрица форматов `to_unix_ts`,
+  дефолт `Doc.updated_ts`, штамповка payload `index_document` (положительное
+  значение — поле есть, нулевое — payload не меняется);
+- `tests/test_filters.py`: shape новых ключей, порядок клауз `must`,
+  ValueError нецелых границ;
+- `tests/test_e2e_smoke.py`: 400 на нецелые `updated_from`/`updated_to`,
+  reachability новых ключей до хранилища;
+- `tests/test_documents_api.py`: фильтрация `/documents/list` по
+  `space`/`title`/`url`/окну (FakeStore + `_matches_full`), 400;
+- `tests/test_mcp_tools.py`: схемы параметров `search`/`list_documents`,
+  прокидывание `space`/окна в `filters`;
+- `tests/test_sqlite_store.py`: range `updated_ts`, space/title/url на
+  sqlite-бэкенде (absent-field не проходит);
+- `tests/test_bluegreen.py`: контракт списка `PAYLOAD_FIELDS` (две новые
+  позиции).
+
+Документация: `docs/AGENTS.md` (таблица инструментов, раздел 4 — новые
+ключи и семантика), `docs/API.md` (таблица фильтров `/search`, валидация,
+`/documents/list`), `docs/SEARCH.md` (раздел «Окно обновления внешних
+источников»), `docs/MCP.md` (сигнатуры и параметры), `docs/CONNECTORS.md`
+(датакласс `Doc`, payload-таблица, раздел «Время обновления внешних
+источников»), `docs/SOURCES.md` (таблица «Время обновления по
+коннекторам» — поле, формат, оговорки; список без даты).
+
+Деплой на стенд — пересборка серверного образа (`rag/` изменён) и
+пересоздание контейнеров api и mcp.
+

@@ -452,7 +452,33 @@ def test_search_invalid_date_bounds_are_400(client, store):
                     headers=HEADERS)
     assert r.status_code == 400
     assert "date_to" in r.json()["detail"]
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"updated_from": "x"}},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    assert "updated_from" in r.json()["detail"]
+    r = client.post("/search",
+                    json={"query": "q", "filters": {"updated_to": "x"}},
+                    headers=HEADERS)
+    assert r.status_code == 400
+    assert "updated_to" in r.json()["detail"]
     assert store.calls == []
+
+
+def test_search_new_filter_keys_reach_store(client, store):
+    # space/title/url and the external update window ride the same build_filter
+    r = client.post("/search", json={"query": "q", "filters": {
+        "space": "PROJ", "title": "reset", "url": "https://x.example/y",
+        "updated_from": 10, "updated_to": 20}}, headers=HEADERS)
+    assert r.status_code == 200
+    _coll, _vec, flt, _limit = _call(store, "dense_search")
+    assert flt["must"] == [
+        {"key": "space", "match": {"any": ["PROJ"]}},
+        {"key": "title", "match": {"text": "reset"}},
+        {"key": "url", "match": {"any": ["https://x.example/y"]}},
+        HIST_OFF,
+        {"key": "updated_ts", "range": {"gte": 10, "lte": 20}},
+    ]
 
 
 def test_search_hit_carries_branch_and_is_history(client, store):

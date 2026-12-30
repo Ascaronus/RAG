@@ -30,7 +30,7 @@
 | Инструмент | Параметры | Что делает |
 |---|---|---|
 | `search_code` | `query`, `repo=""`, `source=""`, `kb=""`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""` | поиск по индексу, `limit` ограничена 1..20 |
-| `search` | `query`, `source=""`, `kind=""`, `repo=""`, `kb=""`, `path_prefix=""`, `history=""`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""`, `providers=""` | универсальный поиск: полный набор фильтров API; `providers` — имена провайдеров поиска через запятую (встроенный `local` и/или внешние RAG-движки; см. [RETRIEVAL.md](RETRIEVAL.md)) |
+| `search` | `query`, `source=""`, `kind=""`, `repo=""`, `kb=""`, `path_prefix=""`, `space=""`, `history=""`, `updated_from=0`, `updated_to=0`, `limit=3`, `max_tokens=2048`, `hybrid=false`, `model=""`, `models=""`, `providers=""` | универсальный поиск: полный набор фильтров API; `providers` — имена провайдеров поиска через запятую (встроенный `local` и/или внешние RAG-движки; см. [RETRIEVAL.md](RETRIEVAL.md)) |
 | `search_issues` | `query`, `source=""`, `limit=3`, `max_tokens=2048`, `hybrid=false` | карточки задач и дефектов (пресет `kind="issue"`) |
 | `search_test_cases` | те же, что у `search_issues` | карточки тест-кейсов (пресет `kind="testcase"`) |
 | `search_documents` | те же, что у `search_issues` | документы и страницы (пресет `kind=["document","page"]`) |
@@ -42,7 +42,7 @@
 | `get_source_status` | `source=""` | свежесть по источникам (фильтр подстрокой по ключу) |
 | `get_document` | `source`, `path`, `repo=""` | полный документ целиком: все чанки, склеенные в порядке чанков |
 | `get_related` | `source`, `path`, `repo=""`, `limit=8` | связанные документы: соседи по графу связей (git) + похожие через поисковый конвейер |
-| `list_documents` | `source=""`, `repo=""`, `kind=""`, `path_prefix=""`, `limit=100`, `offset=0` | полный постраничный список проиндексированных документов (инвентарь): фильтры как у поиска, заголовок с `total` и «More documents: offset=N» |
+| `list_documents` | `source=""`, `repo=""`, `kind=""`, `path_prefix=""`, `space=""`, `updated_from=0`, `updated_to=0`, `limit=100`, `offset=0` | полный постраничный список проиндексированных документов (инвентарь): фильтры как у поиска, заголовок с `total` и «More documents: offset=N» |
 | `save_lesson` | `title`, `context`, `solution`, `result=""`, `mistakes=""`, `tags=""`, `source=""`, `evidence=""`, `author=""`, `kb=""`, `repo=""`, `confidence=None`, `ttl_seconds=0`, `event_id=""` | сохранить урок в память агентов (черновик; идемпотентность по `event_id`); пишет только при `RAG_LESSONS_ENABLED` на API |
 | `search_lessons` | `query`, `top_k=3`, `max_tokens=2048`, `hybrid=True`, `status=""`, `tags=""`, `kb=""`, `repo=""`, `min_confidence=None` | поиск подтверждённых уроков: dense + BM25, RRF, токен-бюджет; `status`/`tags` — строки через запятую |
 | `update_lesson` | `id`, `title=None`, `context=None`, `solution=None`, `result=None`, `mistakes=None`, `tags=None`, `source=None`, `evidence=None`, `author=None`, `confidence=None`, `ttl_seconds=None` | новая ревизия черновика/устаревшего урока (подтверждённые неизменяемы — API вернёт 409); прокидываются только заданные поля |
@@ -81,10 +81,11 @@ Python-вызовы не фильтруются. Подробности — в [
    поднимать `limit`. Пустой ответ приходит текстом `Nothing found. Sources scanned:
    dense=…, lexical=…` (с числом хитов обоих каналов).
 
-Через MCP доступны фильтры `repo`, `source` и `kb`, а через `search` также
-`kind`, `path_prefix` и `history` — сервер сам складывает их во вложенный
-объект `filters`. Остальные (`commit`, `branch`, диапазоны дат) — только
-через HTTP API (см. п. 4).
+Через MCP доступны фильтры `repo`, `source`, `kb` и `space`, а через `search`
+и `list_documents` также `kind`, `path_prefix`, `history` и окно обновления
+`updated_from`/`updated_to` — сервер сам складывает их во вложенный объект
+`filters`. Остальные (`title`, `url`, `commit`, `branch`, диапазоны дат
+коммита `date_from`/`date_to`) — только через HTTP API (см. п. 4).
 
 ## 3. Что индексировано
 
@@ -143,17 +144,42 @@ Python-вызовы не фильтруются. Подробности — в [
 ## 4. Фильтры и главная ловушка
 
 HTTP `POST /search` принимает `filters`: `repo`, `source`, `path_prefix`,
-`kind`, `kb`, `max_tokens` (`repo`/`source`/`kind`/`kb`/`path_prefix` — строка
-или список строк, `max_tokens` — целое число), а также history-фильтры
-(см. ниже «История коммитов и веток»): `history` (`"current"` — по умолчанию,
+`kind`, `kb`, `space`, `title`, `url`, `max_tokens` (`repo`/`source`/`kind`/
+`kb`/`path_prefix`/`space`/`title`/`url` — строка или список строк (у `title`
+и `url` — строка), `max_tokens` — целое число), history-фильтры (см. ниже
+«История коммитов и веток»): `history` (`"current"` — по умолчанию,
 только актуальное состояние; `"history"` — только точки истории; `"all"` — и
 те, и другие), `commit` и `branch` (строка или список строк, точное совпадение),
 `date_from`/`date_to` (диапазон дат коммита в unix-секундах; нецелое значение —
-400):
+400), и окно обновления внешних источников `updated_from`/`updated_to`
+(диапазон даты обновления сущности в исходной системе, unix-секунды по полю
+`updated_ts`; нецелое значение — 400):
 
 ```json
 {"query": "password reset", "top_k": 5, "filters": {"source": "youtrack"}}
 ```
+
+Ключи `space`, `title`, `url` и окно `updated_from`/`updated_to` работают и
+на `/documents/list` (тот же `build_filter`); в MCP из них есть `space` и
+окно обновления у `search`/`list_documents`. Семантика полей:
+
+- `space` — проект/категория исходной системы (поле `payload.space` внешних
+  коннекторов: проект YouTrack/Jira, workspace Bitbucket, канал чатов у
+  slack/telegram/discord/teams). У git-точек поля нет — фильтр их отсекает
+  (честное поведение отсутствующего поля, как у history-фильтров).
+- `title` — `match(text)` по payload-полю `title` (контракт как у
+  `path_prefix`: токены/подстрока на Qdrant, префикс на sqlite-бэкенде).
+- `url` — точное совпадение по payload-полю `url` (keyword-индекс; any-shape
+  как `source`). У части коннекторов `url` не является веб-ссылкой (пуст у
+  loki/elastic, путь/abspath у local, `s3://` у s3) — фильтруйте ровно тем,
+  что лежит в поле.
+- `updated_from`/`updated_to` — range по `payload.updated_ts` (unix-секунды):
+  время обновления сущности в исходной системе, которое коннектор проставил
+  при индексации. Поле несут только внешние точки с датой в источнике
+  (список по коннекторам — [CONNECTORS.md](CONNECTORS.md)); точки без даты
+  (git, логи, БД-схемы, существующие до релиза точки до переиндексации)
+  никогда не проходят оконный фильтр. `date_from`/`date_to` при этом
+  остаются окном дат коммита git-истории (`commit_ts`) — это разные оси.
 
 Вторая ловушка — для самописных клиентов: фильтры работают **только внутри**
 `filters`. `"repo"` верхнего уровня pydantic молча отбрасывает, без ошибки:
