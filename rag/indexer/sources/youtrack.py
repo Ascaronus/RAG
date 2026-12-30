@@ -2,10 +2,12 @@
 
 env: YOUTRACK_URL (default https://youtrack.example.com), YOUTRACK_TOKEN —
 a permanent token, ONLY from the environment; without a token the source is not created.
-YOUTRACK_PROJECT (the project's shortName, e.g. `PROJ`) and YOUTRACK_QUERY (default
-"project:<project>") — what exactly to restrict the selection by; a source without a
-scope (neither project nor query) is not created either — the placeholder query is
-never sent, it fails with HTTP 400 invalid_query on every cycle.
+The scope: YOUTRACK_PROJECTS (comma-separated shortNames — several projects of one
+instance are indexed as one source, e.g. `RAG,TB`), YOUTRACK_PROJECT (a single
+shortName, e.g. `PROJ`) or YOUTRACK_QUERY (a raw search query that replaces the
+project selection). A source without a scope (no projects, no query) is not created
+either — the placeholder query is never sent, it fails with HTTP 400 invalid_query
+on every cycle.
 Authentication — the `Authorization: Bearer <token>` header
 (on this build X-YouTrack-Access-Token does not work).
 
@@ -44,6 +46,38 @@ FIELDS = (
 
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"[ \t\u00a0]+")
+
+# A YouTrack shortName: letters, digits, '-' and '_' (no spaces or punctuation —
+# the name goes straight into a `project:<name>` query string).
+_SCOPE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+
+
+def parse_youtrack_scope(env: dict) -> tuple[list[str], str]:
+    """The youtrack scope from env: (projects, raw_query).
+
+    Precedence: YOUTRACK_QUERY (a raw search query, replaces the project
+    selection) > YOUTRACK_PROJECTS (comma-separated shortNames — several
+    projects of one instance indexed as one source) > YOUTRACK_PROJECT (a
+    single shortName, kept for compatibility). Entries that are not valid
+    shortNames are dropped with a warning; the caller gates on an empty
+    result (no scope — no source, a placeholder query is never sent).
+    Shared with the youtrack-att connector: the same scope selects both.
+    """
+    query = (env.get("YOUTRACK_QUERY") or "").strip()
+    raw = ((env.get("YOUTRACK_PROJECTS") or "").strip()
+           or (env.get("YOUTRACK_PROJECT") or "").strip())
+    projects: list[str] = []
+    for part in raw.split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if not _SCOPE_NAME_RE.fullmatch(name):
+            print(f"[youtrack] dropping invalid project name {name!r} "
+                  f"(letters, digits, '-' and '_' only)", flush=True)
+            continue
+        if name not in projects:
+            projects.append(name)
+    return projects, query
 
 
 def _iso(ts) -> str:
@@ -98,17 +132,28 @@ def _values(field_val) -> list[str]:
 class YouTrackSource(Source):
     name = "youtrack"
     kind = "issue"
+    # A tracker selection that comes back empty means a scope/token/API
+    # anomaly, not "the project emptied": keep the indexed coverage (RAG-72).
+    empty_cycle_protected = True
 
-    def __init__(self, base_url: str, token: str, project: str, query: str = ""):
+    def __init__(self, base_url: str, token: str, projects, query: str = ""):
         self.base = base_url.rstrip("/")
         self.host = urllib.parse.urlparse(self.base).netloc
         self.slug = self.host
-        self.project = project
+        # Several projects of one instance are indexed as one source; a single
+        # shortName is accepted too (compatibility). `project` stays as the
+        # first shortName for the payload fallbacks.
+        if isinstance(projects, str):
+            projects = [projects]
+        self.projects = [str(p).strip() for p in (projects or []) if str(p).strip()]
+        self.project = self.projects[0] if self.projects else ""
         self.token = token  # memory only; never enters logs/exceptions
-        # By default — the whole project. This YouTrack build does not accept
-        # sorting in the query ("sort by ..." gives an empty selection without an error), so we
-        # take the server's default order; incrementality — by sha256 on the indexer.
-        self.query = (query or f"project:{self.project}").strip()
+        # The raw query (YOUTRACK_QUERY) replaces the per-project selection;
+        # without it every project is fetched as `project:<shortName>`. This
+        # YouTrack build does not accept sorting in the query ("sort by ..."
+        # gives an empty selection without an error), so we take the server's
+        # default order; incrementality — by sha256 on the indexer.
+        self.query = (query or "").strip()
         self._issues: list[dict] = []
 
     # ------------------------------------------------------------- HTTP
@@ -139,11 +184,10 @@ class YouTrackSource(Source):
 
     # ------------------------------------------------------------- sync
 
-    def sync(self) -> None:
-        """The project's issue list, sorted by update (older ones are further back)."""
+    def _fetch_all(self, query: str) -> list[dict]:
+        """One selection, paginated with $skip/$top, with the identical-page stop."""
         issues: list[dict] = []
         skip = 0
-        query = self.query
         prev_ids: set[str] | None = None
         while skip < MAX_ISSUES:
             # This build does not paginate by start/max — it ignores them and returns the
@@ -171,8 +215,36 @@ class YouTrackSource(Source):
             if len(page) < PAGE_SIZE:
                 break
             skip += PAGE_SIZE
+        return issues
+
+    def sync(self) -> None:
+        """Fetch the selection: the raw query once, or every project in turn.
+
+        The issues are merged and deduplicated by id. The log line carries the
+        per-project breakdown: a narrowed or empty scope must be visible at a
+        glance in the cycle log, not only missing from the index (RAG-72).
+        """
+        if self.query:
+            issues = self._fetch_all(self.query)
+            detail = f"query: {self.query}"
+        else:
+            issues = []
+            seen_ids: set[str] = set()
+            parts: list[str] = []
+            for project in self.projects:
+                fetched = self._fetch_all(f"project:{project}")
+                fresh = 0
+                for issue in fetched:
+                    iid = str(issue.get("id"))
+                    if iid not in seen_ids:
+                        seen_ids.add(iid)
+                        issues.append(issue)
+                        fresh += 1
+                parts.append(f"{project}={fresh}")
+            detail = ("projects: " + ", ".join(parts)) if parts else "no scope"
         self._issues = issues
-        print(f"[youtrack:{self.slug}] issues fetched: {len(self._issues)}", flush=True)
+        print(f"[youtrack:{self.slug}] issues fetched: {len(self._issues)} ({detail})",
+              flush=True)
 
     # ---------------------------------------------------------- documents
 
@@ -259,12 +331,11 @@ def create(env: dict) -> YouTrackSource | None:
     token = (env.get("YOUTRACK_TOKEN") or "").strip()
     if not token:
         return None
-    project = (env.get("YOUTRACK_PROJECT") or "").strip()
-    query = (env.get("YOUTRACK_QUERY") or "").strip()
-    if not project and not query:
+    projects, query = parse_youtrack_scope(env)
+    if not projects and not query:
         # without a scope the factory used to fall back to a placeholder project
         # and send the literal `project:SHORTNAME` query: HTTP 400 invalid_query
         # on every cycle; an unscoped source is simply not created instead
         return None
     url = (env.get("YOUTRACK_URL") or "").strip() or DEFAULT_URL
-    return YouTrackSource(url, token, project, query)
+    return YouTrackSource(url, token, projects, query)

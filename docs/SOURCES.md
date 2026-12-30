@@ -183,9 +183,22 @@ pull requests с тредами комментариев (системные к�
 Условия (`youtrack.py`, `create()`):
 
 - `YOUTRACK_TOKEN` — permanent token (заголовок `Authorization: Bearer`);
-- scope: `YOUTRACK_PROJECT` (shortName проекта) **или** `YOUTRACK_QUERY` —
-  хотя бы одно; без scope источник не создаётся. При заданном `YOUTRACK_PROJECT`
-  и пустом `YOUTRACK_QUERY` запрос по умолчанию — `project:<shortName>`.
+- scope: `YOUTRACK_PROJECTS` (shortName проектов через запятую — несколько
+  проектов одного инстанса индексируются как один источник, например `RAG,TB`),
+  `YOUTRACK_PROJECT` (один shortName) **или** `YOUTRACK_QUERY` — хотя бы одно;
+  без scope источник не создаётся. Значения, не являющиеся shortName
+  (буквы, цифры, `-`, `_`), отбрасываются с предупреждением в лог.
+
+При заданных проектах и пустом `YOUTRACK_QUERY` коннектор последовательно
+выбирает каждый проект (`project:<shortName>`), объединяет задачи с дедупликацией
+по id и печатает разбивку по проектам в логе цикла (`issues fetched: N
+(projects: RAG=…, TB=…)`) — сузившийся или опустевший scope виден сразу.
+`YOUTRACK_QUERY` (сырой запрос) полностью заменяет выборку по проектам.
+
+Защита от тихой потери покрытия: завершённый цикл с пустой выборкой при
+непустом состоянии не удаляет точки и записи состояния — результат помечается
+`partial`, в лог и журнал идёт явное событие (для трекера пустая выборка
+означает аномалию scope/токена/API, а не «проекты опустели»).
 
 Опционально: `YOUTRACK_URL` — дефолт в коде — `https://youtrack.example.com`
 (плейсхолдер в `.env.example`).
@@ -195,8 +208,9 @@ pull requests с тредами комментариев (системные к�
 Условия (`youtrack_att.py`, `create()`):
 
 - `RAG_YT_ATTACHMENTS` — включатель: `1`, `on`, `true` или `yes`;
-- `YOUTRACK_TOKEN` и scope (`YOUTRACK_PROJECT` или `YOUTRACK_QUERY`) —
-  те же, что у основного коннектора YouTrack (тот же API, тот же проект).
+- `YOUTRACK_TOKEN` и scope (`YOUTRACK_PROJECTS`, `YOUTRACK_PROJECT` или
+  `YOUTRACK_QUERY`) — те же, что у основного коннектора YouTrack (тот же API,
+  тот же набор проектов).
 
 ### Jira
 

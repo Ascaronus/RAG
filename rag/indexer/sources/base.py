@@ -107,6 +107,12 @@ class Source:
     name: str = ""   # "youtrack" | "kiwi" — the state.json key and payload.source
     kind: str = ""   # default kind for documents of this source
     slug: str = ""   # short source identifier for payload.repo and the state key
+    # A completed walk that saw zero documents while the state still holds
+    # documents normally means "the source emptied" — the records are cleaned
+    # (see sync_source_index). Trackers set this True: for them an empty
+    # selection means a scope/token/API anomaly, so the cycle keeps every
+    # point, is marked partial and logs loudly instead of wiping coverage.
+    empty_cycle_protected: bool = False
 
     def sync(self) -> None:
         """Load the source's data. Called by the indexer ONCE per cycle."""

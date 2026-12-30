@@ -600,6 +600,24 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
         _journal_error("documents", e, source=key)
         print(f"[{key}] documents() interrupted: {e} — no prune or sweep in this cycle", flush=True)
 
+    # empty-cycle guard (RAG-72): for protected sources (trackers) a COMPLETED
+    # walk that saw zero documents while the state still holds records means a
+    # scope/token/API anomaly — not "the source emptied". Pruning there would
+    # silently wipe the indexed coverage (the stage's RAG-* regression) and is
+    # not easily reversible: keep every point and every state record, mark the
+    # result partial and log loudly. Unprotected sources keep the "emptied ->
+    # cleaned" contract (see test_last_copy_vanished_leaves_clean_state).
+    if (complete and not seen and prev_files
+            and getattr(src, "empty_cycle_protected", False)):
+        reason = (f"completed walk returned 0 documents while the state holds "
+                  f"{len(prev_files)} record(s) — scope/token/API anomaly "
+                  f"suspected; prune and sweep skipped, coverage kept")
+        print(f"[{key}] WARNING: {reason}", flush=True)
+        _journal_error("empty_cycle_guard", reason, source=key)
+        mark_result(state, key, "partial", reason)
+        save_state(state)
+        return
+
     if complete:
         # vanished documents (closed/deleted in the source) — we clean them after the main wave
         for p in [p for p in prev_files if p not in seen]:
