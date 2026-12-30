@@ -36,8 +36,9 @@
         // RAG_MCP_URL (the client default is http://127.0.0.1:8081/mcp).
         "mcpUrl": "http://127.0.0.1:8081/mcp",
 
-        // Lesson scope filters (knowledge base / repository). Omitted ->
-        // env RAG_LESSONS_KB / RAG_LESSONS_REPO.
+        // Lesson scope filters (knowledge base / repository) AND the
+        // default save-scope proposal in the reminder / owner question
+        // (RAG-73). Omitted -> env RAG_LESSONS_KB / RAG_LESSONS_REPO.
         "kb": "infra",
         "repo": "Ascaronus/RAG",
 

@@ -63,6 +63,20 @@ def _load_collector():
 collector_mod = _load_collector()
 
 
+def _load_bridge():
+    """The CLI-agnostic bridge, loaded by path (standalone SDK module)."""
+    path = (Path(__file__).resolve().parents[1] / "sdk" / "python"
+            / "rag_lessons_bridge.py")
+    spec = importlib.util.spec_from_file_location(
+        "rag_lessons_bridge_under_test_e2e", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+bridge_mod = _load_bridge()
+
+
 # ---------------- fakes and the in-process app harness -----------------------------
 
 class FakeStore:
@@ -553,3 +567,70 @@ def test_recall_and_feedback_end_to_end(app_env):
     # the lesson record is unchanged by the feedback
     rec = lessons.load_store(str(app_env.lessons_file))[body["id"]]
     assert rec["status"] == "confirmed"
+
+
+# =============================================================================
+# 8. the repeating reminder: the read-only status reconciliation (RAG-73)
+# =============================================================================
+
+def test_reconcile_reports_draft_then_resolved(app_env, monkeypatch, capsys):
+    """The reminder stops only on server evidence (RAG-73 criterion 1).
+
+    A pending draft is "draft" while it stays a draft; once the owner
+    confirms it, the very same check reports "resolved" -- the repeating
+    reminder can drop the entry without any local marker.
+    """
+    client = _client(app_env)
+    live = LiveClient(client, HEADERS)
+    saved = _save(client, title="Use reconcile to stop the reminder",
+                  context="Goal: verify the reconcile states",
+                  solution="the draft check reads the server status")
+    rid = saved["id"]
+    monkeypatch.setattr(bridge_mod, "build_client", lambda args: live)
+    payload = json.dumps([{"id": rid,
+                           "title": "Use reconcile to stop the reminder"}])
+
+    assert bridge_mod.main(["--reconcile", payload]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["ok"] is True
+    assert status["results"] == [{"id": rid, "state": "draft"}]
+
+    _confirm(client, rid)
+    capsys.readouterr()  # drain the previous status line
+    assert bridge_mod.main(["--reconcile", payload]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["results"] == [{"id": rid, "state": "resolved"}]
+
+    # the check never writes: the record is confirmed exactly once and the
+    # queue file was never created (reconcile collects no events)
+    store = lessons.load_store(str(app_env.lessons_file))
+    assert store[rid]["status"] == "confirmed"
+    assert not (app_env.tmp_path / "queue.json").exists()
+
+
+def test_reconcile_via_the_collector_delivered_draft(app_env, monkeypatch,
+                                                     capsys):
+    """The full loop: collector -> save_lesson -> bridge --reconcile.
+
+    The draft the collector delivered is found by its delivered title, so
+    the plugin's pending entry (id + title from the bridge status) is
+    reconcilable end to end through the real API.
+    """
+    client = _client(app_env)
+    live = LiveClient(client, HEADERS)
+    col = _collector(app_env, live)
+    col.record(_ev("task_end", "t-9", "e-1", outcome="success",
+                   title="Reconcile the delivered draft",
+                   goal="verify the delivered title is searchable"))
+    stats = col.stats()
+    assert stats["delivered"] == 1
+    store = lessons.load_store(str(app_env.lessons_file))
+    rec = next(iter(store.values()))
+    rid = rec["id"]
+    assert rec["status"] == "draft"
+
+    monkeypatch.setattr(bridge_mod, "build_client", lambda args: live)
+    payload = json.dumps([{"id": rid, "title": rec["title"]}])
+    assert bridge_mod.main(["--reconcile", payload]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["results"] == [{"id": rid, "state": "draft"}]
