@@ -43,6 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Checkout the independently maintained product website
         uses: actions/checkout@v6
@@ -50,6 +51,7 @@ jobs:
           repository: Ascaronus/RAG-Website
           ref: main
           path: website-source
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
