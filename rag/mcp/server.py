@@ -9,9 +9,8 @@ Transport:
 Tools: 14 read-only retrieval/status/document tools plus the 6 agent-memory
 lesson tools (save_lesson/search_lessons/update_lesson/invalidate_lesson/
 confirm_lesson/report_lesson_feedback, ADR-0004; RAG_MCP_TOOLS selects a
-subset), two resources
-(rag://status, rag://sources) and two prompts (investigate_issue,
-explore_repo). No generation: only fragments.
+subset), two resources (rag://status, rag://sources) and two prompts
+(investigate_issue, explore_repo). No generation: only fragments.
 
 Client identity (TB-59 phase 2): the client presents its own RAG API key
 (Authorization: Bearer <key> or X-API-Key on streamable-http requests,
