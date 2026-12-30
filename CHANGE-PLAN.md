@@ -4332,3 +4332,76 @@ lock'а), `docs/TESTING.md` (покрытие).
 
 Деплой на стенд — пересборка серверного образа (`rag/` изменён: H1/L1) и
 пересоздание контейнеров.
+
+## Релиз: 0.8.4a10 (30 дек 2026)
+
+Версия 0.8.4a10 (бамп выполнен в релизном коммите). Состав относительно
+0.8.4a8 — RAG-71: эндпоинт полного списка документов индекса (REST + MCP).
+Вопрос инвентаря «какие документы вообще есть в индексе» раньше отвечался
+только в обход API (прямой скролл хранилища); теперь у него единая точка
+входа с теми же фильтрами и скоупами, что у `/search`.
+
+Серверная часть (`rag/`):
+
+- `POST /documents/list` (`rag/api/services/documents.py`): полный
+  постраничный список проиндексированных документов. Скан обходит все
+  чанки dense-коллекций, доступных ключу (тот же fan-out, что у
+  `/documents`), с выборкой только полей-идентичностей payload (текст
+  чанков не читается), дедуплицирует чанки по id точки и агрегирует одну
+  запись на идентичность `(source, repo, path)` (`chunks`, `tokens`);
+  детерминированная сортировка `(source, repo, path)` и целое окно
+  `offset`/`limit`; ответ — страница `documents`, `total` всего
+  инвентаря, `next_offset`, `scanned_points`. Фильтры — общий
+  `build_filter` как у `/search` (`source`, `repo`, `kind`,
+  `path_prefix`, `kb`, `history`, ...) с allow-list `RAG_REPOS` и
+  скоупами ключа: явное вне-скоуповое значение — 403 до чтения хранилища,
+  некорректное — 400; история по умолчанию исключена (`history: all`
+  включает); пустой корпус — 200 с пустым списком, не ошибка;
+- эндпоинт включён в `_QUOTA_PATHS` (`rag/api/main.py`): rate limit и
+  дневная токен-квота, как у `/search`;
+- `DOCUMENT_LIST_LIMIT_MAX = 1000` (`rag/api/settings.py`) — кап размера
+  страницы (дефолт 100); без env-переменной, по образцу
+  `DOCUMENT_RELATED_LIMIT_MAX`;
+- MCP-инструмент `list_documents` (`rag/mcp/server.py`,
+  `rag/mcp/toolnames.py`): тонкий прокси к эндпоинту с рендером
+  (заголовок «N of M documents (offset K):», строка на документ,
+  «More documents: offset=N» для продолжения); ошибка REST возвращается
+  текстом в результат, не исключением. Число инструментов 19 → 20
+  (14 read-only + 6 памяти);
+- `scripts/verify-integrations.py`: `list_documents` в каноническом
+  наборе `_EXPECTED_TOOLS` (drift-guard зелёный).
+
+Тесты:
+
+- `tests/test_documents_api.py`: полный eval'атор фильтров build_filter
+  в фейках (`_matches_full`: must/should/must_not/key, value/any/text/
+  range) и параметр matcher у FakeStore/TenantFakeStore; +12 тестов
+  `/documents/list`: агрегация (чанки/токены на идентичность, без текста
+  чанков), пагинация полным обходом списка, фильтры (`source`/`kind`/
+  `path_prefix`, некорректный `history` — 400), history-скоуп (дефолт
+  исключает, `all` объединяет), скоуп ключа (принудительная kb-клауза,
+  явный вне-скоуповый фильтр — 403 до scroll), пустой корпус, 401, 502
+  (ошибка Qdrant и битая страница), зажимы `limit`/`offset`, tenant
+  fan-out со слиянием идентичностей и дедупом id;
+- `tests/test_mcp_tools.py`: +7 тестов `list_documents` — payload
+  (фильтры только непустые), зажимы лимита (1..1000), рендер
+  (заголовок, строки, продолжение), пустой результат, ошибка API — текст,
+  вызов через протокол MCP, эквивалентность REST (пустой список — честная
+  строка, 403 — ошибка текстом); `ALL_TOOL_NAMES`/`TOOL_TITLES` — 20;
+- `tests/test_lessons_collector.py`: тело Python SDK `list_documents`
+  (пустое тело — дефолты сервера; едут только переданные поля).
+
+SDK: `list_documents` в `sdk/python/rag_client.py` и `listDocuments`
+(интерфейсы `DocumentEntry`/`DocumentListResponse`/`ListDocumentsOptions`)
+в `sdk/typescript/rag-client.ts`; README обоих SDK.
+
+Документация: `docs/API.md` (каталог эндпоинтов, секция скоупов, раздел
+`POST /documents/list`), `docs/MCP.md` (инструмент, раздел инструментов
+документов, счётчики 20), `docs/AGENTS.md` (таблица инструментов, список
+POST-эндпоинтов, скоупы), `docs/TESTING.md` (покрытие: test_documents_api,
+20 tools), `docs/CONFIGURATION.md` (имена `RAG_MCP_TOOLS`),
+`docs/integrations.md`, `docs/FAQ.md`, `docs/DEVELOPMENT.md`,
+`README.md`/`README.ru.md` (счётчик инструментов и описание поверхности).
+
+Деплой на стенд — пересборка серверного образа (`rag/` изменён) и
+пересоздание контейнеров api и mcp.
