@@ -132,6 +132,68 @@ def test_date_bounds_must_be_integer_timestamps():
         build_filter({"date_to": "not-a-number"}, [])
 
 
+# --- space / title / url and the external update window -----------------------------------
+
+def test_space_filter_any_shape():
+    flt = build_filter({"space": "PROJ"}, [])
+    assert flt["must"] == [{"key": "space", "match": {"any": ["PROJ"]}}, HIST_OFF]
+    flt = build_filter({"space": ["A", "B"]}, [])
+    assert flt["must"][0] == {"key": "space", "match": {"any": ["A", "B"]}}
+
+
+def test_title_filter_uses_the_match_text_contract():
+    # the same match(text) shape as path_prefix: token/substring on Qdrant,
+    # prefix on the sqlite backend (the documented duality)
+    flt = build_filter({"title": "password reset"}, [])
+    assert flt["must"] == [{"key": "title", "match": {"text": "password reset"}},
+                           HIST_OFF]
+
+
+def test_url_filter_any_shape():
+    flt = build_filter({"url": "https://x.example/y"}, [])
+    assert flt["must"] == [
+        {"key": "url", "match": {"any": ["https://x.example/y"]}}, HIST_OFF]
+    flt = build_filter({"url": ["https://a", "https://b"]}, [])
+    assert flt["must"][0] == {"key": "url", "match": {"any": ["https://a", "https://b"]}}
+
+
+def test_updated_window_filters():
+    # the history clause precedes the date windows, like the commit_ts range
+    flt = build_filter({"updated_from": 100, "updated_to": 200}, [])
+    assert flt["must"] == [HIST_OFF,
+                           {"key": "updated_ts", "range": {"gte": 100, "lte": 200}}]
+    flt = build_filter({"updated_from": 100}, [])
+    assert flt["must"] == [HIST_OFF, {"key": "updated_ts", "range": {"gte": 100}}]
+    flt = build_filter({"updated_to": 200}, [])
+    assert flt["must"] == [HIST_OFF, {"key": "updated_ts", "range": {"lte": 200}}]
+
+
+def test_updated_bounds_must_be_integer_timestamps():
+    with pytest.raises(ValueError):
+        build_filter({"updated_from": "x"}, [])
+    with pytest.raises(ValueError):
+        build_filter({"updated_to": "not-a-number"}, [])
+
+
+def test_new_keys_keep_the_clause_order():
+    # the must order of build_filter: repo, path_prefix, source, kind, kb,
+    # space, title, url, history, commit, branch, commit window, updated
+    # window, max_tokens -- the new keys ride between kb and the history clause
+    flt = build_filter({"source": "kiwi", "kb": "team-a", "space": "S",
+                        "title": "T", "url": "U", "history": "all",
+                        "date_from": 1, "updated_from": 5, "max_tokens": 9}, [])
+    assert flt["must"] == [
+        {"key": "source", "match": {"any": ["kiwi"]}},
+        {"key": "kb", "match": {"any": ["team-a"]}},
+        {"key": "space", "match": {"any": ["S"]}},
+        {"key": "title", "match": {"text": "T"}},
+        {"key": "url", "match": {"any": ["U"]}},
+        {"key": "commit_ts", "range": {"gte": 1}},
+        {"key": "updated_ts", "range": {"gte": 5}},
+        {"key": "token_count", "range": {"lte": 9}},
+    ]
+
+
 # --- TB-59 phase 1: principal scope ------------------------------------------------
 
 def _kb_clause(*values):
@@ -214,6 +276,7 @@ def test_unscoped_principal_output_identical_to_no_principal():
         ({"history": "all"}, []),
         ({"history": "history", "commit": "abc"}, []),
         ({"date_from": 1, "date_to": 2, "max_tokens": 100}, []),
+        ({"space": "s", "title": "t", "url": "u", "updated_from": 1}, []),
     ]
     for flt, repos in cases:
         assert build_filter(flt, repos, p) == build_filter(flt, repos)

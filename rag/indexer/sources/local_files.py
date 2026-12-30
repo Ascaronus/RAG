@@ -54,7 +54,7 @@ from rag.indexer.extractors import (
     extract,
 )
 
-from .base import Doc, Source
+from .base import Doc, Source, to_unix_ts
 from .registry import register_source
 
 MAX_DOC_CHARS = 40000          # state.json protection: same limit as kiwi/web/gitlab
@@ -215,6 +215,7 @@ class LocalFilesSource(Source):
             text=text[:MAX_DOC_CHARS],
             kind=self.kind,
             meta={"file": path, "size": st.st_size, "mtime": _mtime_iso(st.st_mtime)},
+            updated_ts=to_unix_ts(st.st_mtime),
         ))
         counts["ok"] += 1
 
@@ -257,6 +258,7 @@ class LocalFilesSource(Source):
                 "extractor": ext.lstrip("."),
                 "chars": len(text),
             },
+            updated_ts=to_unix_ts(st.st_mtime),
         ))
         counts["ok"] += 1
 

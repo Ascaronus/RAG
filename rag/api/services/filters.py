@@ -7,9 +7,13 @@ filters only ever arrive inside the nested ``filters`` object, and an explicit
 without ``repo`` must not drop them.
 
 Supported filter fields: ``repo``, ``path_prefix``, ``source``, ``kind``,
-``kb``, ``max_tokens`` and the history filters (TB-63): ``history`` (scope:
-``current``/``history``/``all``), ``commit``, ``branch`` and the
-``date_from``/``date_to`` unix-second range over ``payload.commit_ts``.
+``kb``, ``space``, ``title``, ``url``, ``max_tokens``, the history filters
+(TB-63): ``history`` (scope: ``current``/``history``/``all``), ``commit``,
+``branch`` and the ``date_from``/``date_to`` unix-second range over
+``payload.commit_ts``, and the external-source update window
+``updated_from``/``updated_to`` over ``payload.updated_ts`` (only points
+whose connector reported the source entity's update time carry the field;
+documents without it never match, like every absent-field filter).
 
 TB-59 phase 1: an optional ``principal`` (the authenticated key's scope) adds
 forced kb/source/repo clauses so out-of-scope points can never reach the
@@ -68,6 +72,18 @@ def build_filter(flt: dict | None, repos: list[str],
     if flt.get("kb"):
         # knowledge bases (plan item 23): same any-shape as source/kind
         must.append({"key": "kb", "match": {"any": [flt["kb"]] if isinstance(flt["kb"], str) else flt["kb"]}})
+    if flt.get("space"):
+        # the source system's project/category (payload.space of the external
+        # connectors); git points carry no space, so this filter drops them --
+        # the same honest absent-field behaviour as the history filters
+        must.append({"key": "space", "match": {"any": [flt["space"]] if isinstance(flt["space"], str) else flt["space"]}})
+    if flt.get("title"):
+        # the title text index: the match(text) contract of path_prefix
+        # (token/substring matching on Qdrant, prefix on the sqlite backend)
+        must.append({"key": "title", "match": {"text": flt["title"]}})
+    if flt.get("url"):
+        # the url payload index (keyword): exact match, same any-shape
+        must.append({"key": "url", "match": {"any": [flt["url"]] if isinstance(flt["url"], str) else flt["url"]}})
     # history scope (TB-63), applied regardless of the repository allow-list:
     # absent or "current" -> current state only (history points excluded),
     # "history" -> history points only, "all" -> no clause.
@@ -92,6 +108,16 @@ def build_filter(flt: dict | None, repos: list[str],
     if rng:
         # commit_ts payload index (integer): the commit date window
         must.append({"key": "commit_ts", "range": rng})
+    urng: dict = {}
+    if flt.get("updated_from") is not None:
+        urng["gte"] = _as_unix(flt["updated_from"], "updated_from")
+    if flt.get("updated_to") is not None:
+        urng["lte"] = _as_unix(flt["updated_to"], "updated_to")
+    if urng:
+        # updated_ts payload index (integer): the source entity's update
+        # window (external connectors). Points whose connector did not report
+        # a date carry no field and never match this clause.
+        must.append({"key": "updated_ts", "range": urng})
     if flt.get("max_tokens") is not None:
         # the `token_count` payload index (integer) — chunks within the model window
         must.append({"key": "token_count", "range": {"lte": int(flt["max_tokens"])}})

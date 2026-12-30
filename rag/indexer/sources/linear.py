@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://api.linear.app/graphql"
@@ -249,6 +249,7 @@ class LinearSource(Source):
             kind="issue",
             meta={"state": state, "priority": priority, "team": team,
                   "comments": len(comments), "updated_at": updated},
+            updated_ts=to_unix_ts(updated),
         )
 
     def documents(self) -> Iterator[Doc]:

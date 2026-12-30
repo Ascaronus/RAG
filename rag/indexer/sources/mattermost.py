@@ -32,7 +32,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -245,6 +245,7 @@ class MattermostSource(Source):
             space=display,
             kind="message",
             meta={"channel": display, "team": team, "timestamp": ts},
+            updated_ts=to_unix_ts(post.get("create_at")),
         )
 
     # --------------------------------------------------------------- sync

@@ -59,7 +59,7 @@ from email.utils import parsedate_to_datetime
 from typing import Iterator
 
 from .azure_devops import _html_to_text
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30         # per feed
@@ -241,6 +241,8 @@ class RssSource(Source):
             space=space,
             kind="page",
             meta={"feed": feed_url, "published": published, "format": item["format"]},
+            # the parsed pubDate/updated stamp (UTC); None when unparseable
+            updated_ts=to_unix_ts(when),
         )
 
     # ---------------------------------------------------------------- sync

@@ -63,7 +63,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 API_BASE = "https://discord.com/api/v10"
@@ -276,6 +276,8 @@ class DiscordSource(Source):
                     "date": day,
                     "messages": len(entries),
                 },
+                # day-level precision: the messages group by UTC day
+                updated_ts=to_unix_ts(day),
             ))
             count += 1
         return count

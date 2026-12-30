@@ -853,6 +853,56 @@ python -m rag.indexer.sources.rest_api --config PATH [--instance ID] [--sample N
 Запускать там, где лежит файл конфигурации и заданы его секреты
 (доступ к конфигурации = доступ администратора).
 
+## Время обновления по коннекторам (updated_ts)
+
+Внешние коннекторы, чья исходная система отдаёт дату изменения сущности,
+передают её в `Doc.updated_ts` (unix-секунды; хелпер `base.to_unix_ts` —
+[CONNECTORS.md](CONNECTORS.md), раздел «Время обновления внешних
+источников»). Индексатор дописывает `payload.updated_ts` и фильтры
+`updated_from`/`updated_to` срабатывают по нему; точки без поля фильтр не
+проходят. Семантика поля у каждого источника — дата сущности в его системе,
+а не время индексации.
+
+| Источник | Поле источника | Формат / точность | Оговорки |
+|---|---|---|---|
+| `youtrack` | `updated` | unix-мс | — |
+| `jira` | `updated` | ISO, смещение `+0300` | — |
+| `kiwi` | `dt_modified` (фолбэк `last_updated`) | формат зависит от версии TCMS | тест-кейсы и раны |
+| `github` | `updated_at` | ISO 8601 | issues и PR |
+| `gitea` | `updated_at` | ISO 8601 | issues и PR |
+| `azure-devops` | `changed_date` (work items), `creationDate` (PR) | ISO 8601 | у PR API отдаёт только создание (list-эндпоинт без даты изменения) — честная метка |
+| `linear` | `updated_at` | ISO 8601 | — |
+| `sentry` | `lastSeen` | ISO 8601 | время последнего появления проблемы |
+| `qase` | `updated_at` | ISO 8601 | — |
+| `testrail` | `updated_on` | unix-секунды (число или строка) | — |
+| `notion` | `last_edited_time` | ISO 8601 | — |
+| `mattermost` | `create_at` | unix-мс | корневое сообщение; время создания |
+| `confluence` | `version.when` | ISO 8601 | запрос расширен `expand=version` |
+| `s3` | `last_modified` | ISO 8601 | объект бакета |
+| `gdrive` | `modifiedTime` | ISO 8601 | — |
+| `sharepoint` | `lastModifiedDateTime` | ISO 8601 | — |
+| `nextcloud` | `last_modified` | HTTP-date (RFC 1123) | WebDAV-заголовок |
+| `local` / `obsidian` | mtime файла | unix-секунды | obsidian наследует коннектор |
+| `slack` | `last_ts` | epoch-секунды строкой с дробью | время последнего сообщения дня |
+| `telegram` | `date` чата | `YYYY-MM-DD` | точность — день (UTC): группировка экспорта |
+| `discord` | `date` канала | `YYYY-MM-DD` | точность — день (UTC) |
+| `teams` | `createdDateTime` последнего сообщения | ISO 8601 | точность — день группировки |
+| `rss` | `pubDate`/`updated` элемента | ISO/RFC 822, наивный UTC | — |
+| `loki` | `last_ts_ns` чанка | наносекунды | время последней строки чанка |
+| `servicenow` | `sys_updated_on` | `YYYY-MM-DD HH:MM:SS` без смещения | наивное значение трактуется как UTC (дефолт инстанса — GMT) |
+| `bitbucket` | `updated_on` PR | Bitbucket ISO (запятая-разделитель) | только PR; у файлов дата недоступна |
+| `rest-api` | `updated_at` из маппинга эндпоинта | любой формат хелпера | только если `mapping.updated_at` задан в конфигурации; `fetched_at` — время скачивания, не дата сущности |
+
+Без `updated_ts` (осознанно, задокументировано): `git`/`gitlab` (у git-точек
+своя ось времени — `commit_ts` и фильтры `date_from`/`date_to`), файлы
+`bitbucket` (API `/src` даты не отдаёт), `web` (заголовок `Last-Modified` не
+читается), `logs`, `postgres`, `mysql`, `elasticsearch`/`opensearch`
+(снимки без даты сущности), `youtrack-att` (created/updated не запрашиваются).
+
+Существующие точки индекса `updated_ts` не несут: оконные фильтры сработают
+после переиндексации источника (payload-индексы при этом аддитивны и
+идемпотентны, отдельный backfill-скрипт не нужен — как и для `kb`).
+
 ## Отключение источника и что происходит с данными
 
 Отключение = удаление соответствующих переменных из `.env`. В следующем цикле

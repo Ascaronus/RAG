@@ -494,13 +494,16 @@ def _fmt_freshness(key: str, entry: dict) -> str:
     openWorldHint=False,
 ))
 def search(query: str, source: str = "", kind: str = "", repo: str = "",
-           kb: str = "", path_prefix: str = "", history: str = "",
+           kb: str = "", path_prefix: str = "", space: str = "",
+           history: str = "", updated_from: int = 0, updated_to: int = 0,
            limit: int = 3, max_tokens: int = 2048, hybrid: bool = False,
            model: str = "", models: str = "", providers: str = "") -> str:
     """Universal search over every indexed source — the full API filter surface.
 
-    Like search_code plus kind/path_prefix/history; non-empty filters ride
-    nested; hybrid adds the BM25 channel; model/models pick the embedding plan.
+    Like search_code plus kind/path_prefix/space/history and the external
+    update window updated_from/updated_to (unix seconds, the payload
+    updated_ts of the source entities); non-empty filters ride nested; hybrid
+    adds the BM25 channel; model/models pick the embedding plan.
     providers (comma-separated names from the configured retrieval plan)
     searches the built-in pipeline and/or external RAG engines at once.
     Values and examples: docs/MCP.md.
@@ -508,7 +511,7 @@ def search(query: str, source: str = "", kind: str = "", repo: str = "",
     payload = {"query": query, "top_k": max(1, min(limit, 20)), "max_tokens": max_tokens}
     filters: dict = {}
     for key, value in (("source", source), ("kind", kind), ("repo", repo),
-                       ("kb", kb), ("path_prefix", path_prefix)):
+                       ("kb", kb), ("path_prefix", path_prefix), ("space", space)):
         value = value.strip()
         if value:
             filters[key] = value
@@ -517,6 +520,12 @@ def search(query: str, source: str = "", kind: str = "", repo: str = "",
     history_value = history.strip()
     if history_value in ("history", "all"):
         filters["history"] = history_value
+    # the external-source update window: 0 keeps the key unset (like the API
+    # treats an absent updated_from/updated_to)
+    if updated_from > 0:
+        filters["updated_from"] = int(updated_from)
+    if updated_to > 0:
+        filters["updated_to"] = int(updated_to)
     if filters:
         payload["filters"] = filters
     if hybrid:
@@ -914,24 +923,32 @@ def _render_document_list(res: dict) -> str:
     openWorldHint=False,
 ))
 def list_documents(source: str = "", repo: str = "", kind: str = "",
-                   path_prefix: str = "", limit: int = 100, offset: int = 0) -> str:
+                   path_prefix: str = "", space: str = "",
+                   updated_from: int = 0, updated_to: int = 0,
+                   limit: int = 100, offset: int = 0) -> str:
     """The full paginated list of indexed documents (the inventory).
 
-    ``source``/``repo``/``kind``/``path_prefix`` narrow the list (the same
-    filter keys as the search surface); ``limit`` (1..1000) and ``offset``
-    page the deterministically sorted documents; the header reports the page
-    window and ``total`` the whole inventory, "More documents: offset=N"
-    continues the list. Key scopes apply like everywhere else. Full
-    reference: docs/MCP.md.
+    ``source``/``repo``/``kind``/``path_prefix``/``space`` narrow the list
+    (the same filter keys as the search surface) and ``updated_from``/
+    ``updated_to`` (unix seconds) bound the source entity's update time
+    (the payload updated_ts; documents whose connector reported no date
+    never match); ``limit`` (1..1000) and ``offset`` page the deterministically
+    sorted documents; the header reports the page window and ``total`` the
+    whole inventory, "More documents: offset=N" continues the list. Key
+    scopes apply like everywhere else. Full reference: docs/MCP.md.
     """
     payload: dict = {"limit": max(1, min(int(limit), _LIST_LIMIT_MAX)),
                      "offset": max(0, int(offset))}
     filters: dict = {}
     for key, value in (("source", source), ("repo", repo), ("kind", kind),
-                       ("path_prefix", path_prefix)):
+                       ("path_prefix", path_prefix), ("space", space)):
         value = (value or "").strip()
         if value:
             filters[key] = value
+    if updated_from > 0:
+        filters["updated_from"] = int(updated_from)
+    if updated_to > 0:
+        filters["updated_to"] = int(updated_to)
     if filters:
         payload["filters"] = filters
     try:

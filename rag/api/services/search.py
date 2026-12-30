@@ -744,7 +744,7 @@ def _run_search(req, request_id: str, channel: str, principal=None,
     flt_req = req.filters or {}
     if flt_req.get("history") is not None and flt_req["history"] not in ("current", "history", "all"):
         raise HTTPException(status_code=400, detail="filters.history must be one of: current, history, all")
-    for name in ("date_from", "date_to"):
+    for name in ("date_from", "date_to", "updated_from", "updated_to"):
         if flt_req.get(name) is not None:
             try:
                 int(flt_req[name])

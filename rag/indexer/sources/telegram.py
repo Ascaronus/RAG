@@ -77,7 +77,7 @@ from typing import Iterator
 from rag.indexer import settings
 from rag.indexer.state import state_path
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 API_BASE = "https://api.telegram.org"
@@ -361,6 +361,8 @@ class TelegramSource(Source):
                     "date": day,
                     "messages": len(recs),
                 },
+                # day-level precision: the export groups messages by UTC day
+                updated_ts=to_unix_ts(day),
             ))
             count += 1
         return count

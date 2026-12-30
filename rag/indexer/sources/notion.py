@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 NOTION_API = "https://api.notion.com"
@@ -326,6 +326,7 @@ class NotionSource(Source):
                 "blocks": self._blocks_seen,
                 "last_edited_time": str(page.get("last_edited_time") or ""),
             },
+            updated_ts=to_unix_ts(page.get("last_edited_time")),
         ))
         return True
 

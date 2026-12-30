@@ -69,7 +69,7 @@ from typing import Iterator
 from rag.http_client import HttpClient, HttpPolicy
 from rag.secrets import redact, scrub_secrets
 
-from .base import Doc, Source
+from .base import Doc, Source, to_unix_ts
 from .registry import register_source
 
 SOURCE_NAME = "rest-api"
@@ -752,6 +752,9 @@ class RestApiInstance(Source):
             text=text[:MAX_DOC_CHARS],
             kind=kind or self.kind,
             meta=meta,
+            # the endpoint's mapped updated_at, when the config declares one
+            # (fetched_at is the download time, not the entity's update)
+            updated_ts=to_unix_ts(meta.get("updated_at")),
         )
 
     def _scrub_meta_value(self, value):
@@ -768,13 +771,15 @@ class RestApiInstance(Source):
 
     def _doc_from_cache(self, item: dict) -> Doc:
         """Rebuild a Doc from a stored cache entry (the 304 replay path)."""
+        meta = dict(item.get("meta") or {})
         return Doc(
             id=str(item.get("id") or ""),
             title=str(item.get("title") or ""),
             url=str(item.get("url") or ""),
             text=str(item.get("text") or ""),
             kind=str(item.get("kind") or self.kind),
-            meta=dict(item.get("meta") or {}),
+            meta=meta,
+            updated_ts=to_unix_ts(meta.get("updated_at")),
         )
 
     @staticmethod

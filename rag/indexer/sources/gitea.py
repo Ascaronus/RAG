@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 REQUEST_TIMEOUT = 30
@@ -254,6 +254,7 @@ class GiteaSource(Source):
                 "updated_at": updated,
                 "pull_request": is_pr,
             },
+            updated_ts=to_unix_ts(updated),
         )
 
     # --------------------------------------------------------------- sync

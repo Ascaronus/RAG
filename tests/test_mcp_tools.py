@@ -632,7 +632,8 @@ def test_new_tool_annotations_and_titles(tool_name, title):
 
 @pytest.mark.parametrize("tool_name,expected_props", [
     ("search", {"query", "source", "kind", "repo", "kb", "path_prefix",
-                "history", "limit", "max_tokens", "hybrid", "model", "models",
+                "space", "history", "updated_from", "updated_to",
+                "limit", "max_tokens", "hybrid", "model", "models",
                 "providers"}),
     ("search_issues", {"query", "source", "limit", "max_tokens", "hybrid"}),
     ("search_test_cases", {"query", "source", "limit", "max_tokens", "hybrid"}),
@@ -677,6 +678,18 @@ def test_search_omits_blank_filters_and_unknown_history(monkeypatch):
     server.search(query="q", source="  ", kind="", repo="", kb="",
                   path_prefix="", history="")
     assert "filters" not in calls[0][1]
+
+
+def test_search_forwards_space_and_update_window(monkeypatch):
+    calls = _capture_payload(monkeypatch)
+    server.search(query="q", space="PROJ", updated_from=100, updated_to=200)
+    path, payload = calls[0]
+    assert path == "/search"
+    assert payload["filters"] == {"space": "PROJ", "updated_from": 100,
+                                  "updated_to": 200}
+    # a blank space and zero bounds keep the keys unset (the API defaults)
+    server.search(query="q", space="  ", updated_from=0, updated_to=0)
+    assert "filters" not in calls[1][1]
     # Only the two explicit non-default history values are forwarded;
     # anything else (including "current", the API default) is treated as unset.
     server.search(query="q", history="current")
@@ -1203,6 +1216,12 @@ def test_list_documents_builds_payload(monkeypatch):
     # no filters: the payload carries only the pagination window
     server.list_documents()
     assert calls[1][1] == {"limit": 100, "offset": 0}
+    # space and the update window join the nested filters; 0 keeps a bound unset
+    server.list_documents(space="PROJ", updated_from=100, updated_to=200)
+    assert calls[2][1]["filters"] == {"space": "PROJ", "updated_from": 100,
+                                      "updated_to": 200}
+    server.list_documents(space="  ", updated_from=0, updated_to=0)
+    assert "filters" not in calls[3][1]
 
 
 @pytest.mark.parametrize("limit,expected", [(0, 1), (99999, 1000), (50, 50)])
@@ -1281,7 +1300,9 @@ def test_document_tool_input_schemas():
     schema = tools["list_documents"].inputSchema
     assert schema["type"] == "object"
     assert set(schema["properties"]) == {"source", "repo", "kind",
-                                         "path_prefix", "limit", "offset"}
+                                         "path_prefix", "space",
+                                         "updated_from", "updated_to",
+                                         "limit", "offset"}
     assert not (schema.get("required") or [])  # every key is optional
 
 

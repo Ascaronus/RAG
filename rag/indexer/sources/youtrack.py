@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Iterator
 
-from .base import USER_AGENT, Doc, Source
+from .base import USER_AGENT, Doc, Source, to_unix_ts
 from .registry import register_source
 
 DEFAULT_URL = "https://youtrack.example.com"
@@ -248,6 +248,8 @@ class YouTrackSource(Source):
             space=space,
             kind=self.kind,
             meta=meta,
+            # the issue's update time: YouTrack hands it over as unix millis
+            updated_ts=to_unix_ts(meta["updated"]),
         )
 
 
