@@ -133,6 +133,7 @@ ALL_TOOL_NAMES = {
     "search_code", "list_repos", "search", "search_issues", "search_test_cases",
     "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
     "get_index_status", "get_source_status", "get_document", "get_related",
+    "list_documents",
     # agent memory / lessons learned (ADR-0004)
     "save_lesson", "search_lessons", "update_lesson", "invalidate_lesson",
     "confirm_lesson", "report_lesson_feedback",
@@ -152,6 +153,7 @@ TOOL_TITLES = {
     "get_source_status": "Get source status",
     "get_document": "Get full document",
     "get_related": "Get related documents",
+    "list_documents": "List indexed documents",
     # agent memory / lessons learned (ADR-0004)
     "search_lessons": "Search saved lessons",
     "save_lesson": "Save a lesson",
@@ -1178,9 +1180,81 @@ def test_get_related_api_error_is_text_not_exception(monkeypatch):
     assert "refused" in text
 
 
+# Canned /documents/list response: two documents and a next page.
+_DOCUMENT_LIST = {
+    "documents": [
+        {"source": "git", "repo": "Ascaronus/RAG", "path": "rag/api/main.py",
+         "kind": "code", "title": "main.py", "chunks": 12, "tokens": 4210},
+        {"source": "youtrack", "repo": "youtrack.tamir.rs", "path": "RAG-1",
+         "kind": "issue", "title": "RAG-1", "chunks": 1, "tokens": 120},
+    ],
+    "total": 5, "limit": 2, "offset": 0, "next_offset": 2,
+    "scanned_points": 14,
+}
+
+
+def test_list_documents_builds_payload(monkeypatch):
+    calls = _capture_payload(monkeypatch, _DOCUMENT_LIST)
+    server.list_documents(source="git", kind="code", limit=2, offset=1)
+    path, payload = calls[0]
+    assert path == "/documents/list"
+    assert payload == {"limit": 2, "offset": 1,
+                       "filters": {"source": "git", "kind": "code"}}
+    # no filters: the payload carries only the pagination window
+    server.list_documents()
+    assert calls[1][1] == {"limit": 100, "offset": 0}
+
+
+@pytest.mark.parametrize("limit,expected", [(0, 1), (99999, 1000), (50, 50)])
+def test_list_documents_clamps_limit(monkeypatch, limit, expected):
+    calls = _capture_payload(monkeypatch, _DOCUMENT_LIST)
+    server.list_documents(limit=limit)
+    assert calls[0][1]["limit"] == expected
+    # a negative offset is the start of the list
+    server.list_documents(offset=-5)
+    assert calls[1][1]["offset"] == 0
+
+
+def test_list_documents_renders_inventory(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _DOCUMENT_LIST)
+    text = server.list_documents(limit=2)
+    assert text.startswith("2 of 5 documents (offset 0):")
+    assert ("git  Ascaronus/RAG  rag/api/main.py  "
+            "(code, 12 chunks, 4210 tokens)  main.py") in text
+    assert ("youtrack  youtrack.tamir.rs  RAG-1  "
+            "(issue, 1 chunks, 120 tokens)  RAG-1") in text
+    assert "More documents: offset=2" in text
+
+
+def test_list_documents_empty_page_is_an_honest_line(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: {
+        "documents": [], "total": 0, "limit": 100, "offset": 0,
+        "next_offset": None, "scanned_points": 0})
+    assert server.list_documents() == "No documents matched (total: 0)."
+
+
+def test_list_documents_api_error_is_text_not_exception(monkeypatch):
+    def boom(path, payload):
+        raise RuntimeError(
+            "API http://api:8080/documents/list unavailable: refused.")
+
+    monkeypatch.setattr(server, "_api", boom)
+    text = server.list_documents()
+    assert text.startswith("Document list failed:")
+    assert "refused" in text
+
+
+def test_list_documents_via_protocol(monkeypatch):
+    monkeypatch.setattr(server, "_api", lambda path, payload: _DOCUMENT_LIST)
+    result = _call_tool("list_documents", {"limit": 2})
+    assert result.isError is False
+    assert "2 of 5 documents" in _result_text(result)
+
+
 @pytest.mark.parametrize("tool_name,title", [
     ("get_document", "Get full document"),
     ("get_related", "Get related documents"),
+    ("list_documents", "List indexed documents"),
 ])
 def test_document_tool_annotations_and_titles(tool_name, title):
     tools = {tool.name: tool for tool in _list_tools().tools}
@@ -1204,6 +1278,11 @@ def test_document_tool_input_schemas():
     assert schema["type"] == "object"
     assert set(schema["properties"]) == {"source", "path", "repo", "limit"}
     assert set(schema.get("required") or []) == {"source", "path"}
+    schema = tools["list_documents"].inputSchema
+    assert schema["type"] == "object"
+    assert set(schema["properties"]) == {"source", "repo", "kind",
+                                         "path_prefix", "limit", "offset"}
+    assert not (schema.get("required") or [])  # every key is optional
 
 
 # ---------------- l) document tools: REST equivalence (allowed/denied/absent) -----
@@ -1288,6 +1367,29 @@ def test_get_related_equivalence_denied_absent_and_403(monkeypatch):
     assert "Document not found" not in text
 
 
+def test_list_documents_equivalence_empty_and_403(monkeypatch):
+    # an empty inventory is a legal 200 (the honest empty line, never an
+    # error); an explicit out-of-scope filter is a REST 403: _api raises and
+    # the tool reports the failure -- a silent empty list would hide the
+    # policy decision behind the inventory
+    monkeypatch.setattr(server, "_api", _rest_api({
+        "documents": [], "total": 0, "limit": 100, "offset": 0,
+        "next_offset": None, "scanned_points": 0}))
+    assert server.list_documents() == "No documents matched (total: 0)."
+
+    def boom(path, payload):
+        raise RuntimeError(
+            "API http://api:8080/documents/list -> HTTP 403: "
+            "access denied: filters.source value 'youtrack' is outside "
+            "the key scope")
+
+    monkeypatch.setattr(server, "_api", boom)
+    text = server.list_documents(source="youtrack")
+    assert text.startswith("Document list failed:")
+    assert "HTTP 403" in text
+    assert "No documents matched" not in text
+
+
 def test_document_tools_forward_the_client_key(monkeypatch):
     # the document tools go through _api, which carries the client's own key
     # in X-API-Key (the middleware binds it per session): the REST-side key
@@ -1315,12 +1417,15 @@ def test_document_tools_forward_the_client_key(monkeypatch):
     try:
         server.get_document(source="git", path="x")
         server.get_related(source="git", path="x")
+        server.list_documents()
     finally:
         auth.CLIENT_KEY.reset(token)
-    assert len(seen) == 2
+    assert len(seen) == 3
     for req in seen:
         assert req.get_header("X-api-key") == "client-key-1"
     assert seen[0].full_url == server.API_URL + "/documents"
     assert seen[1].full_url == server.API_URL + "/documents/related"
+    assert seen[2].full_url == server.API_URL + "/documents/list"
     assert json.loads(seen[0].data) == {"source": "git", "path": "x"}
     assert json.loads(seen[1].data)["limit"] == 8  # the default rides along
+    assert json.loads(seen[2].data) == {"limit": 100, "offset": 0}

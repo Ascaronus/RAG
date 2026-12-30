@@ -19,8 +19,8 @@
   обычный процесс (`MCP_TRANSPORT=stdio`), клиент держит его у себя и ходит в API
   по сети. Ничего не публикуется, ключ живёт в окружении процесса.
 - HTTP API: `http://127.0.0.1:8080`, обязательный заголовок `x-api-key`.
-  `/search`, `/status`, `/documents`, `/documents/related` и (при включённой
-  памяти агентов) `/lessons*` — **только POST**;
+  `/search`, `/status`, `/documents`, `/documents/list`, `/documents/related`
+  и (при включённой памяти агентов) `/lessons*` — **только POST**;
   `GET /health` — без ключа; `GET /metrics` — метрики запросов и живость
   индексатора (за ключом).
 - Ответ всегда ≤ 2048 токенов, посчитанных реальным токенайзером на стороне API.
@@ -42,6 +42,7 @@
 | `get_source_status` | `source=""` | свежесть по источникам (фильтр подстрокой по ключу) |
 | `get_document` | `source`, `path`, `repo=""` | полный документ целиком: все чанки, склеенные в порядке чанков |
 | `get_related` | `source`, `path`, `repo=""`, `limit=8` | связанные документы: соседи по графу связей (git) + похожие через поисковый конвейер |
+| `list_documents` | `source=""`, `repo=""`, `kind=""`, `path_prefix=""`, `limit=100`, `offset=0` | полный постраничный список проиндексированных документов (инвентарь): фильтры как у поиска, заголовок с `total` и «More documents: offset=N» |
 | `save_lesson` | `title`, `context`, `solution`, `result=""`, `mistakes=""`, `tags=""`, `source=""`, `evidence=""`, `author=""`, `kb=""`, `repo=""`, `confidence=None`, `ttl_seconds=0`, `event_id=""` | сохранить урок в память агентов (черновик; идемпотентность по `event_id`); пишет только при `RAG_LESSONS_ENABLED` на API |
 | `search_lessons` | `query`, `top_k=3`, `max_tokens=2048`, `hybrid=True`, `status=""`, `tags=""`, `kb=""`, `repo=""`, `min_confidence=None` | поиск подтверждённых уроков: dense + BM25, RRF, токен-бюджет; `status`/`tags` — строки через запятую |
 | `update_lesson` | `id`, `title=None`, `context=None`, `solution=None`, `result=None`, `mistakes=None`, `tags=None`, `source=None`, `evidence=None`, `author=None`, `confidence=None`, `ttl_seconds=None` | новая ревизия черновика/устаревшего урока (подтверждённые неизменяемы — API вернёт 409); прокидываются только заданные поля |
@@ -49,7 +50,7 @@
 | `invalidate_lesson` | `id`, `status="revoked"`, `reason=""` | отозвать (`revoked`) или пометить устаревшим (`stale`) урок (право `revoke`) |
 | `report_lesson_feedback` | `lesson_id`, `outcome`, `note=""`, `agent=""` | исход повторного применения урока (`helpful`/`not_helpful`/`neutral`; право `write`); запись урока не меняется — факт уходит в аудит |
 
-Инструменты поиска и состояния (13: `search_code` … `get_related`) объявляют
+Инструменты поиска и состояния (14: `search_code` … `list_documents`) объявляют
 свой `title` и явные MCP-аннотации:
 `readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=True`,
 `openWorldHint=False`. Из инструментов памяти только чтение — `search_lessons`
@@ -62,7 +63,7 @@
 добавляет одну запись аудита).
 Клиенты могут опираться на аннотации при автоодобрении вызовов.
 Набор инструментов задаётся переменной `RAG_MCP_TOOLS` (пусто/`all` —
-все 19; список имён через запятую — только они; неизвестное имя — отказ
+все 20; список имён через запятую — только они; неизвестное имя — отказ
 старта), а `mcp_tools.json` может только дополнительно сужать этот baseline.
 Инструменты памяти зарегистрированы всегда и работают только при включённой
 на API функции (`RAG_LESSONS_ENABLED`): при выключенной API честно отвечает
@@ -584,14 +585,16 @@ legacy unscoped-принципалы с полным доступом; имен�
   метаданные хитов;
 - явный фильтр со значением вне скоупа ключа — HTTP 403 «access denied»,
   проверка до эмбеддинга (тихая пустая выдача отвергнута решением владельца);
-- документная поверхность (`POST /documents`, `POST /documents/related` и
-  MCP-инструменты `get_document`/`get_related` — они проксируются в REST с
-  заголовком `X-API-Key`) принудительно ограничивается скоупами ключа тем же
-  примитивом `rag/acl.py`: явный `source`/`repo` вне скоупа — HTTP 403 до
-  чтения хранилища, а каждый scroll-запрос несёт принудительные клаузы по всем
-  ограниченным измерениям (`principal_clauses`); документ вне скоупа
-  неотличим от отсутствующего (пустой ответ, не 404), в tenant-режиме чтение
-  расходится по dense-коллекциям (`tenant_<kb>`) скоупов ключа;
+- документная поверхность (`POST /documents`, `POST /documents/list`,
+  `POST /documents/related` и MCP-инструменты `get_document`/`list_documents`/
+  `get_related` — они проксируются в REST с заголовком `X-API-Key`) принудительно
+  ограничивается скоупами ключа тем же примитивом `rag/acl.py`: явный
+  `source`/`repo` вне скоупа — HTTP 403 до чтения хранилища (у `/documents/list`
+  фильтр уходит в `build_filter`, как у `/search`), а каждый scroll-запрос несёт
+  принудительные клаузы по всем ограниченным измерениям (`principal_clauses`);
+  документ вне скоупа неотличим от отсутствующего (пустой ответ, не 404),
+  в tenant-режиме чтение расходится по dense-коллекциям (`tenant_<kb>`)
+  скоупов ключа;
 - /status: секция `acl` = `{"enabled": bool, "keys": int, "unscoped": [имена]}`;
   facet-счётчики `by_repo`/`by_source` ограничиваются скоупом ключа — чужая
   структура корпуса не утекает;
@@ -973,7 +976,9 @@ tenant-пары (`planned_kbs` = значения `RAG_KB_MAP` + `RAG_KB_DEFAULT
 ### Квоты, бэкапы и сервисное решение
 
 **Квоты и лимиты (пункт 4 состава эпика).** Защита «шумного соседа»:
-`RAG_RATE_LIMIT_RPM` (запросов в минуту на principal'а, `/search` и `/status`,
+`RAG_RATE_LIMIT_RPM` (запросов в минуту на principal'а — `/search`, `/status`,
+документная поверхность (`/documents`, `/documents/list`,
+`/documents/related`) и пути `/lessons*` при включённой памяти;
 превышение — 429 + `Retry-After`), `RAG_QUOTA_TOKENS_PER_DAY` (токенов ответа
 на principal'а в сутки UTC; при исчерпании запрос отклоняется 429 до
 эмбеддинга) и `RAG_TENANT_MAX_POINTS` (максимум точек в dense-коллекции

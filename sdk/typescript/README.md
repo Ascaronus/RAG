@@ -113,6 +113,10 @@ await client.reportLessonFeedback(saved.id, "helpful", {
 (`SearchHit[]`), без обвязочных полей `tokens`, `budget` и остальных.
 `metricsPrometheus()` возвращает сырой текст в формате Prometheus (те же
 числа, что и `metrics()`), поэтому `JSON.parse()` к нему применять не нужно.
+`listDocuments()` — постраничный инвентарь проиндексированных документов
+(`POST /documents/list`): фильтры как у поиска, окно `offset`/`limit`,
+`total` по всему инвентарю и `next_offset` для continuation (`null` в
+конце); скоупы ключа применяются на стороне сервера, как и у `/search`.
 
 ## Сборка
 

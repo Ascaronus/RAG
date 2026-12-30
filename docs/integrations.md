@@ -53,9 +53,9 @@ RAG — **retrieval-only**: внутри нет LLM, только поиск п�
 `tokens`.
 
 MCP-сервер (порт `8081`, streamable HTTP, endpoint `/mcp`) предоставляет
-**19 инструментов**: 13 поиска и состояния (`search`, `search_code`,
+**20 инструментов**: 14 поиска и состояния (`search`, `search_code`,
 `search_documents`, `search_issues`, `search_logs`, `search_test_cases`,
-`get_document`, `get_related`, `list_repos`, `list_sources`,
+`get_document`, `get_related`, `list_documents`, `list_repos`, `list_sources`,
 `list_knowledge_bases`, `get_index_status`, `get_source_status`) и 6 памяти
 агентов (`save_lesson`, `search_lessons`, `update_lesson`, `confirm_lesson`,
 `invalidate_lesson`, `report_lesson_feedback`; работают при включённой на API
@@ -765,7 +765,7 @@ async def main() -> None:
             "url": "http://host.docker.internal:8081/mcp",
         }
     })
-    tools = await client.get_tools()          # 19 tools from the RAG server
+    tools = await client.get_tools()          # 20 tools from the RAG server
     search_code = next(t for t in tools if t.name == "search_code")
     result = await search_code.ainvoke({"query": "backup restore", "limit": 2})
     print(result)
@@ -972,7 +972,7 @@ Dify подключится, импортирует инструменты, и �
 | `mcp_initialize` | MCP `initialize` → serverInfo `rag`, протокол, заголовок `mcp-session-id` | всегда |
 | `mcp_initialized_notify` | `notifications/initialized` → 200/202/204 | после initialize |
 | `mcp_tools_list` | `tools/list` → непустой набор, обязательны `search_code` и `search` | после initialize |
-| `mcp_tools_complete` | `tools/list` содержит все 19 канонических имён инструментов | подмножество (`RAG_MCP_TOOLS` / control-файл) → WARN |
+| `mcp_tools_complete` | `tools/list` содержит все 20 канонических имён инструментов | подмножество (`RAG_MCP_TOOLS` / control-файл) → WARN |
 | `mcp_resources_list` | `resources/list` → непустой массив (`rag://status`, `rag://sources`) | пустой массив → WARN |
 | `mcp_prompts_list` | `prompts/list` → непустой массив (`investigate_issue`, `explore_repo`) | пустой массив → WARN |
 | `mcp_tool_call` | `tools/call search_code` → контент без ошибки | индекс пуст → WARN |

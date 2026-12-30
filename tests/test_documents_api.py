@@ -1,4 +1,5 @@
-"""Document surface endpoints (POST /documents, POST /documents/related).
+"""Document surface endpoints (POST /documents, POST /documents/list,
+POST /documents/related).
 
 In-process FastAPI over a fake store (the tests/test_multi_model_search.py
 conventions): every request goes through the real routes, auth and services;
@@ -11,7 +12,10 @@ pagination (offset = the last seen id), the max_chars clamp and the truncated
 flag, 502 on a Qdrant failure or a malformed page, 401 without a key, the
 quota-path registration, the related graph edges (out/in, cap), the similar
 grouping with the self exclusion and the limit, the fail-safe similar_error
-and the non-git empty graph.
+and the non-git empty graph. The list surface (POST /documents/list) covers
+the full inventory aggregation (chunks/tokens per identity), the offset/limit
+paging, the build_filter keys (source/kind/path_prefix, the default history
+exclusion and the invalid-value 400) and the empty corpus.
 
 The last section covers the document surface under key scopes (the ACL
 contract): the forced kb/source/repo clauses on every scroll page, the 403
@@ -64,14 +68,73 @@ def _matches(point: dict, flt) -> bool:
     return True
 
 
-def _page_points(points, flt, offset, pages):
+def _field_ok_full(value, constraint: dict) -> bool:
+    """One key/range/match constraint of the full build_filter subset.
+
+    Mirrors the sqlite backend's evaluator (rag/sqlite_store.py::_field_ok):
+    the range bounds, the value/any/text match shapes. The ``text`` shape is
+    the path_prefix contract of services/filters.py (prefix match).
+    """
+    if "range" in constraint:
+        rng = constraint["range"]
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return False
+        if "gt" in rng and not num > float(rng["gt"]):
+            return False
+        if "gte" in rng and not num >= float(rng["gte"]):
+            return False
+        if "lt" in rng and not num < float(rng["lt"]):
+            return False
+        if "lte" in rng and not num <= float(rng["lte"]):
+            return False
+        return True
+    match = constraint.get("match") or {}
+    if value is None:
+        return False
+    if "value" in match:
+        return value == match["value"]
+    if "any" in match:
+        return any(value == want for want in match["any"])
+    if "text" in match:
+        return isinstance(value, str) and value.startswith(str(match["text"]))
+    return False
+
+
+def _matches_full(point: dict, flt) -> bool:
+    """The recursive build_filter subset (must/should/must_not/key) evaluator.
+
+    The list surface (POST /documents/list) reuses the /search filter builder,
+    so its tests need the full clause shapes: the default history exclusion is
+    a must_not, path_prefix a match.text and the date/max_tokens bounds a
+    range. The list fakes pass this matcher; the document-surface fakes keep
+    the strict two-shape ``_matches`` (their filters never carry more).
+    """
+    def ok(payload: dict, constraint: dict) -> bool:
+        if "must" in constraint:
+            return all(ok(payload, c) for c in constraint["must"])
+        if "should" in constraint:
+            return any(ok(payload, c) for c in constraint["should"])
+        if "must_not" in constraint:
+            return not ok(payload, constraint["must_not"])
+        if "key" in constraint:
+            return _field_ok_full(payload.get(constraint["key"]), constraint)
+        return True  # an unknown constraint shape: permissive, like no filter
+
+    return ok(point.get("payload") or {}, flt or {})
+
+
+def _page_points(points, flt, offset, pages, matcher=_matches):
     """One scroll page of a point list, the Qdrant contract (shared fake logic).
 
     Filter, then the exclusive last-seen-id offset, then the page cut; the
     next offset is the last seen point id and ``None`` when exhausted --
     exactly what the real backends report (the backfill/FakeStore contract).
+    ``matcher`` evaluates one point against the filter (the list surface
+    passes the full build_filter-subset evaluator).
     """
-    matched = [p for p in points if _matches(p, flt)]
+    matched = [p for p in points if matcher(p, flt)]
     start = 0
     if offset is not None:
         for i, p in enumerate(matched):
@@ -91,12 +154,15 @@ class FakeStore:
     ``pages`` is the page size the fake hands out per call (the service asks
     for 256; a smaller page size exercises the offset pagination). Offsets
     follow the Qdrant contract: exclusive, the last seen point id.
+    ``matcher`` overrides the point/filter evaluator (the list tests pass
+    ``_matches_full`` for the build_filter clause shapes).
     """
 
-    def __init__(self, points, pages=256, error=None):
+    def __init__(self, points, pages=256, error=None, matcher=None):
         self.points = points
         self.pages = pages
         self.error = error
+        self.matcher = matcher or _matches
         self.scroll_calls: list[dict] = []
 
     def scroll(self, collection, flt=None, limit=10, with_payload=True, offset=None):
@@ -105,7 +171,8 @@ class FakeStore:
                                   "with_payload": with_payload})
         if self.error is not None:
             raise self.error
-        page, next_offset = _page_points(self.points, flt, offset, self.pages)
+        page, next_offset = _page_points(self.points, flt, offset, self.pages,
+                                         self.matcher)
         return {"result": {"points": page, "next_page_offset": next_offset}}
 
 
@@ -118,10 +185,11 @@ class TenantFakeStore(FakeStore):
     collections the fan-out really touched.
     """
 
-    def __init__(self, points_by_coll, pages=256):
+    def __init__(self, points_by_coll, pages=256, matcher=None):
         self.points_by_coll = points_by_coll
         self.pages = pages
         self.error = None
+        self.matcher = matcher or _matches
         self.scroll_calls: list[dict] = []
 
     def scroll(self, collection, flt=None, limit=10, with_payload=True, offset=None):
@@ -131,7 +199,8 @@ class TenantFakeStore(FakeStore):
         if self.error is not None:
             raise self.error
         page, next_offset = _page_points(
-            self.points_by_coll.get(collection, []), flt, offset, self.pages)
+            self.points_by_coll.get(collection, []), flt, offset, self.pages,
+            self.matcher)
         return {"result": {"points": page, "next_page_offset": next_offset}}
 
 
@@ -373,7 +442,8 @@ def test_documents_empty_source_or_path_is_400(client, path):
 
 
 def test_quota_paths_include_the_document_surface():
-    assert {"/documents", "/documents/related"} <= set(_QUOTA_PATHS)
+    assert {"/documents", "/documents/list",
+            "/documents/related"} <= set(_QUOTA_PATHS)
 
 
 # ---------------- POST /documents/related ------------------------------------------
@@ -1193,3 +1263,224 @@ def test_doc_collections_isolation_off_is_the_shared_collection(monkeypatch):
     assert documents_svc._doc_collections(None) == [config.COLLECTION]
     scoped = Principal(name="team-a", kb=("team-a",))
     assert documents_svc._doc_collections(scoped) == [config.COLLECTION]
+
+
+# ---------------- POST /documents/list ------------------------------------------
+
+def test_list_documents_full_inventory(client, monkeypatch):
+    # the inventory question: every document of every source, with the chunk
+    # count and the summed token counters per identity -- and no chunk text
+    store = FakeStore([
+        _point("p1", path="src/b.py", chunk=0, token_count=5),
+        _point("p2", path="src/b.py", chunk=1, token_count=7),
+        _point("p3", path="src/a.py", chunk=0, token_count=3,
+               source="youtrack", repo="youtrack.tamir.rs", kind="issue",
+               title="RAG-1"),
+    ], matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents/list", json={}, headers=HEADERS)
+    assert r.status_code == 200
+    body = r.json()
+    # p1 + p2 are the two chunks of ONE document: three points, two identities
+    assert body["total"] == 2
+    assert body["scanned_points"] == 3
+    assert body["next_offset"] is None
+    assert body["limit"] == 100 and body["offset"] == 0  # the defaults echo
+    # the deterministic order: (source, repo, path)
+    keys = [(d["source"], d["repo"], d["path"]) for d in body["documents"]]
+    assert keys == [("git", "org/repo", "src/b.py"),
+                    ("youtrack", "youtrack.tamir.rs", "src/a.py")]
+    b = body["documents"][0]
+    assert b["chunks"] == 2 and b["tokens"] == 12  # 5 + 7
+    assert b["kind"] == "code" and b["title"] == "src/b.py"
+    assert "text" not in b  # the inventory never carries the chunk text
+    # the scan reads the payload field selection, not the full payloads
+    assert store.scroll_calls[0]["with_payload"] == documents_svc._LIST_FIELDS
+
+
+def test_list_documents_pagination_walks_the_whole_list(client, monkeypatch):
+    # five documents, a two-item page window and a two-point scroll page:
+    # walking next_offset must cover the whole list once, in order
+    points = [_point(f"p{i}", path=f"src/{i}.py", chunk=0, token_count=1)
+              for i in range(5)]
+    store = FakeStore(points, pages=2, matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+    seen: list[str] = []
+    offset = 0
+    rounds = 0
+    while True:
+        body = client.post("/documents/list",
+                           json={"limit": 2, "offset": offset},
+                           headers=HEADERS).json()
+        seen.extend(d["path"] for d in body["documents"])
+        assert body["total"] == 5  # the total is the whole inventory, always
+        rounds += 1
+        if body["next_offset"] is None:
+            break
+        offset = body["next_offset"]
+        assert rounds < 10
+    assert seen == [f"src/{i}.py" for i in range(5)]
+    # an offset beyond the end is an honest empty window
+    body = client.post("/documents/list",
+                       json={"limit": 2, "offset": 99}, headers=HEADERS).json()
+    assert body["documents"] == [] and body["next_offset"] is None
+
+
+def test_list_documents_filters_and_invalid_value_400(client, monkeypatch):
+    store = FakeStore([
+        _point("p1", path="docs/API.md", kind="code"),
+        _point("p2", path="docs/INDEXING.md", kind="code"),
+        _point("p3", path="rag-x.py", kind="code"),
+        _point("p4", path="RAG-1", source="youtrack",
+               repo="youtrack.tamir.rs", kind="issue", title="RAG-1"),
+    ], matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+
+    def total(**filters):
+        r = client.post("/documents/list", json={"filters": filters},
+                        headers=HEADERS)
+        assert r.status_code == 200
+        return r.json()["total"]
+
+    assert total() == 4  # no filters: the whole inventory
+    assert total(source="youtrack") == 1
+    assert total(kind="issue") == 1
+    assert total(path_prefix="docs/") == 2  # the prefix match, like /search
+    assert total(source="git", path_prefix="docs/") == 2
+    # an invalid filter value is a 400 (the /search pattern), before the scan
+    r = client.post("/documents/list",
+                    json={"filters": {"history": "nope"}}, headers=HEADERS)
+    assert r.status_code == 400
+    assert "history" in r.json()["detail"]
+
+
+def test_list_documents_history_points_need_explicit_scope(client, monkeypatch):
+    # the default history scope excludes history points (the /search default)
+    store = FakeStore([
+        _point("p1", path="src/a.py", chunk=0),
+        _point("p2", path="src/a.py", chunk=0, is_history=True, branch="old"),
+        _point("p3", path="src/b.py", chunk=0, is_history=True),
+    ], matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents/list", json={}, headers=HEADERS).json()
+    assert body["total"] == 1
+    assert body["scanned_points"] == 1
+    assert body["documents"][0]["chunks"] == 1
+    # history=all includes them: the same identity merges, the counts sum
+    body = client.post("/documents/list",
+                       json={"filters": {"history": "all"}},
+                       headers=HEADERS).json()
+    assert body["total"] == 2
+    assert body["scanned_points"] == 3
+    a = next(d for d in body["documents"] if d["path"] == "src/a.py")
+    assert a["chunks"] == 2
+
+
+def test_list_documents_scoped_key_sees_only_its_own_kb(client, tmp_path,
+                                                        monkeypatch):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "team-a", "key": TEAM_A_KEY, "kb": ["team-a"]},
+    ])
+    store = FakeStore([
+        _point("p-a", path="src/a.py", kb="team-a"),
+        _point("p-b", path="src/b.py", kb="team-b"),
+    ], matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents/list", json={},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["total"] == 1
+    assert body["documents"][0]["path"] == "src/a.py"
+    # the forced kb clause rode the scroll (the /search scope pattern)
+    must = store.scroll_calls[0]["flt"]["must"]
+    assert {"key": "kb", "match": {"any": ["team-a"]}} in must
+
+
+def test_list_documents_explicit_out_of_scope_filter_is_403(client, tmp_path,
+                                                            monkeypatch):
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "git-only", "key": TEAM_B_KEY, "source": ["git"]},
+    ])
+    store = FakeStore([], matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents/list",
+                    json={"filters": {"source": "youtrack"}},
+                    headers=_headers(TEAM_B_KEY))
+    assert r.status_code == 403
+    assert "source" in r.json()["detail"]
+    assert store.scroll_calls == []  # decided before any storage read
+
+
+def test_list_documents_empty_corpus_is_an_empty_list(client, monkeypatch):
+    monkeypatch.setattr(deps, "STORE", FakeStore([], matcher=_matches_full))
+    r = client.post("/documents/list", json={}, headers=HEADERS)
+    assert r.status_code == 200  # never an error
+    body = r.json()
+    assert body["documents"] == [] and body["total"] == 0
+    assert body["next_offset"] is None and body["scanned_points"] == 0
+
+
+def test_list_documents_require_key(client):
+    assert client.post("/documents/list", json={}).status_code == 401
+    assert client.post("/documents/list", json={},
+                       headers={"x-api-key": "wrong"}).status_code == 401
+
+
+def test_list_documents_store_failure_is_502(client, monkeypatch):
+    store = FakeStore([], error=QdrantError("POST",
+                                            "/collections/code/points/scroll",
+                                            500, "boom"),
+                      matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+    r = client.post("/documents/list", json={}, headers=HEADERS)
+    assert r.status_code == 502
+    assert "qdrant 500" in r.json()["detail"]
+
+
+def test_list_documents_malformed_page_is_502(client, monkeypatch):
+    monkeypatch.setattr(deps, "STORE",
+                        BrokenStore({"result": {"points": "nope"}}))
+    r = client.post("/documents/list", json={}, headers=HEADERS)
+    assert r.status_code == 502
+    assert "malformed" in r.json()["detail"]
+
+
+def test_list_documents_clamps_limit_and_offset(client, monkeypatch):
+    monkeypatch.setattr(deps, "STORE", FakeStore([], matcher=_matches_full))
+    body = client.post("/documents/list", json={"limit": 0, "offset": -5},
+                       headers=HEADERS).json()
+    assert body["limit"] == 1 and body["offset"] == 0
+    body = client.post("/documents/list", json={"limit": 99999},
+                       headers=HEADERS).json()
+    assert body["limit"] == settings.DOCUMENT_LIST_LIMIT_MAX
+
+
+def test_list_documents_tenant_fanout_merges_identities(client, tmp_path,
+                                                        monkeypatch):
+    # a two-kb key fans out over both tenant collections; one identity in
+    # both merges into one entry with the summed chunk counts, and the same
+    # point id (content-addressed) dedups
+    monkeypatch.setattr(config, "TENANT_ISOLATION", True)
+    _scoped_acl(monkeypatch, tmp_path, [
+        {"name": "alpha", "key": TEAM_A_KEY, "kb": ["team-a", "team-b"]},
+    ])
+    store = TenantFakeStore({
+        tenant.tenant_collection("team-a"): [
+            _point("p1", path="src/a.py", kb="team-a", token_count=4),
+            _point("p2", path="src/a.py", kb="team-a", token_count=6)],
+        tenant.tenant_collection("team-b"): [
+            _point("p1", path="src/a.py", kb="team-b", token_count=4),
+            _point("p3", path="src/c.py", kb="team-b", token_count=1)],
+        tenant.tenant_collection("team-z"): [
+            _point("p-x", path="src/z.py", kb="team-z", token_count=9)],
+    }, matcher=_matches_full)
+    monkeypatch.setattr(deps, "STORE", store)
+    body = client.post("/documents/list", json={},
+                       headers=_headers(TEAM_A_KEY)).json()
+    assert body["total"] == 2  # src/a.py + src/c.py; the foreign kb is absent
+    a = next(d for d in body["documents"] if d["path"] == "src/a.py")
+    # p1 dedups by its content-addressed id across the collections (the same
+    # chunk text): the identity counts the UNIQUE chunks p1 + p2, tokens 4 + 6
+    assert a["chunks"] == 2 and a["tokens"] == 10
+    assert [c["collection"] for c in store.scroll_calls] == [
+        tenant.tenant_collection("team-a"),
+        tenant.tenant_collection("team-b")]

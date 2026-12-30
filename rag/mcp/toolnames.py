@@ -12,6 +12,7 @@ TOOL_NAMES = (
     "search_code", "list_repos", "search", "search_issues", "search_test_cases",
     "search_documents", "search_logs", "list_sources", "list_knowledge_bases",
     "get_index_status", "get_source_status", "get_document", "get_related",
+    "list_documents",
     # Agent memory (lessons learned): thin proxies over the /lessons* REST
     # surface. Registered always -- with the feature off on the api side the
     # paths do not exist and every call degrades with the API error.

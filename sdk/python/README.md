@@ -278,6 +278,11 @@ passed/outcome/links/tags (сам kind полезными данными не с
 (`list[dict]`), без обвязочных полей `tokens`, `budget` и остальных.
 `metrics_prometheus()` возвращает сырой текст в формате Prometheus (те же
 числа, что и `metrics()`), поэтому `json.loads()` к нему применять не нужно.
+`list_documents(filters=None, limit=None, offset=None)` — постраничный
+инвентарь проиндексированных документов (`POST /documents/list`): фильтры
+как у поиска, `total` по всему инвентарю и `next_offset` для continuation
+(`None` в конце); скоупы ключа применяются на стороне сервера, как и у
+`/search`.
 
 ## Мост и MCP-клиент (доставка из CLI-агентов)
 

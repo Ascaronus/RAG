@@ -1,8 +1,13 @@
-"""The document surface: full-document extraction and related documents.
+"""The document surface: full-document extraction, the document inventory
+and related documents.
 
 ``POST /documents`` assembles ONE indexed document from its chunks (scroll by
 source/path[/repo] over the dense collections of the key's scope, pages joined
 in chunk order), so a client can read a whole file instead of its fragments.
+``POST /documents/list`` answers the inventory question: WHICH documents are
+indexed (a full paginated list over every configured source, the same filter
+keys as ``/search``) -- the surface that replaces reaching for the storage
+directly when the answer must cover everything, not just the search top-k.
 ``POST /documents/related`` answers two questions about one document: which
 files it links to / are linked by (the link graph, git only) and which
 documents are similar (the search pipeline reused as a library -- the epic
@@ -26,6 +31,14 @@ Design notes:
   point id (``next_page_offset``), page size 256, until an empty page, the
   end of the document, or the character cap is reached (then the document is
   reported ``truncated``);
+- the list surface (``run_list_documents``) scans every chunk of the scoped
+  collections with a payload FIELD SELECTION (the inventory never needs the
+  chunk text), aggregates one entry per (source, repo, path) identity with
+  the chunk count and the summed token counters, and pages the deterministically
+  sorted result (source, repo, path) with an integer offset/limit window --
+  the filter is ``services.filters.build_filter`` (the /search keys, the key
+  scope and the default history exclusion come from the one shared code
+  path); a page beyond the end is an honest empty window, not an error;
 - a Qdrant failure or a malformed scroll page is a 502 (the search pattern:
   the error text is redacted); an empty result is NOT an error --
   ``found: false`` with a null document, the search-style empty answer;
@@ -43,6 +56,7 @@ from rag import config, tenant
 from rag.acl import AclError, ScopeError, check_scope, principal_clauses
 from rag.api import deps, settings
 from rag.api.schemas import SearchRequest
+from rag.api.services import filters as filters_svc
 from rag.api.services import search as search_svc
 from rag.qdrant import QdrantError
 
@@ -58,6 +72,12 @@ _DOC_FIELDS = frozenset({
     "source", "repo", "path", "kind", "title", "url", "commit",
     "text", "chunk", "token_count",
 })
+
+# The list surface reads ONLY the identity/size fields of every chunk (the
+# inventory never needs the chunk text): the field selection keeps the scan
+# light on both store backends (the Qdrant payload_selector / the sqlite
+# projection both accept a field list for scroll).
+_LIST_FIELDS = ["source", "repo", "path", "kind", "title", "url", "token_count"]
 
 
 def _effective_max_chars(max_chars) -> int:
@@ -95,17 +115,20 @@ def _doc_filter(source: str, path: str, repo: str | None,
     return {"must": must}
 
 
-def _scroll_page(coll: str, flt: dict, offset, page_size: int) -> tuple[list[dict], object]:
+def _scroll_page(coll: str, flt: dict, offset, page_size: int,
+                 with_payload=True) -> tuple[list[dict], object]:
     """One scroll page of one collection: ``(points, next offset)``; 502 on a broken page.
 
     ``offset`` follows the Qdrant contract (the last seen point id, exclusive).
-    A QdrantError becomes a redacted 502; a response without a ``points`` list
-    is a malformed page and the same 502 -- an empty ``points`` list is a
-    legal page (the document simply ended), not corruption.
+    ``with_payload`` is the store projection (True / a field list / False --
+    both backends accept the shapes). A QdrantError becomes a redacted 502; a
+    response without a ``points`` list is a malformed page and the same 502 --
+    an empty ``points`` list is a legal page (the document simply ended), not
+    corruption.
     """
     try:
         res = deps.STORE.scroll(coll, flt=flt, limit=page_size,
-                                with_payload=True, offset=offset)
+                                with_payload=with_payload, offset=offset)
     except QdrantError as e:
         raise HTTPException(status_code=502, detail=deps.qdrant_error(e)) from None
     result = (res or {}).get("result")
@@ -160,6 +183,14 @@ def _token_total(chunks: list[dict]) -> int:
         except (TypeError, ValueError):
             continue  # a malformed counter is not the document's fault
     return total
+
+
+def _payload_tokens(payload: dict) -> int:
+    """The token_count of ONE chunk payload (a malformed counter is zero)."""
+    try:
+        return int(payload.get("token_count") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _chunk_no(point: dict) -> int:
@@ -262,6 +293,99 @@ def run_document(source: str, path: str, repo: str | None = None,
     if cap_reached and not document["truncated"]:
         document["truncated"] = True
     return {"found": True, "document": document}
+
+
+def run_list_documents(filters=None, limit=None, offset=None,
+                       principal=None) -> dict:
+    """``POST /documents/list``: the paginated inventory of indexed documents.
+
+    The completeness answer the search surface cannot give: every document of
+    every configured source, not a top-k. The scan walks the dense collections
+    of the key's scope (the same fan-out as ``/documents``) with the payload
+    field selection ``_LIST_FIELDS`` (no chunk text), dedups chunks by point id
+    and aggregates one entry per (source, repo, path) identity: ``chunks``
+    counts the unique chunks, ``tokens`` sums their ``token_count``.
+
+    The filter is ``services.filters.build_filter`` -- the /search keys
+    (source, repo, kind, path_prefix, kb, history, ...), the repository
+    allow-list and the key scope come from the one shared code path: an
+    explicit out-of-scope value is a 403 decided before any storage read, a
+    scoped key without an explicit filter gets forced clauses, and the default
+    history scope excludes history points (``history: all`` includes them).
+
+    The aggregated list is sorted deterministically by (source, repo, path)
+    and paged with an integer ``offset``/``limit`` window: ``next_offset`` is
+    the index of the next page or None at the end; an offset beyond the end is
+    an honest empty window. ``total`` always reports the whole (scoped,
+    filtered) inventory, ``scanned_points`` the chunks the scan walked. A Qdrant
+    failure or a malformed page is a 502 (the search pattern, redacted); an
+    empty corpus is a 200 with an empty list, never an error.
+    """
+    limit = max(1, min(int(limit if limit is not None else 100),
+                       settings.DOCUMENT_LIST_LIMIT_MAX))
+    offset = max(0, int(offset or 0))
+    try:
+        flt = filters_svc.build_filter(filters, settings.RAG_REPOS, principal)
+    except ScopeError as e:
+        # the /search pattern: an explicit out-of-scope value is a 403,
+        # decided before any storage read
+        raise HTTPException(status_code=403, detail=str(e)) from None
+    except ValueError as e:
+        # an invalid filter value (history/date shape) is a 400, like /search
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    docs: dict[tuple[str, str, str], dict] = {}
+    seen_ids: set[str] = set()
+    scanned = 0
+    # fan-out over the principal's dense collections (the /documents tenant
+    # pattern): chunk ids are content-addressed, so the same chunk in several
+    # collections dedups naturally; one identity across collections merges
+    for coll in _doc_collections(principal):
+        page_offset = None
+        while True:
+            page, next_offset = _scroll_page(coll, flt, page_offset, _PAGE_SIZE,
+                                             with_payload=_LIST_FIELDS)
+            for point in page:
+                pid = str(point.get("id"))
+                if pid in seen_ids:
+                    continue  # the same chunk in several collections: once
+                seen_ids.add(pid)
+                scanned += 1
+                pl = point.get("payload") or {}
+                key = (pl.get("source") or "", pl.get("repo") or "",
+                       pl.get("path") or "")
+                entry = docs.get(key)
+                if entry is None:
+                    docs[key] = {
+                        "source": key[0],
+                        "repo": key[1],
+                        "path": key[2],
+                        "kind": pl.get("kind") or "",
+                        "title": pl.get("title") or "",
+                        "url": pl.get("url") or "",
+                        "chunks": 1,
+                        "tokens": _payload_tokens(pl),
+                    }
+                else:
+                    entry["chunks"] += 1
+                    entry["tokens"] += _payload_tokens(pl)
+            if not page:
+                break  # the collection ended
+            if not next_offset:
+                break  # this was the last page: the inventory is complete
+            page_offset = next_offset
+    items = sorted(docs.values(),
+                   key=lambda d: (d["source"], d["repo"], d["path"]))
+    total = len(items)
+    window = items[offset:offset + limit]
+    next_page = offset + limit
+    return {
+        "documents": window,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "next_offset": next_page if next_page < total else None,
+        "scanned_points": scanned,
+    }
 
 
 def _graph_edges(repo: str, path: str, cap: int, principal=None) -> list[dict]:

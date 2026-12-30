@@ -1,4 +1,5 @@
-"""POST /documents and POST /documents/related: the document surface.
+"""POST /documents, POST /documents/list and POST /documents/related: the
+document surface.
 
 Style mirrors routes/search.py: the key check, the request channel from the
 ``X-RAG-Channel`` header (an untrusted label, sanitized before it reaches any
@@ -24,6 +25,19 @@ class DocumentRequest(BaseModel):
     max_chars: int | None = None
 
 
+class DocumentsListRequest(BaseModel):
+    """POST /documents/list body: the filter dict + the pagination window.
+
+    ``filters`` carries the /search filter keys (source, repo, kind,
+    path_prefix, kb, history, ...); ``limit``/``offset`` page the
+    deterministically sorted inventory (the service clamps both).
+    """
+
+    filters: dict | None = None
+    limit: int = 100
+    offset: int = 0
+
+
 class RelatedRequest(BaseModel):
     """POST /documents/related body: the same identifier + a section limit."""
 
@@ -44,6 +58,15 @@ def get_document(request: Request, req: DocumentRequest):
     return documents_svc.run_document(req.source, req.path, repo=req.repo,
                                       max_chars=req.max_chars,
                                       principal=principal)
+
+
+@router.post("/documents/list")
+def list_documents(request: Request, req: DocumentsListRequest):
+    principal = check_key(request)
+    return documents_svc.run_list_documents(filters=req.filters,
+                                            limit=req.limit,
+                                            offset=req.offset,
+                                            principal=principal)
 
 
 @router.post("/documents/related")

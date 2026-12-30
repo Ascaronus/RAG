@@ -6,11 +6,11 @@ Transport:
   stdio — MCP_TRANSPORT=stdio, the process is launched by the client agent and talks
           to the API over the network, exposing nothing externally.
 
-Tools: 13 read-only retrieval/status/document tools plus the 5 agent-memory
+Tools: 14 read-only retrieval/status/document tools plus the 6 agent-memory
 lesson tools (save_lesson/search_lessons/update_lesson/invalidate_lesson/
-confirm_lesson, ADR-0004; RAG_MCP_TOOLS selects a subset), two resources
-(rag://status, rag://sources) and two prompts (investigate_issue,
-explore_repo). No generation: only fragments.
+confirm_lesson/report_lesson_feedback, ADR-0004; RAG_MCP_TOOLS selects a
+subset), two resources (rag://status, rag://sources) and two prompts
+(investigate_issue, explore_repo). No generation: only fragments.
 
 Client identity (TB-59 phase 2): the client presents its own RAG API key
 (Authorization: Bearer <key> or X-API-Key on streamable-http requests,
@@ -728,16 +728,20 @@ def get_source_status(source: str = "") -> str:
 
 
 # ---------------- document surface ---------------------------------------------
-# The two document tools (phase 3): the full document by source+path and its
-# related documents. Both answer with a readable text render; a REST failure
-# becomes a plain text line, never an exception in the MCP client -- the tool
-# surface degrades honestly (the resources keep their propagate-on-error
-# contract, which is a different one).
+# The three document tools (phase 3): the full document by source+path, the
+# paginated document inventory and the related documents. All answer with a
+# readable text render; a REST failure becomes a plain text line, never an
+# exception in the MCP client -- the tool surface degrades honestly (the
+# resources keep their propagate-on-error contract, which is a different one).
 
 # The related-limit cap mirrors the API constant (rag.api.settings.
 # DOCUMENT_RELATED_LIMIT_MAX); the MCP server is a separate deployment and
 # must not import the api settings, so the value is repeated here.
 _RELATED_LIMIT_MAX = 50
+
+# The list page cap mirrors the API constant (rag.api.settings.
+# DOCUMENT_LIST_LIMIT_MAX); same separate-deployment reason as above.
+_LIST_LIMIT_MAX = 1000
 
 
 def _wrap_document_untrusted(rendered: str, doc: dict) -> str:
@@ -869,6 +873,72 @@ def get_related(source: str, path: str, repo: str = "", limit: int = 8) -> str:
     except RuntimeError as e:
         return f"Related lookup failed: {e}"
     return _render_related(res)
+
+
+def _render_document_list(res: dict) -> str:
+    """Render a /documents/list response: a header, one compact line per doc.
+
+    The header carries the page window and the whole-inventory total; every
+    line stays an inventory record (source, repo, path, kind, chunk and token
+    sizes, title). ``next_offset`` continues the list; an empty page is the
+    honest empty line, never an error.
+    """
+    res = res or {}
+    docs = res.get("documents") or []
+    total = res.get("total", 0)
+    if not docs:
+        return f"No documents matched (total: {total})."
+    lines = [f"{len(docs)} of {total} documents (offset {res.get('offset', 0)}):"]
+    for d in docs:
+        bits: list[str] = []
+        if d.get("kind"):
+            bits.append(d["kind"])
+        bits.append(f"{d.get('chunks', 0)} chunks")
+        bits.append(f"{d.get('tokens', 0)} tokens")
+        line = (f"  {d.get('source', '?')}  {d.get('repo') or '-'}  "
+                f"{d.get('path', '?')}  ({', '.join(bits)})")
+        if d.get("title"):
+            line += f"  {d['title']}"
+        lines.append(line)
+    next_offset = res.get("next_offset")
+    if next_offset is not None:
+        lines.append(f"More documents: offset={next_offset}")
+    return "\n".join(lines)
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="List indexed documents",
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+))
+def list_documents(source: str = "", repo: str = "", kind: str = "",
+                   path_prefix: str = "", limit: int = 100, offset: int = 0) -> str:
+    """The full paginated list of indexed documents (the inventory).
+
+    ``source``/``repo``/``kind``/``path_prefix`` narrow the list (the same
+    filter keys as the search surface); ``limit`` (1..1000) and ``offset``
+    page the deterministically sorted documents; the header reports the page
+    window and ``total`` the whole inventory, "More documents: offset=N"
+    continues the list. Key scopes apply like everywhere else. Full
+    reference: docs/MCP.md.
+    """
+    payload: dict = {"limit": max(1, min(int(limit), _LIST_LIMIT_MAX)),
+                     "offset": max(0, int(offset))}
+    filters: dict = {}
+    for key, value in (("source", source), ("repo", repo), ("kind", kind),
+                       ("path_prefix", path_prefix)):
+        value = (value or "").strip()
+        if value:
+            filters[key] = value
+    if filters:
+        payload["filters"] = filters
+    try:
+        res = _api("/documents/list", payload)
+    except RuntimeError as e:
+        return f"Document list failed: {e}"
+    return _render_document_list(res)
 
 
 # ---------------- agent memory / lessons learned (ADR-0004) ---------------------

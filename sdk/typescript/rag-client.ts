@@ -11,9 +11,10 @@
  *   }
  *
  * The client is a thin wrapper over the REST contract: POST /search,
- * POST /status, GET /health, GET /metrics, GET /metrics/prometheus, and the
- * agent-memory surface (POST /lessons, /lessons/search, /lessons/update,
- * /lessons/confirm, /lessons/invalidate, /lessons/feedback -- enabled on the
+ * POST /status, GET /health, GET /metrics, GET /metrics/prometheus, the
+ * document inventory (POST /documents/list), and the agent-memory surface
+ * (POST /lessons, /lessons/search, /lessons/update, /lessons/confirm,
+ * /lessons/invalidate, /lessons/feedback -- enabled on the
  * server with RAG_LESSONS_ENABLED). Every request carries the x-api-key
  * header and the X-RAG-Channel marker (runs in Node 18+, Deno, Bun and
  * modern browsers with fetch).
@@ -99,6 +100,43 @@ export interface SearchOptions {
   hybrid?: boolean;
   /** Retrieval provider names to search (the plan's default when omitted). */
   providers?: string[];
+}
+
+// -- document inventory ---------------------------------------------------------
+
+/** One indexed document of POST /documents/list (the REST JSON shape, verbatim). */
+export interface DocumentEntry {
+  source: string;
+  repo: string;
+  path: string;
+  kind: string;
+  title: string;
+  url: string;
+  /** Unique chunks of this document in the index. */
+  chunks: number;
+  /** Summed token_count of its chunks. */
+  tokens: number;
+}
+
+export interface DocumentListResponse {
+  documents: DocumentEntry[];
+  /** The whole (filtered, scoped) inventory size. */
+  total: number;
+  limit: number;
+  offset: number;
+  /** Offset of the next page; null at the end. */
+  next_offset: number | null;
+  /** Chunks the scan walked (unique per point id). */
+  scanned_points: number;
+}
+
+export interface ListDocumentsOptions {
+  /** The /search filter keys (source, repo, kind, path_prefix, ...). */
+  filters?: Record<string, unknown>;
+  /** Page size (1..1000; the server default is 100). */
+  limit?: number;
+  /** Position in the deterministically sorted list (server default 0). */
+  offset?: number;
 }
 
 // -- agent memory (lessons) ---------------------------------------------------
@@ -345,6 +383,22 @@ export class RagClient {
   /** GET /metrics/prometheus — same numbers as /metrics in Prometheus text exposition format. */
   metricsPrometheus(): Promise<string> {
     return this.requestText("GET", "/metrics/prometheus");
+  }
+
+  // -- document inventory ---------------------------------------------------------
+
+  /** POST /documents/list — the paginated inventory of indexed documents.
+   *
+   * Walk the list with ``next_offset`` (``null`` at the end); ``total`` is
+   * the whole filtered inventory. The key's scopes apply server-side
+   * exactly as for /search.
+   */
+  listDocuments(opts: ListDocumentsOptions = {}): Promise<DocumentListResponse> {
+    const body: Record<string, unknown> = {};
+    if (opts.filters !== undefined) body.filters = opts.filters;
+    if (opts.limit !== undefined) body.limit = opts.limit;
+    if (opts.offset !== undefined) body.offset = opts.offset;
+    return this.request<DocumentListResponse>("POST", "/documents/list", body);
   }
 
   // -- agent memory (lessons) ---------------------------------------------------
