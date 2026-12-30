@@ -976,7 +976,9 @@ tenant-пары (`planned_kbs` = значения `RAG_KB_MAP` + `RAG_KB_DEFAULT
 ### Квоты, бэкапы и сервисное решение
 
 **Квоты и лимиты (пункт 4 состава эпика).** Защита «шумного соседа»:
-`RAG_RATE_LIMIT_RPM` (запросов в минуту на principal'а, `/search` и `/status`,
+`RAG_RATE_LIMIT_RPM` (запросов в минуту на principal'а — `/search`, `/status`,
+документная поверхность (`/documents`, `/documents/list`,
+`/documents/related`) и пути `/lessons*` при включённой памяти;
 превышение — 429 + `Retry-After`), `RAG_QUOTA_TOKENS_PER_DAY` (токенов ответа
 на principal'а в сутки UTC; при исчерпании запрос отклоняется 429 до
 эмбеддинга) и `RAG_TENANT_MAX_POINTS` (максимум точек в dense-коллекции

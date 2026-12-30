@@ -115,8 +115,9 @@ LLM-клиента: в них может попадать любой текст 
   абзац-предупреждение в начало — агент ведёт в недоверенный контент с
   первого шага;
 - **Не маркируются**: строка пустого результата (это служебный текст
-  сервера, не контент документов) и ресурсы `rag://status`/`rag://sources`
-  (только метаданные индекса).
+  сервера, не контент документов), ресурсы `rag://status`/`rag://sources`
+  и списки-инвентари `list_documents`/`get_related` (метаданные индекса:
+  source/repo/path/kind и счётчики, не текст документов).
 
 При выключенном флаге (дефолт) вывод байт-в-байт прежний. Маркировка —
 сигнал клиенту, а не гарантия защиты: она не заменяет правил поведения
@@ -447,15 +448,15 @@ list_documents(source: str = "", repo: str = "", kind: str = "",
 строка `More documents: offset=N`. Пустой результат — честная строка
 `No documents matched (total: M).`, не ошибка.
 
-Пример вызова: `list_documents(source="youtrack", limit=50)`.
+Пример вызова: `list_documents(source="youtrack", limit=2)`.
 
 Пример вывода:
 
 ```
-2 of 122 documents (offset 0):
-  youtrack  youtrack.tamir.rs  RAG-70  (issue, 1 chunks, 310 tokens)  RAG-70
-  youtrack  youtrack.tamir.rs  RAG-71  (issue, 1 chunks, 280 tokens)  RAG-71
-More documents: offset=50
+2 of 52 documents (offset 0):
+  youtrack  youtrack.example.com  ABC-123  (issue, 12 chunks, 961 tokens)  Заголовок примера задачи
+  youtrack  youtrack.example.com  ABC-124  (issue, 17 chunks, 1310 tokens)  Заголовок второй задачи
+More documents: offset=2
 ```
 
 ### Инструменты памяти агентов
