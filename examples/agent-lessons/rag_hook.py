@@ -434,6 +434,18 @@ def _report(cli: str, result) -> int:
     never secrets: the collector scrubs the events before the queue, and
     the status carries only the delivered draft fields.
     """
+    # The suggestion carries the scrubbed lesson title/excerpt, which may
+    # be non-ASCII. On Windows a piped stdout uses the legacy locale
+    # encoding (cp1251/cp1252): printing raw non-ASCII there raises
+    # UnicodeEncodeError and the suggestion would be lost (the hook's
+    # never-raise contract swallows it, exit 0, no output). backslashreplace
+    # escapes the unprintable code points instead, so the line always
+    # reaches the CLI. The guard keeps a test capture stream (which may lack
+    # reconfigure) untouched.
+    try:
+        sys.stdout.reconfigure(errors="backslashreplace")
+    except Exception:  # noqa: BLE001 - a capture stream may lack reconfigure
+        pass
     stdout = getattr(result, "stdout", "") or ""
     status = None
     raw_line = ""
@@ -464,7 +476,7 @@ def _report(cli: str, result) -> int:
     if cli == "codex":
         # Codex: plain text on the Stop stdout is invalid, JSON only
         # (systemMessage is the supported channel for this event)
-        print(json.dumps({"systemMessage": suggestion}, ensure_ascii=False))
+        print(json.dumps({"systemMessage": suggestion}, ensure_ascii=True))
     else:
         # claude-code / gemini: one plain-text line; extra output is ignored
         # (the Gemini CLI treats non-JSON stdout as a systemMessage)

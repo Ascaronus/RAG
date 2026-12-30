@@ -160,11 +160,11 @@ test("classifyLessonToolEvent: confirm/invalidate/update are resolution markers"
   })
   assert.deepEqual(confirmed, { kind: "resolve", ids: [ID_A] })
 
-  // the id may only be visible in the input (the output is generic)
+  // a successful invalidate renders "Lesson <id> invalidated" -> resolve
   const invalidated = classifyLessonToolEvent({
     tool: "invalidate_lesson",
     input: { id: ID_B, reason: "wrong scope" },
-    output: "Lesson not found / not visible.",
+    output: "Lesson " + ID_B + " invalidated (status=revoked).",
   })
   assert.deepEqual(invalidated, { kind: "resolve", ids: [ID_B] })
 
@@ -178,6 +178,35 @@ test("classifyLessonToolEvent: confirm/invalidate/update are resolution markers"
     },
   })
   assert.deepEqual(kept, { kind: "resolve", ids: [ID_A] })
+
+  // the id may be visible only in the input when the host HIDES the output
+  // (schema drift): no positive line and no error sign -> the input id is
+  // the best-effort fallback so the marker still works on a drifted host
+  const hidden = classifyLessonToolEvent({
+    tool: "invalidate_lesson",
+    input: { id: ID_B },
+    output: "",
+  })
+  assert.deepEqual(hidden, { kind: "resolve", ids: [ID_B] })
+})
+
+test("classifyLessonToolEvent: a FAILED lesson call does not resolve", () => {
+  // M1: resolution is the only destructive plugin action, so it must not
+  // fire without positive evidence. The record is not there / not visible:
+  // the input carries the id, but there is no "Lesson <id>" line -> the
+  // reminder is NOT dropped on a guess (it stays until confirm/invalidate
+  // succeeds, or the throttled --reconcile confirms the server status).
+  assert.equal(classifyLessonToolEvent({
+    tool: "invalidate_lesson",
+    input: { id: ID_B },
+    output: "Lesson not found / not visible.",
+  }), null)
+  // an HTTP error body without status="error" (host schema drift): same
+  assert.equal(classifyLessonToolEvent({
+    tool: "confirm_lesson",
+    input: { id: ID_A },
+    output: "error: 403 Forbidden",
+  }), null)
 })
 
 test("classifyLessonToolEvent: errors, foreign tools and junk -> null", () => {
@@ -232,7 +261,12 @@ test("buildReminderBlock: repeats, describes, offers the three parts", () => {
 
 test("buildReminderBlock: id-only entry says where the content comes from", () => {
   const block = buildReminderBlock([{ id: ID_A }], { kb: "infra" })
-  assert.match(block, /saved directly via MCP/i)
+  // L4: the fallback wording must not claim the draft was "saved directly
+  // via MCP in this session" -- id-only entries also cover legacy storage
+  // records whose content was never in this session. It now points at
+  // search_lessons (status=draft) as the source of the content.
+  assert.match(block, /fetch the draft content via search_lessons/i)
+  assert.match(block, /status=draft/i)
   assert.ok(block.includes("kb=infra (proposed); repo: ask the owner"))
 })
 

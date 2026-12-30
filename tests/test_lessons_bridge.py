@@ -180,6 +180,42 @@ def test_enabled_task_end_delivers(monkeypatch, tmp_path, capsys):
     assert payload["event_id"].startswith("collector-")
 
 
+def test_status_line_is_ascii_with_nonascii_title(monkeypatch, tmp_path,
+                                                  capsys):
+    # H1 regression (RAG-73): a delivered draft may carry a non-ASCII
+    # title/excerpt (Cyrillic, CJK, emoji). On Windows a piped stdout uses
+    # the legacy locale encoding (cp1251/cp1252), where printing raw
+    # non-ASCII raises UnicodeEncodeError; main() swallows it (exit 0) and
+    # the whole status line is lost -- the saved draft would get NO reminder,
+    # silently. The status is printed with ensure_ascii=True, so the wire
+    # line stays pure ASCII (printable under any encoding) and the plugin's
+    # JSON.parse / the hook's json.loads decode the \uXXXX escapes back.
+    client = FakeClient()
+    queue = _setup(monkeypatch, tmp_path, client)
+    # "Урок про блокировку 你好 <globe>" built from escapes so this test
+    # source stays pure ASCII (the point: the status must survive a legacy
+    # Windows pipe encoding).
+    title = ("\u0423\u0440\u043e\u043a \u043f\u0440\u043e "
+             "\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u043a\u0443 "
+             "\u4f60\u597d \U0001f30d")
+    goal = ("\u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c "
+            "ASCII-\u0441\u0442\u0430\u0442\u0443\u0441 \u043c\u043e\u0441\u0442\u0430")
+    event = _task_end_event(event_id="ev-ascii", title=title, goal=goal)
+    assert bridge.main(["--enabled", "--json", "--queue", queue,
+                        "--event", json.dumps(event)]) == 0
+    raw = capsys.readouterr().out
+    line = next(ln for ln in raw.splitlines() if ln.startswith("{"))
+    # the wire line is pure ASCII and survives a legacy Windows pipe encoding
+    assert all(ord(ch) < 128 for ch in line), "status line must be ASCII"
+    line.encode("cp1251")  # raises UnicodeEncodeError if raw text leaked (H1)
+    line.encode("cp1252")
+    assert "\\u" in line  # the non-ASCII text is \uXXXX-escaped, not raw
+    # ... and decodes back to the exact title (round trip through the wire)
+    status = json.loads(line)
+    assert status["lessons"][0]["title"] == title
+    assert goal.split()[0] in status["lessons"][0]["excerpt"]
+
+
 # ---------------- 3) scrubbing end to end ---------------------------------------------------
 
 def test_scrubbing_reaches_payload_and_queue_only(monkeypatch, tmp_path,

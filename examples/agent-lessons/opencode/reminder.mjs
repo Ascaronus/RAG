@@ -252,11 +252,32 @@ export function classifyLessonToolEvent(event) {
     )
     const lower = toolName.toLowerCase()
     if (/(confirm|invalidate|update)_lesson/.test(lower)) {
-      const ids = [
-        ...extractLessonLineIds(outputText),
-        ...extractInputIds(inputText),
-      ]
-      return { kind: "resolve", ids: [...new Set(ids)] }
+      // Resolution is the plugin's only DESTRUCTIVE action (it drops the
+      // pending reminder), so it must not fire on a guess (RAG-73: a
+      // reminder is never lost, and never dropped while the record is
+      // still a draft).
+      // 1) POSITIVE evidence: the server rendered "Lesson <id>
+      //    confirmed / invalidated / updated" in the tool output.
+      const outputIds = extractLessonLineIds(outputText)
+      if (outputIds.length > 0) {
+        return { kind: "resolve", ids: [...new Set(outputIds)] }
+      }
+      // 2) The output shows an error (a failed call -- 403/500, "Lesson
+      //    not found / not visible", or a host schema drift that hides
+      //    status="error"): the draft is NOT resolved, keep reminding.
+      if (/(error|failed|fail|denied|forbidden|unauthorized|not found|not visible|exception|\b[45][0-9][0-9]\b)/i
+            .test(outputText)) {
+        return null
+      }
+      // 3) The output is hidden/generic (no positive line, no error sign):
+      //    fall back to the id the agent passed in the tool input. This is
+      //    best effort for a drifted host schema; on the verified CLI the
+      //    positive line in (1) is what normally resolves.
+      const inputIds = extractInputIds(inputText)
+      if (inputIds.length > 0) {
+        return { kind: "resolve", ids: [...new Set(inputIds)] }
+      }
+      return null
     }
     if (/save_lesson/.test(lower)) {
       // a duplicate save creates no record: nothing new to remind about
@@ -320,8 +341,8 @@ export function buildReminderBlock(entries, opts = {}) {
     const entry = normalizeEntry(raw)
     if (!entry) continue
     const title = entry.title ||
-      "(no title captured -- the draft was saved directly via MCP in " +
-      "this session; use the content you saved to describe it)"
+      "(no title captured -- fetch the draft content via search_lessons " +
+      "(status=draft) and describe it in human words)"
     const gist = entry.excerpt ? ` | gist: ${entry.excerpt}` : ""
     lines.push(
       `- id=${entry.id} | title: ${title}${gist} | scope proposal: ` +

@@ -415,7 +415,7 @@ def _reconcile(args, quiet) -> int:
             "enabled": True,
             "reconciled": len(results),
             "results": results,
-        }, ensure_ascii=False))
+        }, ensure_ascii=True))
     return 0
 
 
@@ -431,7 +431,7 @@ def _run(args, quiet) -> int:
                 "errors": 0, "pending": 0, "exhausted": 0, "rejected": 0,
                 "rejected_reasons": [], "lesson_ids": [], "lessons": [],
                 "note": "collector disabled",
-            }, ensure_ascii=False))
+            }, ensure_ascii=True))
         return 0
 
     events, reasons = _collect_events(args)
@@ -474,7 +474,16 @@ def _run(args, quiet) -> int:
         "note": NOTE,
     }
     if not quiet:
-        print(json.dumps(status, ensure_ascii=False))
+        # ensure_ascii=True: the status line is the machine-parsed wire
+        # format (the OpenCode plugin JSON.parses it, the CLI hook
+        # json.loads it). A delivered lesson carries a non-ASCII title /
+        # excerpt, and on Windows a piped stdout uses the legacy locale
+        # encoding (cp1251/cp1252): printing raw non-ASCII there raises
+        # UnicodeEncodeError, main() swallows it (exit 0) and the WHOLE
+        # status line is lost -- the saved draft would get no reminder,
+        # silently. Escaping to \uXXXX keeps the line pure ASCII (any
+        # encoding prints it); both parsers decode it back to the text.
+        print(json.dumps(status, ensure_ascii=True))
     return 0
 
 
