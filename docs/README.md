@@ -1,6 +1,6 @@
 # Документация RAG
 
-[Сайт RAG Engine](https://ragengine.dev/ru/) · [Примеры поиска](https://ragengine.dev/ru/#uses) · [README (English)](../README.md) · [README (Русский)](../README.ru.md)
+[Сайт RAG Engine](https://ragengine.dev/ru/) · [Примеры поиска](https://ragengine.dev/ru/#demo) · [README (English)](../README.md) · [README (Русский)](../README.ru.md)
 
 Выберите руководство в зависимости от вашей задачи. Если вы впервые запускаете RAG, начните с быстрого старта.
 
