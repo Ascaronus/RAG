@@ -24,9 +24,11 @@ from pathlib import Path
 from rag.indexer.settings import GITHUB_TOKEN, REPOS_DIR
 from rag.secrets import scrub_diagnostic
 
-# The restricted non-interactive git credential helper (RAG-45). Git invokes
-# it as ``sh -c "<helper>" <action>`` for every credential request of a
-# command started with ``-c credential.helper=!<helper>``. It answers ONLY
+# The restricted non-interactive git credential helper (RAG-45). For every
+# credential request of a command started with ``-c credential.helper=!<helper>``
+# git appends the action INSIDE the command string and runs it via the shell
+# (``sh -c "<helper> <action>"``, verified with GIT_TRACE on git 2.55): inside
+# the function ``$1`` is the action (get/store/erase). The helper answers ONLY
 # for github.com ``get`` requests and reads the token from the process
 # environment: the secret is never part of this string (command line), the
 # git config, a file or a trace. Any other host or action gets no answer, so
@@ -63,17 +65,25 @@ def _operation(args: tuple) -> str:
 
 
 def git(repo_dir: Path, *args: str, auth: bool = False) -> str:
-    """Run git in ``repo_dir``. ``auth=True`` adds the restricted credential
-    helper for network operations (clone/fetch) and is a no-op without a
-    token (public repos stay anonymous). The token itself only travels in the
-    helper's environment, never in ``args`` (RAG-45)."""
+    """Run git in ``repo_dir``. ``auth=True`` prepares network operations
+    (clone/fetch) for token authentication and disables terminal prompts;
+    without a token the command stays anonymous (public repos keep working).
+    With a token, any inherited credential helper (GCM etc.) is reset first
+    and the restricted one takes over, so the flow is deterministic. The
+    token itself only travels in the helper's environment, never in ``args``
+    (RAG-45)."""
     op = _operation(args)
     cmd = ["git", *args]
     env = None
-    tok = str(GITHUB_TOKEN or "")
-    if auth and tok:
-        cmd = ["git", "-c", f"credential.helper=!{_CREDENTIAL_HELPER}", *args]
-        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GITHUB_TOKEN": tok}
+    if auth:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        tok = str(GITHUB_TOKEN or "")
+        if tok:
+            # the helper config is added ONLY with a token: an empty password
+            # would break the anonymous clone of a public repo
+            cmd = ["git", "-c", "credential.helper=",
+                   "-c", f"credential.helper=!{_CREDENTIAL_HELPER}", *args]
+            env["GITHUB_TOKEN"] = tok
     try:
         r = subprocess.run(
             cmd, cwd=repo_dir, capture_output=True, text=True, timeout=600,

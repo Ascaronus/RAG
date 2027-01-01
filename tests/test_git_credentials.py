@@ -97,8 +97,9 @@ def test_git_auth_keeps_token_out_of_argv(tmp_path, monkeypatch):
     argv, env = cap.calls[0]
     cmdtext = " ".join(argv)
     _assert_no_marker(cmdtext)
-    # the mechanism is wired: restricted helper + no terminal prompt
-    assert "credential.helper=" in cmdtext
+    # the mechanism is wired: reset inherited helpers + restricted helper,
+    # and no terminal prompt
+    assert cmdtext.count("credential.helper=") == 2  # reset + ours
     assert "github.com" in cmdtext
     assert env is not None
     assert env.get("GIT_TERMINAL_PROMPT") == "0"
@@ -115,6 +116,9 @@ def test_git_without_token_stays_anonymous(tmp_path, monkeypatch):
     cmdtext = " ".join(argv)
     assert "credential.helper" not in cmdtext
     _assert_no_marker(cmdtext)
+    # prompts stay disabled even without a token (fail-fast, RAG-45 review)
+    assert env is not None
+    assert env.get("GIT_TERMINAL_PROMPT") == "0"
 
 
 def test_git_local_ops_carry_no_auth_config(tmp_path, monkeypatch):
