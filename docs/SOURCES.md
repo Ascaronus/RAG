@@ -15,43 +15,43 @@ RAG индексирует данные из внешних систем и пр
 
 | Источник | `source` в payload | Что извлекается | Коннектор |
 |---|---|---|---|
-| GitHub | `git` | Текстовые файлы репозиториев из `RAG_REPOS` (клон depth 50, дефолтная ветка) | ядро индексатора: `rag/indexer/sources/gitops.py`, `rag/indexer/sync.py` |
-| GitLab | `gitlab` | Текстовые файлы проектов из `GITLAB_PROJECTS` (дефолтная ветка, REST API v4; только расширения из `TEXT_EXTENSIONS`: `.py`, `.md`, `.yml`, `.json`, ... ) | `rag/indexer/sources/gitlab.py` |
-| Bitbucket | `bitbucket` | Текстовые файлы репозиториев из `BITBUCKET_WORKSPACES` (дефолтная ветка, REST API 2.0; только расширения из `TEXT_EXTENSIONS`) и pull requests состояний open/merged/declined с комментариями | `rag/indexer/sources/bitbucket.py` |
-| GitHub (issues/PR) | `github` | Issues и pull requests репозиториев из `GITHUB_REPOS` (REST API: state=all, сортировка по обновлению; текст карточки + последние 30 комментариев) | `rag/indexer/sources/github.py` |
-| Gitea | `gitea` | Issues и pull requests репозиториев из `GITEA_REPOS` или всех, видимых токену (REST API v1: state=all; текст карточки + первые 20 комментариев) | `rag/indexer/sources/gitea.py` |
-| Azure DevOps | `azure-devops` | Work items (WIQL + batch-эндпоинт полей) и pull requests с тредами комментариев из `AZURE_DEVOPS_PROJECTS`; исходный код не индексируется (репозитории клонируются через `RAG_REPOS`) | `rag/indexer/sources/azure_devops.py` |
-| YouTrack | `youtrack` | Задачи: номер, заголовок, статус, приоритет, severity, теги, даты, описание, последние 10 комментариев, custom fields | `rag/indexer/sources/youtrack.py` |
-| Вложения YouTrack | `youtrack-att` | PDF/Office-документы, прикреплённые к задачам (`.pdf`, `.docx`, `.xlsx`, `.pptx`), извлечённые в текст | `rag/indexer/sources/youtrack_att.py` |
-| Jira | `jira` | Задачи по JQL или проектам: summary, статус, labels, описание, последние 20 комментариев (ADF-формат разворачивается в обычный текст) | `rag/indexer/sources/jira.py` |
-| Confluence | `confluence` | Страницы по CQL или пространствам: storage XHTML → обычный текст | `rag/indexer/sources/confluence.py` |
-| Linear | `linear` | Issues воркспейса или команд из `LINEAR_TEAMS` (GraphQL): идентификатор, заголовок, состояние, приоритет, описание, последние 20 комментариев | `rag/indexer/sources/linear.py` |
-| Sentry | `sentry` | Issues организации (опционально с фильтром по проектам/запросу): заголовок, culprit, уровень, проект, число событий, first/last seen; ссылку даёт API (`permalink`) | `rag/indexer/sources/sentry.py` |
-| Kiwi TCMS | `kiwi` | TestCase (`TC-<id>`) и TestRun (`TR-<id>`): category, priority, текст кейса, шаги, ожидаемый результат, статусы исполнений | `rag/indexer/sources/kiwi.py` |
-| Qase | `qase` | Test cases проектов из `QASE_PROJECTS`: заголовок, описание, предусловия/постусловия, пронумерованные шаги (действие → ожидаемый результат), суита, метки enum'ов, custom fields | `rag/indexer/sources/qase.py` |
-| TestRail | `testrail` | Test cases проектов из `TESTRAIL_PROJECTS`: заголовок, суита, refs, метки type/priority, custom fields (предусловия, шаги, mission, goals) | `rag/indexer/sources/testrail.py` |
-| Логи | `logs` | Локальные лог-файлы по glob-маскам, разбитые на временные окна | `rag/indexer/sources/logs.py` |
-| Grafana Loki | `loki` | Строки логов по LogQL-селекторам из `LOKI_QUERIES` за окно ретроспекции (`LOKI_SINCE`): документ на запрос/поток/чанк по 500 строк | `rag/indexer/sources/loki.py` |
-| Elasticsearch | `elasticsearch` | Документы явно сконфигурированных индексов (`ELASTICSEARCH_INDICES`, scroll API): по документу на каждый hit, верхнеуровневые поля `_source` | `rag/indexer/sources/elastic.py` |
-| OpenSearch | `opensearch` | Тот же коннектор, что Elasticsearch (OpenSearch — форк ES 7.10); независимая серия переменных `OPENSEARCH_*` | `rag/indexer/sources/elastic.py` |
-| PostgreSQL | `postgres` | СХЕМА базы (не строки данных): по карточке на таблицу — колонки, типы, комментарии (фильтр `POSTGRES_SCHEMAS`; требует `psycopg2` в образе) | `rag/indexer/sources/postgres.py` |
-| MySQL | `mysql` | СХЕМА сервера (не строки данных): по карточке на таблицу — колонки, типы, комментарии, engine (требует `mysql-connector-python` в образе) | `rag/indexer/sources/mysql.py` |
-| Локальные файлы | `local` | Файлы на хосте индексатора по `RAG_LOCAL_PATHS`: текстовые/код-файлы и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/local_files.py` |
-| Obsidian | `obsidian` | Заметки хранилищ Obsidian из `OBSIDIAN_PATHS`: обход как у локальных файлов плюс извлечение wikilinks (`[[заметка]]`) в `meta` | `rag/indexer/sources/obsidian.py` |
-| Notion | `notion` | Страницы Notion из `NOTION_PAGES`: тело — рекурсивный обход блоков в markdown-подобный текст (заголовки, списки, to-do, код) | `rag/indexer/sources/notion.py` |
-| S3/MinIO | `s3` | Объекты бакетов из `RAG_S3_BUCKETS` (AWS S3 и S3-совместимое хранилище): текстовые/код-объекты и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/s3.py` |
-| Nextcloud | `nextcloud` | Файлы каталогов `NEXTCLOUD_PATHS` пользователя по WebDAV: текстовые/код-файлы и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/nextcloud.py` |
-| SharePoint | `sharepoint` | Файлы библиотек документов сайтов `SHAREPOINT_SITES` через Microsoft Graph: текстовые/код-файлы и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/sharepoint.py` |
-| Slack | `slack` | Сообщения каналов из `SLACK_CHANNELS`: один документ на канал-день, строки вида `[дата время] user: текст` | `rag/indexer/sources/slack.py` |
-| Microsoft Teams | `teams` | Сообщения каналов команд `TEAMS_TEAMS` через Microsoft Graph: один документ на канал-день, строки вида `[дата время] user: текст` | `rag/indexer/sources/teams.py` |
-| Discord | `discord` | Сообщения каналов `DISCORD_CHANNELS` через REST API v10: один документ на канал-день, строки вида `[дата время] автор: текст` | `rag/indexer/sources/discord.py` |
-| Mattermost | `mattermost` | Корневые сообщения каналов через REST API v4: один документ на сообщение; фильтр `MATTERMOST_CHANNELS` по display name; ответы в тредах не индексируются | `rag/indexer/sources/mattermost.py` |
-| Telegram | `telegram` | Сообщения чатов через Bot API (инкрементальный приём с реестром на диске): один документ на чат-день, строки вида `[дата время] автор: текст` | `rag/indexer/sources/telegram.py` |
-| ServiceNow | `servicenow` | Статьи базы знаний (Table API, таблица `kb_knowledge`): номер, краткое описание, состояние, HTML-текст, очищенный до обычного текста | `rag/indexer/sources/servicenow.py` |
-| Google Drive | `gdrive` | Файлы папок Drive из `GDRIVE_FOLDERS`: Google-native экспортируются (Docs/Sheets/Slides), обычные файлы — слой экстракторов | `rag/indexer/sources/gdrive.py` |
-| Веб-страницы | `web` | Основной текст страниц белого списка URL (извлечение trafilatura) | `rag/indexer/sources/web_pages.py` |
-| RSS/Atom | `rss` | Элементы публичных лент `RAG_RSS_FEEDS` (RSS 2.0 и Atom): один документ на элемент — заголовок, ссылка-пермалинк, текст | `rag/indexer/sources/rss.py` |
-| REST API | `rest-api` | Записи любых REST API из JSON-конфигурации `RAG_REST_SOURCES`: эндпоинты, авторизация, пагинация и карта полей декларативно, без кода под поставщика; несколько независимых экземпляров в одном конфиге | `rag/indexer/sources/rest_api.py` |
+| [GitHub](#github-git) | `git` | Текстовые файлы репозиториев из `RAG_REPOS` (клон depth 50, дефолтная ветка) | ядро индексатора: `rag/indexer/sources/gitops.py`, `rag/indexer/sync.py` |
+| [GitLab](#gitlab) | `gitlab` | Текстовые файлы проектов из `GITLAB_PROJECTS` (дефолтная ветка, REST API v4; только расширения из `TEXT_EXTENSIONS`: `.py`, `.md`, `.yml`, `.json`, ... ) | `rag/indexer/sources/gitlab.py` |
+| [Bitbucket](#bitbucket) | `bitbucket` | Текстовые файлы репозиториев из `BITBUCKET_WORKSPACES` (дефолтная ветка, REST API 2.0; только расширения из `TEXT_EXTENSIONS`) и pull requests состояний open/merged/declined с комментариями | `rag/indexer/sources/bitbucket.py` |
+| [GitHub (issues/PR)](#github-issuespr) | `github` | Issues и pull requests репозиториев из `GITHUB_REPOS` (REST API: state=all, сортировка по обновлению; текст карточки + последние 30 комментариев) | `rag/indexer/sources/github.py` |
+| [Gitea](#gitea) | `gitea` | Issues и pull requests репозиториев из `GITEA_REPOS` или всех, видимых токену (REST API v1: state=all; текст карточки + первые 20 комментариев) | `rag/indexer/sources/gitea.py` |
+| [Azure DevOps](#azure-devops) | `azure-devops` | Work items (WIQL + batch-эндпоинт полей) и pull requests с тредами комментариев из `AZURE_DEVOPS_PROJECTS`; исходный код не индексируется (репозитории клонируются через `RAG_REPOS`) | `rag/indexer/sources/azure_devops.py` |
+| [YouTrack](#youtrack) | `youtrack` | Задачи: номер, заголовок, статус, приоритет, severity, теги, даты, описание, последние 10 комментариев, custom fields | `rag/indexer/sources/youtrack.py` |
+| [Вложения YouTrack](#вложения-youtrack-youtrack-att) | `youtrack-att` | PDF/Office-документы, прикреплённые к задачам (`.pdf`, `.docx`, `.xlsx`, `.pptx`), извлечённые в текст | `rag/indexer/sources/youtrack_att.py` |
+| [Jira](#jira) | `jira` | Задачи по JQL или проектам: summary, статус, labels, описание, последние 20 комментариев (ADF-формат разворачивается в обычный текст) | `rag/indexer/sources/jira.py` |
+| [Confluence](#confluence) | `confluence` | Страницы по CQL или пространствам: storage XHTML → обычный текст | `rag/indexer/sources/confluence.py` |
+| [Linear](#linear) | `linear` | Issues воркспейса или команд из `LINEAR_TEAMS` (GraphQL): идентификатор, заголовок, состояние, приоритет, описание, последние 20 комментариев | `rag/indexer/sources/linear.py` |
+| [Sentry](#sentry) | `sentry` | Issues организации (опционально с фильтром по проектам/запросу): заголовок, culprit, уровень, проект, число событий, first/last seen; ссылку даёт API (`permalink`) | `rag/indexer/sources/sentry.py` |
+| [Kiwi TCMS](#kiwi-tcms) | `kiwi` | TestCase (`TC-<id>`) и TestRun (`TR-<id>`): category, priority, текст кейса, шаги, ожидаемый результат, статусы исполнений | `rag/indexer/sources/kiwi.py` |
+| [Qase](#qase) | `qase` | Test cases проектов из `QASE_PROJECTS`: заголовок, описание, предусловия/постусловия, пронумерованные шаги (действие → ожидаемый результат), суита, метки enum'ов, custom fields | `rag/indexer/sources/qase.py` |
+| [TestRail](#testrail) | `testrail` | Test cases проектов из `TESTRAIL_PROJECTS`: заголовок, суита, refs, метки type/priority, custom fields (предусловия, шаги, mission, goals) | `rag/indexer/sources/testrail.py` |
+| [Логи](#логи) | `logs` | Локальные лог-файлы по glob-маскам, разбитые на временные окна | `rag/indexer/sources/logs.py` |
+| [Grafana Loki](#grafana-loki) | `loki` | Строки логов по LogQL-селекторам из `LOKI_QUERIES` за окно ретроспекции (`LOKI_SINCE`): документ на запрос/поток/чанк по 500 строк | `rag/indexer/sources/loki.py` |
+| [Elasticsearch](#elasticsearch--opensearch) | `elasticsearch` | Документы явно сконфигурированных индексов (`ELASTICSEARCH_INDICES`, scroll API): по документу на каждый hit, верхнеуровневые поля `_source` | `rag/indexer/sources/elastic.py` |
+| [OpenSearch](#elasticsearch--opensearch) | `opensearch` | Тот же коннектор, что Elasticsearch (OpenSearch — форк ES 7.10); независимая серия переменных `OPENSEARCH_*` | `rag/indexer/sources/elastic.py` |
+| [PostgreSQL](#postgresql) | `postgres` | СХЕМА базы (не строки данных): по карточке на таблицу — колонки, типы, комментарии (фильтр `POSTGRES_SCHEMAS`; требует `psycopg2` в образе) | `rag/indexer/sources/postgres.py` |
+| [MySQL](#mysql) | `mysql` | СХЕМА сервера (не строки данных): по карточке на таблицу — колонки, типы, комментарии, engine (требует `mysql-connector-python` в образе) | `rag/indexer/sources/mysql.py` |
+| [Локальные файлы](#локальные-файлы) | `local` | Файлы на хосте индексатора по `RAG_LOCAL_PATHS`: текстовые/код-файлы и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/local_files.py` |
+| [Obsidian](#obsidian) | `obsidian` | Заметки хранилищ Obsidian из `OBSIDIAN_PATHS`: обход как у локальных файлов плюс извлечение wikilinks (`[[заметка]]`) в `meta` | `rag/indexer/sources/obsidian.py` |
+| [Notion](#notion) | `notion` | Страницы Notion из `NOTION_PAGES`: тело — рекурсивный обход блоков в markdown-подобный текст (заголовки, списки, to-do, код) | `rag/indexer/sources/notion.py` |
+| [S3/MinIO](#s3minio) | `s3` | Объекты бакетов из `RAG_S3_BUCKETS` (AWS S3 и S3-совместимое хранилище): текстовые/код-объекты и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/s3.py` |
+| [Nextcloud](#nextcloud) | `nextcloud` | Файлы каталогов `NEXTCLOUD_PATHS` пользователя по WebDAV: текстовые/код-файлы и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/nextcloud.py` |
+| [SharePoint](#sharepoint) | `sharepoint` | Файлы библиотек документов сайтов `SHAREPOINT_SITES` через Microsoft Graph: текстовые/код-файлы и PDF/Office-документы (слой экстракторов) | `rag/indexer/sources/sharepoint.py` |
+| [Slack](#slack) | `slack` | Сообщения каналов из `SLACK_CHANNELS`: один документ на канал-день, строки вида `[дата время] user: текст` | `rag/indexer/sources/slack.py` |
+| [Microsoft Teams](#microsoft-teams) | `teams` | Сообщения каналов команд `TEAMS_TEAMS` через Microsoft Graph: один документ на канал-день, строки вида `[дата время] user: текст` | `rag/indexer/sources/teams.py` |
+| [Discord](#discord) | `discord` | Сообщения каналов `DISCORD_CHANNELS` через REST API v10: один документ на канал-день, строки вида `[дата время] автор: текст` | `rag/indexer/sources/discord.py` |
+| [Mattermost](#mattermost) | `mattermost` | Корневые сообщения каналов через REST API v4: один документ на сообщение; фильтр `MATTERMOST_CHANNELS` по display name; ответы в тредах не индексируются | `rag/indexer/sources/mattermost.py` |
+| [Telegram](#telegram) | `telegram` | Сообщения чатов через Bot API (инкрементальный приём с реестром на диске): один документ на чат-день, строки вида `[дата время] автор: текст` | `rag/indexer/sources/telegram.py` |
+| [ServiceNow](#servicenow) | `servicenow` | Статьи базы знаний (Table API, таблица `kb_knowledge`): номер, краткое описание, состояние, HTML-текст, очищенный до обычного текста | `rag/indexer/sources/servicenow.py` |
+| [Google Drive](#google-drive) | `gdrive` | Файлы папок Drive из `GDRIVE_FOLDERS`: Google-native экспортируются (Docs/Sheets/Slides), обычные файлы — слой экстракторов | `rag/indexer/sources/gdrive.py` |
+| [Веб-страницы](#веб-страницы) | `web` | Основной текст страниц белого списка URL (извлечение trafilatura) | `rag/indexer/sources/web_pages.py` |
+| [RSS/Atom](#rssatom) | `rss` | Элементы публичных лент `RAG_RSS_FEEDS` (RSS 2.0 и Atom): один документ на элемент — заголовок, ссылка-пермалинк, текст | `rag/indexer/sources/rss.py` |
+| [REST API](#rest-api-rest-api) | `rest-api` | Записи любых REST API из JSON-конфигурации `RAG_REST_SOURCES`: эндпоинты, авторизация, пагинация и карта полей декларативно, без кода под поставщика; несколько независимых экземпляров в одном конфиге | `rag/indexer/sources/rest_api.py` |
 
 Секреты, `.env`-файлы и бинарные файлы не индексируются; перед чанкингом
 текст проходит очистку от секретоподобных значений.
