@@ -30,6 +30,7 @@ from pathlib import Path
 
 from rag.indexer import settings
 from rag.indexer.settings import REPOS_DIR
+from rag.secrets import scrub_diagnostic
 
 
 def state_path() -> Path:
@@ -58,16 +59,38 @@ def mark_attempt(state: dict, key: str):
     fr.setdefault("last_success_at", None)
 
 
+def safe_error_text(error: str | None) -> str | None:
+    """Sanitized error text for a state record (RAG-46).
+
+    The formats are scrubbed BEFORE the 300-char truncation, so a cut never
+    leaves a secret fragment behind. Known secret VALUES are the caller's job
+    (the sync loop masks the git token when it builds the message): this
+    module is shared with the API freshness view and must never receive the
+    indexer's secrets. On a sanitization failure a safe code replaces the
+    text instead of the raw one.
+    """
+    if not error:
+        return None
+    try:
+        out = scrub_diagnostic(str(error))
+    except Exception:
+        return "[REDACTED: sanitization failed]"
+    return out[:300]
+
+
 def mark_result(state: dict, key: str, result: str, error: str | None = None):
     """Finish the attempt: ``ok`` | ``partial`` | ``error``.
 
     ``ok`` (a fully successful check, including "nothing changed") also updates
     ``last_success_at``. ``partial``/``error`` only touch the attempt fields.
+    The error text is sanitized before it is stored (RAG-46): callers pass the
+    message they computed once for their sinks; scrubbing again here is
+    harmless and covers a caller that forgets.
     """
     st = state.setdefault(key, {"commit": "", "files": {}, "failed": {}, "stats": {}})
     fr = st.setdefault("freshness", {})
     fr["last_attempt_result"] = result
-    fr["last_attempt_error"] = error[:300] if error else None
+    fr["last_attempt_error"] = safe_error_text(error)
     if result == "ok":
         fr["last_success_at"] = _utc_now()
 

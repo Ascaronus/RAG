@@ -4,19 +4,60 @@ Git is the built-in source: ``sync.py`` walks ``RAG_REPOS`` and this module is
 its machinery, so git is NOT a registered connector (no registry factory, no
 env gate). It lives in ``sources/`` next to the connectors because it is the
 git source's code.
+
+Error hygiene (RAG-46): the clone URL carries the GitHub token (``repo_url``),
+and git echoes that URL in its own stderr. The errors raised here therefore
+keep only the OPERATION (the git subcommand), the exit code and a SANITIZED
+reason - never the full argument list, never a raw stderr, never a chained
+exception whose traceback would print the command line (``TimeoutExpired``
+carries the whole command).
 """
 import subprocess
 from pathlib import Path
 
 from rag.indexer.settings import GITHUB_TOKEN, REPOS_DIR
+from rag.secrets import scrub_diagnostic
+
+
+def _git_secret_values() -> tuple[str, ...]:
+    """Known secret values of THIS process: the git token. The message may
+    carry it even when the format patterns miss it (unknown token shape)."""
+    tok = str(GITHUB_TOKEN or "")
+    return (tok,) if len(tok) >= 4 else ()
+
+
+def _safe_reason(text: str) -> str:
+    """The sanitized diagnostic reason of a git failure (known values first)."""
+    try:
+        return scrub_diagnostic(str(text), _git_secret_values())
+    except Exception:
+        return "reason withheld (sanitization failed)"
+
+
+def _operation(args: tuple) -> str:
+    """The git subcommand only (clone/fetch/...): the remaining args may carry
+    the remote URL with credentials, so they never enter an error message."""
+    return str(args[0]) if args else "git"
 
 
 def git(repo_dir: Path, *args: str) -> str:
-    r = subprocess.run(
-        ["git", *args], cwd=repo_dir, capture_output=True, text=True, timeout=600
-    )
+    op = _operation(args)
+    try:
+        r = subprocess.run(
+            ["git", *args], cwd=repo_dir, capture_output=True, text=True, timeout=600
+        )
+    except subprocess.TimeoutExpired:
+        # TimeoutExpired.__str__ carries the full command (the URL with the
+        # token): never chain it, the sanitized message is the whole story
+        raise RuntimeError(f"git {op}: timed out after 600s") from None
+    except UnicodeDecodeError:
+        raise RuntimeError(f"git {op}: output is not valid UTF-8") from None
+    except OSError as e:
+        # launch failure (git missing, bad cwd): no exit code, no stderr
+        raise RuntimeError(f"git {op}: cannot start ({_safe_reason(e)})") from None
     if r.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()[:500]}")
+        reason = _safe_reason(r.stderr.strip())[:500]
+        raise RuntimeError(f"git {op}: exit {r.returncode}: {reason}")
     return r.stdout.strip()
 
 
@@ -31,12 +72,18 @@ def git_bytes(repo_dir: Path, *args: str) -> bytes:
     decoded by the caller with ``errors="ignore"``, exactly like the worktree
     read path (rag.indexer.files.read_file_chunks).
     """
-    r = subprocess.run(
-        ["git", *args], cwd=repo_dir, capture_output=True, timeout=600
-    )
+    op = _operation(args)
+    try:
+        r = subprocess.run(
+            ["git", *args], cwd=repo_dir, capture_output=True, timeout=600
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git {op}: timed out after 600s") from None
+    except OSError as e:
+        raise RuntimeError(f"git {op}: cannot start ({_safe_reason(e)})") from None
     if r.returncode != 0:
-        err = r.stderr.decode("utf-8", errors="replace").strip()[:500]
-        raise RuntimeError(f"git {' '.join(args)}: {err}")
+        err = _safe_reason(r.stderr.decode("utf-8", errors="replace").strip())[:500]
+        raise RuntimeError(f"git {op}: exit {r.returncode}: {err}")
     return r.stdout
 
 
@@ -97,11 +144,20 @@ def commit_timestamp(repo_dir: Path, sha: str) -> int:
 
 
 def is_ancestor(repo_dir: Path, older: str, newer: str) -> bool:
-    """True when ``older`` is reachable from ``newer`` (false on force-push)."""
-    r = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", older, newer],
-        cwd=repo_dir, capture_output=True, timeout=60,
-    )
+    """True when ``older`` is reachable from ``newer`` (false on force-push).
+
+    A timeout or a launch failure is reported as "not an ancestor" (RAG-46):
+    the history job then takes the safe force-push path and re-backfills the
+    window - the upserts are idempotent, so the duplicate work is harmless,
+    while no raw exception (with its command line) escapes to the log.
+    """
+    try:
+        r = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", older, newer],
+            cwd=repo_dir, capture_output=True, timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     return r.returncode == 0
 
 
