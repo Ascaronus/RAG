@@ -140,7 +140,10 @@ def test_credential_helper_answers_only_github_gets():
     env = {**os.environ, "GITHUB_TOKEN": MARKER}
 
     def ask(action: str, request: str) -> str:
-        r = subprocess.run(["sh", "-c", gitops._CREDENTIAL_HELPER, action],
+        # git appends the action to the helper command string and runs it via
+        # the shell (verified against the real git binary), so mimic exactly
+        # that: sh -c "<helper> <action>"
+        r = subprocess.run(["sh", "-c", gitops._CREDENTIAL_HELPER + " " + action],
                            input=request, capture_output=True, text=True,
                            timeout=30, env=env)
         assert r.returncode == 0
@@ -156,6 +159,22 @@ def test_credential_helper_answers_only_github_gets():
     # store/erase actions never answer with a credential
     assert ask("store", github_get) == ""
     assert ask("erase", github_get) == ""
+
+
+def test_git_consumes_helper_response():
+    """End-to-end with the real git binary: the config string works, git
+    appends the action the way the helper expects, and the response is
+    parsed into the credential fill output."""
+    env = {**os.environ, "GITHUB_TOKEN": MARKER, "GIT_TERMINAL_PROMPT": "0"}
+    request = "protocol=https\nhost=github.com\npath=org/repo.git\n\n"
+    r = subprocess.run(
+        ["git", "-c", "credential.helper=",
+         "-c", f"credential.helper=!{gitops._CREDENTIAL_HELPER}",
+         "credential", "fill"],
+        input=request, capture_output=True, text=True, timeout=60, env=env)
+    assert r.returncode == 0, r.stderr[:200]
+    assert f"password={MARKER}" in r.stdout
+    assert "username=" in r.stdout
 
 
 # ---------------- migration of stale origins (real git, local) ----------------
