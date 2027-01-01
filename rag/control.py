@@ -61,6 +61,10 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+# rag.secrets is a shared stdlib-only building block (like control.py itself);
+# it is NOT the indexer package - the "no indexer imports" rule stays intact
+from rag.secrets import scrub_diagnostic
+
 CONTROL_DIR = Path(os.environ.get("RAG_CONTROL_DIR", "/control"))
 
 RERANK_MODES = ("none", "blend", "ce")
@@ -164,16 +168,35 @@ def issue_trigger(scope: str = "all", source: str | None = None, full: bool = Fa
 
 
 def write_ack(command: dict, result: str, message: str = ""):
+    """Ack the last processed command. ``message`` is sanitized BEFORE the
+    truncation (RAG-46): a control error must never carry a secret into
+    ack.json, which the panel shows. Known secret VALUES are the caller's
+    job (the indexer masks the git token when it builds the message); this
+    shared module applies the format recognition only. A sanitization failure
+    yields a safe code, never the raw text."""
+    try:
+        safe = scrub_diagnostic(str(message))
+    except Exception:
+        safe = "message withheld (sanitization failed)"
     _write_json("ack.json", {
         "command_id": command.get("command_id"),
         "result": result,
-        "message": str(message)[:300],
+        "message": safe[:300],
         "finished_at": utc_now(),
     })
 
 
 def read_ack() -> dict | None:
-    return _read_json("ack.json")
+    """The last ack. The message is sanitized on read as well: an ack written
+    by an older version may still carry a raw error text (RAG-46)."""
+    ack = _read_json("ack.json")
+    if ack and isinstance(ack.get("message"), str):
+        ack = dict(ack)
+        try:
+            ack["message"] = scrub_diagnostic(ack["message"])[:300]
+        except Exception:
+            ack["message"] = "message withheld (sanitization failed)"
+    return ack
 
 
 def last_acked_id() -> str | None:

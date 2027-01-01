@@ -43,6 +43,7 @@ from rag.indexer.state import mark_attempt, mark_result, save_state, state_path
 from rag.indexer.store import (delete_ids, ensure_lex_collection, lex_reconcile,
                                tenant_enabled)
 from rag.kb import kb_for
+from rag.secrets import scrub_diagnostic
 
 
 def _delete_ids_routed(ids: list[str], source: str, slug: str):
@@ -79,13 +80,61 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from rag.indexer.sources.base import Source
 
 
+def _indexer_secret_values() -> tuple[str, ...]:
+    """Known secret values of THIS process (the indexer): the git token.
+
+    Known-value redaction is per-service (RAG-46): the indexer's secrets are
+    never handed to the API for masking - only the shared format recognition
+    in rag.secrets travels between the services.
+    """
+    tok = str(settings.GITHUB_TOKEN or "")
+    return (tok,) if len(tok) >= 4 else ()
+
+
+def _safe_message(e: BaseException, limit: int = 300) -> str:
+    """The ONE sanitized diagnostic message of a failure (RAG-46).
+
+    Computed once per except block and used for every sink (state record,
+    journal event, ack, stdout), so a leak cannot differ between sinks and
+    the original exception is never re-printed anywhere else. The exception
+    type travels with the message, so the operation stays understandable;
+    known values are masked first, then the secret-like formats; the
+    truncation happens AFTER scrubbing, so a cut never leaves a secret
+    fragment behind. A sanitization failure yields a safe code, never the
+    raw text.
+    """
+    try:
+        raw = f"{type(e).__name__}: {e}"
+    except Exception:
+        raw = "<exception with an unprintable message>"
+    try:
+        return scrub_diagnostic(raw, _indexer_secret_values())[:limit]
+    except Exception:
+        return "message withheld (sanitization failed)"
+
+
+def _safe_ident(value: object, limit: int = 200) -> str:
+    """A document id / source key as it may appear in a diagnostic line."""
+    try:
+        return scrub_diagnostic(str(value))[:limit]
+    except Exception:
+        return "[REDACTED]"
+
+
 def _journal_error(operation: str, message: str, source: str | None = None):
+    """One error event. ``message`` is the sanitized text from
+    ``_safe_message`` (computed once, shared with the other sinks); it is
+    scrubbed again defensively and truncated AFTER scrubbing (RAG-46)."""
+    try:
+        safe = scrub_diagnostic(str(message))[:300]
+    except Exception:
+        safe = "message withheld (sanitization failed)"
     events.append_event("indexing", {
         "type": "error",
         "component": "indexer",
         "operation": operation,
         "source": source,
-        "message": str(message)[:300],
+        "message": safe,
         "run_id": events.current_run(),
     })
 
@@ -166,8 +215,9 @@ def _flush_graph(slug: str, commit: str, links: dict[str, set[str]]):
     try:
         update_repo_graph(slug, commit, build_graph(links))
     except Exception as e:
-        _journal_error("graph_update", e, source=slug)
-        print(f"[{slug}] graph update failed (search bonus unaffected): {e}",
+        msg = _safe_message(e)
+        _journal_error("graph_update", msg, source=slug)
+        print(f"[{slug}] graph update failed (search bonus unaffected): {msg}",
               flush=True)
 
 
@@ -201,10 +251,13 @@ def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
     try:
         branch, commit = sync_repo(slug)
     except Exception as e:
-        mark_result(state, slug, "error", str(e))
+        # the safe message is computed ONCE and feeds every sink (state,
+        # journal, stdout); the raw exception is never printed again (RAG-46)
+        msg = _safe_message(e)
+        mark_result(state, slug, "error", msg)
         save_state(state)
-        _journal_error("git_sync", e, source=slug)
-        print(f"[{slug}] git: {e}", flush=True)
+        _journal_error("git_sync", msg, source=slug)
+        print(f"[{slug}] git: {msg}", flush=True)
         return
     st = state.setdefault(slug, {"commit": "", "files": {}, "failed": {}, "stats": {}})
     prev_files = st.get("files", {})
@@ -338,12 +391,13 @@ def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
             new_ids = index_file(plan, slug, commit, p, repo_dir,
                                  branch=branch, commit_ts=commit_ts)
         except Exception as e:
+            msg = _safe_message(e)
             cycle_failures += 1
             failed = st.setdefault("failed", {})
             rec = failed.setdefault(p, {"count": 0})
             rec["count"] += 1
-            rec["last_error"] = str(e)[:300]
-            print(f"[{slug}] {p}: failure #{rec['count']} (old points intact): {e}", flush=True)
+            rec["last_error"] = msg
+            print(f"[{slug}] {_safe_ident(p)}: failure #{rec['count']} (old points intact): {msg}", flush=True)
             save_state(state)
             continue
         op = "updated" if p in prev_files else "added"
@@ -433,12 +487,13 @@ def sync_repo_index(plan: "ModelPlan", state: dict, slug: str):
                     # deferred promotion: the record keeps its dangling
                     # reference and the next cycle retries it (the original's
                     # points are already gone — there is nothing to roll back)
+                    msg = _safe_message(e)
                     cycle_failures += 1
                     failed = st.setdefault("failed", {})
                     frec = failed.setdefault(p, {"count": 0})
                     frec["count"] += 1
-                    frec["last_error"] = str(e)[:300]
-                    print(f"[{slug}] {p}: promotion failure #{frec['count']}: {e}", flush=True)
+                    frec["last_error"] = msg
+                    print(f"[{slug}] {_safe_ident(p)}: promotion failure #{frec['count']}: {msg}", flush=True)
                     save_state(state)
                     continue
                 # the copy is indexed under its OWN metadata; the file is
@@ -508,10 +563,11 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
     try:
         src.sync()
     except Exception as e:
-        mark_result(state, key, "error", str(e))
+        msg = _safe_message(e)
+        mark_result(state, key, "error", msg)
         save_state(state)
-        _journal_error("source_sync", e, source=key)
-        print(f"[{key}] sync failed (skipping this source in this cycle): {e}", flush=True)
+        _journal_error("source_sync", msg, source=key)
+        print(f"[{key}] sync failed (skipping this source in this cycle): {msg}", flush=True)
         return
     st = state.setdefault(key, {"commit": "", "files": {}, "failed": {}, "stats": {}})
     prev_files = st.get("files", {})
@@ -563,12 +619,13 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
             try:
                 new_ids = index_document(plan, src, doc)
             except Exception as e:
+                msg = _safe_message(e)
                 cycle_failures += 1
                 failed = st.setdefault("failed", {})
                 rec = failed.setdefault(doc.id, {"count": 0})
                 rec["count"] += 1
-                rec["last_error"] = str(e)[:300]
-                print(f"[{key}] {doc.id}: failure #{rec['count']} (old points intact): {e}", flush=True)
+                rec["last_error"] = msg
+                print(f"[{key}] {_safe_ident(doc.id)}: failure #{rec['count']} (old points intact): {msg}", flush=True)
                 save_state(state)
                 continue
             op = "updated" if doc.id in prev_files else "added"
@@ -596,9 +653,9 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
         # skipped and the next cycle re-walks the whole stream
         complete = not paused
     except Exception as e:
-        interrupted = str(e)
-        _journal_error("documents", e, source=key)
-        print(f"[{key}] documents() interrupted: {e} — no prune or sweep in this cycle", flush=True)
+        interrupted = _safe_message(e)
+        _journal_error("documents", interrupted, source=key)
+        print(f"[{key}] documents() interrupted: {interrupted} — no prune or sweep in this cycle", flush=True)
 
     # empty-cycle guard (RAG-72): for protected sources (trackers) a COMPLETED
     # walk that saw zero documents while the state still holds records means a
@@ -663,8 +720,9 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
                     except Exception as e:
                         # a failed re-walk defers the promotions to the next
                         # cycle: the dangling records stay untouched
-                        _journal_error("documents_rewalk", e, source=key)
-                        print(f"[{key}] promotion re-walk failed: {e} — "
+                        msg = _safe_message(e)
+                        _journal_error("documents_rewalk", msg, source=key)
+                        print(f"[{key}] promotion re-walk failed: {msg} — "
                               "promotion retried next cycle", flush=True)
                     for p in candidates:
                         rec = st["files"][p]
@@ -695,12 +753,13 @@ def sync_source_index(plan: "ModelPlan", state: dict, src: "Source"):
                         except Exception as e:
                             # deferred promotion: the record keeps its dangling
                             # reference, the next cycle retries it
+                            msg = _safe_message(e)
                             cycle_failures += 1
                             failed = st.setdefault("failed", {})
                             frec = failed.setdefault(p, {"count": 0})
                             frec["count"] += 1
-                            frec["last_error"] = str(e)[:300]
-                            print(f"[{key}] {p}: promotion failure #{frec['count']}: {e}", flush=True)
+                            frec["last_error"] = msg
+                            print(f"[{key}] {_safe_ident(p)}: promotion failure #{frec['count']}: {msg}", flush=True)
                             save_state(state)
                             continue
                         # the record describes the bytes actually indexed: the
@@ -792,7 +851,7 @@ def sync_external(plan: "ModelPlan", state: dict):
         try:
             created = create_source(name, os.environ)
         except Exception as e:
-            print(f"[{name}] not created: {e}", flush=True)
+            print(f"[{name}] not created: {_safe_message(e)}", flush=True)
             continue
         for src in _as_sources(created):
             if control.is_paused():
@@ -817,10 +876,11 @@ def sync_external(plan: "ModelPlan", state: dict):
             try:
                 sync_source_index(plan, state, src)
             except Exception as e:
-                mark_result(state, f"{src.name}:{src.slug}", "error", str(e))
+                msg = _safe_message(e)
+                mark_result(state, f"{src.name}:{src.slug}", "error", msg)
                 save_state(state)
-                _journal_error("cycle", e, source=f"{src.name}:{src.slug}")
-                print(f"[{src.name}:{src.slug}] cycle error: {e}", flush=True)
+                _journal_error("cycle", msg, source=f"{src.name}:{src.slug}")
+                print(f"[{src.name}:{src.slug}] cycle error: {msg}", flush=True)
     if settings.DISTRIBUTED_ENABLED and claimed:
         claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
     # sources that were disabled (env removed): we clean their points from the
@@ -839,7 +899,7 @@ def sync_external(plan: "ModelPlan", state: dict):
             if settings.DISTRIBUTED_ENABLED:
                 claims.release(key, settings.WORKER_ID)
         except Exception as e:
-            print(f"[{key}] drop error: {e}", flush=True)
+            print(f"[{key}] drop error: {_safe_message(e)}", flush=True)
 
 
 def sync_all(plan: "ModelPlan", state: dict):
@@ -867,10 +927,11 @@ def sync_all(plan: "ModelPlan", state: dict):
             try:
                 sync_repo_index(plan, state, slug)
             except Exception as e:
-                mark_result(state, slug, "error", str(e))
+                msg = _safe_message(e)
+                mark_result(state, slug, "error", msg)
                 save_state(state)
-                _journal_error("cycle", e, source=slug)
-                print(f"[{slug}] cycle error: {e}", flush=True)
+                _journal_error("cycle", msg, source=slug)
+                print(f"[{slug}] cycle error: {msg}", flush=True)
             # history job (TB-63): after the current-state sync of the same
             # repo, under its own claim so exactly one replica backfills it
             if settings.HISTORY_ENABLED:
@@ -881,8 +942,9 @@ def sync_all(plan: "ModelPlan", state: dict):
                     try:
                         history.sync_repo_history(plan, state, slug)
                     except Exception as e:
-                        _journal_error("history_sync", e, source=slug)
-                        print(f"[{slug}] history: {e}", flush=True)
+                        msg = _safe_message(e)
+                        _journal_error("history_sync", msg, source=slug)
+                        print(f"[{slug}] history: {msg}", flush=True)
         if settings.DISTRIBUTED_ENABLED and claimed:
             # keep the claims of the sources processed this cycle alive
             claims.heartbeat(claimed, settings.WORKER_ID, settings.CLAIM_TTL_SEC)
@@ -904,12 +966,13 @@ def sync_all(plan: "ModelPlan", state: dict):
             if settings.DISTRIBUTED_ENABLED:
                 claims.release(slug, settings.WORKER_ID)
         except Exception as e:
-            print(f"[{slug}] drop error: {e}", flush=True)
+            print(f"[{slug}] drop error: {_safe_message(e)}", flush=True)
     try:
         lex_reconcile()
     except Exception as e:
-        _journal_error("lex_reconcile", e)
-        print(f"[lex] channel reconciliation failed (dense channel intact): {str(e)[:200]}", flush=True)
+        msg = _safe_message(e, limit=200)
+        _journal_error("lex_reconcile", msg)
+        print(f"[lex] channel reconciliation failed (dense channel intact): {msg}", flush=True)
 
 
 # --- blue-green build cycles (phase 3) -------------------------------------------------
@@ -1074,8 +1137,9 @@ def _bg_rollback(trigger, state: dict, plan: "ModelPlan"):
     try:
         info = bg.rollback(plan.entries)
     except BlueGreenError as e:
-        print(f"[bluegreen] warning: rollback refused ({e})", flush=True)
-        control.write_ack(trigger, "error", str(e))
+        msg = _safe_message(e)
+        print(f"[bluegreen] warning: rollback refused ({msg})", flush=True)
+        control.write_ack(trigger, "error", msg)
         return
     _bg_restore_state(state)
     print(f"[bluegreen] rollback done: active={info['active']} "
@@ -1102,12 +1166,12 @@ def _bg_abort(bg, building: dict, state: dict, resumed: bool, backed_up: bool):
         if st is not None and st.phase == "building":
             bg.fail_cycle(building)
     except Exception as e:
-        print(f"[bluegreen] warning: fail_cycle failed: {e}", flush=True)
+        print(f"[bluegreen] warning: fail_cycle failed: {_safe_message(e)}", flush=True)
     if backed_up or resumed:
         try:
             _bg_restore_state(state)
         except Exception as e:
-            print(f"[bluegreen] warning: state restore failed: {e}", flush=True)
+            print(f"[bluegreen] warning: state restore failed: {_safe_message(e)}", flush=True)
 
 
 def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
@@ -1181,7 +1245,8 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
                     try:
                         history.sync_repo_history(plan, state, source)
                     except Exception as e:
-                        _journal_error("history_sync", e, source=source)
+                        msg = _safe_message(e)
+                        _journal_error("history_sync", msg, source=source)
             # the command may have run into a pause: the work stopped at a safe
             # point, which is not a failure, so the panel must trigger again
             if control.is_paused():
@@ -1224,7 +1289,8 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
                     try:
                         history.sync_repo_history(plan, state, slug)
                     except Exception as e:
-                        _journal_error("history_sync", e, source=slug)
+                        msg = _safe_message(e)
+                        _journal_error("history_sync", msg, source=slug)
             sync_external(plan, state)
         finally:
             # the plan must never keep physical names outside the cycle:
@@ -1259,8 +1325,9 @@ def _consume_trigger(plan: "ModelPlan", state: dict) -> bool:
             # the pre-build state back; the aliases stay on the committed
             # versions, so search never saw the failure
             _bg_abort(bg, building, state, resumed, bg_backed_up)
-        _journal_error("control_sync", e)
-        control.write_ack(trigger, "error", str(e))
+        msg = _safe_message(e)
+        _journal_error("control_sync", msg)
+        control.write_ack(trigger, "error", msg)
         return False
     finally:
         control.clear_trigger()

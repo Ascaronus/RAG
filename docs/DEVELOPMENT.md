@@ -22,7 +22,7 @@ RAG/
 │   ├── sqlite_store.py      # SQLite-бэкенд: brute-force cosine + FTS5 (план-пункт 47)
 │   ├── lexical.py           # лексический канал: BM25-sparse, RRF, path bonus (одна копия для api и indexer)
 │   ├── chunking.py          # чанкинг (fixed/adaptive, 96 токенов) + токенайзер бюджета
-│   ├── secrets.py           # анти-утечка: is_secret_path / scrub_secrets / redact
+│   ├── secrets.py           # анти-утечка: is_secret_path / scrub_secrets / redact / scrub_diagnostic
 │   ├── http_client.py       # общий исходящий HTTP-клиент (HttpPolicy: SSRF-валидация, ретраи, редиректы)
 │   ├── kb.py                # базы знаний: парсинг RAG_KB_MAP, kb_for()
 │   ├── graph.py             # граф связей файлов: extract_links / graph_bonus (чистая логика)

@@ -22,6 +22,7 @@ import sys
 from rag.indexer import settings
 from rag.indexer.store import STORE
 from rag.kb import kb_for
+from rag.secrets import scrub_diagnostic
 
 # scroll page and set_payload batch sizes (kept in sync with the indexer's
 # batch-of-256 write convention)
@@ -102,7 +103,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             updated, skipped = backfill_collection(name, dry_run=args.dry_run)
         except Exception as e:  # a missing collection or a connection problem: keep going
-            print(f"[kb-backfill] {name}: {e}", file=sys.stderr, flush=True)
+            # the store error may carry a connection URL with credentials:
+            # sanitize before stderr (RAG-46)
+            msg = scrub_diagnostic(f"{type(e).__name__}: {e}")[:300]
+            print(f"[kb-backfill] {name}: {msg}", file=sys.stderr, flush=True)
             failed += 1
             continue
         total_updated += updated

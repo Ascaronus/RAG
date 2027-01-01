@@ -28,12 +28,27 @@ from rag.indexer import settings
 from rag.indexer.files import read_file_chunks
 from rag.indexer.store import delete_ids, qdrant, tenant_enabled, upsert_points
 from rag.kb import kb_for
-from rag.secrets import scrub_secrets
+from rag.secrets import scrub_diagnostic, scrub_secrets
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from rag.indexer.models import ModelPlan
 
     from rag.indexer.sources.base import Doc, Source
+
+
+def _embed_error_text(error: BaseException) -> str:
+    """Sanitized diagnostic of an embedding failure (RAG-46): the provider
+    error may carry an endpoint URL with credentials, so known-value masking
+    is not enough - the formats are scrubbed before the truncation. A
+    sanitization failure yields a safe code, never the raw text."""
+    try:
+        raw = f"{type(error).__name__}: {error}"
+    except Exception:
+        raw = "<exception with an unprintable message>"
+    try:
+        return scrub_diagnostic(raw)[:300]
+    except Exception:
+        return "message withheld (sanitization failed)"
 
 
 def _journal_embed(source: str, path: str, chunks: int, started: float,
@@ -43,7 +58,8 @@ def _journal_embed(source: str, path: str, chunks: int, started: float,
     ``model`` is the plan entry's model and one event is written per entry:
     the duration belongs to that entry's own embedding pass. With the default
     single-entry plan this is exactly the historical event (the entry model is
-    ``config.EMBED_MODEL``).
+    ``config.EMBED_MODEL``). The error text is sanitized before it is stored
+    (RAG-46); the journal scrubs every field again at write time.
     """
     events.append_event("indexing", {
         "type": "embed_index",
@@ -54,7 +70,7 @@ def _journal_embed(source: str, path: str, chunks: int, started: float,
         "model": model,
         "duration_ms": round((time.monotonic() - started) * 1000, 1),
         "ok": error is None,
-        "error": str(error)[:300] if error else None,
+        "error": _embed_error_text(error) if error else None,
     })
 
 

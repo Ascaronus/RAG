@@ -18,6 +18,12 @@ Hard rules (TB-55):
 - never write keys, tokens, authorization headers or full document texts;
   query texts are stored as a scrubbed, truncated PREVIEW only — access to
   full texts is a separate right that this journal does not grant;
+- EVERY string field of an event (``message``, ``error``, ``url``, ``title``
+  and nested values alike) is sanitized before it reaches the disk (RAG-46):
+  the preview scrub alone never protected the other fields. The journal is
+  shared by the api and indexing streams and knows no service's secret
+  VALUES — only the format recognition applies here; each service masks its
+  known values earlier, when it builds the message;
 - event writing must never break the service: IO errors are logged to stderr
   and swallowed;
 - a missing measurement is never reported as zero: readers return ``None``
@@ -89,11 +95,28 @@ def _day_file(stream: str, when: datetime | None = None) -> Path:
 
 
 def append_event(stream: str, event: dict) -> bool:
-    """Append one event to the daily file of ``stream``. Never raises."""
+    """Append one event to the daily file of ``stream``. Never raises.
+
+    Every string value of the event is sanitized BEFORE it reaches the disk
+    (RAG-46): the preview scrub protected the query text only, while ``error``,
+    ``message``, ``url`` and nested values travel through untouched. The
+    journal is shared by the api and indexing streams and knows no service's
+    secret VALUES, so only the format recognition applies here; each service
+    masks its known values earlier, when it builds the message. A failure of
+    the sanitization itself must not break the journal nor leak: the free-text
+    values are then withheld and the event shape is kept.
+    """
     try:
         EVENTS_DIR.mkdir(parents=True, exist_ok=True)
         event = dict(event)
         event.setdefault("ts", utc_now())
+        try:
+            from rag.secrets import scrub_structure
+
+            event = scrub_structure(event)
+        except Exception:
+            event = {k: ("[REDACTED]" if isinstance(v, str) else v)
+                     for k, v in event.items()}
         with _day_file(stream).open("a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
         return True

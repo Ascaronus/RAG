@@ -36,7 +36,7 @@ flowchart LR
 |---|---|---|---|
 | `pause.json` | web | indexer | `{"paused": bool, "requested_at", "requested_by", "command_id"}` |
 | `trigger.json` | web | indexer | `{"command_id", "scope": "all"\|"source", "source": null\|"owner/repo"\|"name:slug", "full": bool, "action": "sync"\|"bg_rollback", "requested_at", "requested_by"}` (`action` — аддитивное поле, по умолчанию `"sync"`; см. ниже) |
-| `ack.json` | indexer | web | `{"command_id", "result", "message", "finished_at"}` — результат последней обработанной команды |
+| `ack.json` | indexer | web | `{"command_id", "result", "message", "finished_at"}` — результат последней обработанной команды; `message` санитизируется перед записью (секрето-подобные форматы вырезаются, ≤ 300 символов), подтверждения, записанные старой версией, санитизируются и при чтении |
 | `rerank.json` | web | api | `{"mode": "none"\|"blend"\|"ce", "requested_at", "requested_by", "command_id"}` |
 | `resources.json` | web | web | сохранённые лимиты CPU/RAM: `{"services": {"<имя>": {"cpus", "memory_mb", "updated_at", "by"}}}` |
 | `users.json` | web | web | пользователи панели: `{"version": 1, "users": [{"name", "password_hash", "roles", "enabled", "updated_at"}]}` |

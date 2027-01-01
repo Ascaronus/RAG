@@ -56,7 +56,7 @@ from rag.indexer.sources.gitops import (
 from rag.indexer.indexing import git_blob_url
 from rag.indexer.state import save_state
 from rag.kb import kb_for
-from rag.secrets import scrub_secrets
+from rag.secrets import scrub_diagnostic, scrub_secrets
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from rag.indexer.models import ModelPlan
@@ -71,6 +71,21 @@ def _journal(event_type: str, body: dict):
         "run_id": events.current_run(),
         **body,
     })
+
+
+def _safe_history_message(e: BaseException, limit: int = 300) -> str:
+    """The ONE sanitized diagnostic message of a history failure (RAG-46):
+    computed once per except block, shared by the journal and stdout, known
+    values masked first, truncation AFTER scrubbing. A sanitization failure
+    yields a safe code, never the raw text."""
+    try:
+        raw = f"{type(e).__name__}: {e}"
+    except Exception:
+        raw = "<exception with an unprintable message>"
+    try:
+        return scrub_diagnostic(raw)[:limit]
+    except Exception:
+        return "message withheld (sanitization failed)"
 
 
 def history_point_id(branch: str, commit: str, text: str) -> str:
@@ -289,8 +304,9 @@ def _scroll_history(slug: str, plan: "ModelPlan | None" = None,
     except Exception as e:
         # a missing collection (nothing indexed yet) or a store failure is not
         # a history-job failure: the pass simply has nothing to act on, and a
-        # partial page only ever leaves unseen points untouched
-        print(f"[history] scroll failed for {slug}: {str(e)[:200]}", flush=True)
+        # partial page only ever leaves unseen points untouched. The error
+        # text is sanitized before the log (RAG-46).
+        print(f"[history] scroll failed for {slug}: {scrub_diagnostic(str(e))[:200]}", flush=True)
         return points
 
 
@@ -413,10 +429,13 @@ def sync_repo_history(plan: "ModelPlan", state: dict, slug: str) -> dict | None:
             except Exception as e:
                 # a failing commit does not stop the branch: it is journalled
                 # and the branch tip is still recorded (the next advance window
-                # starts after it; a re-trigger re-does nothing by design)
+                # starts after it; a re-trigger re-does nothing by design).
+                # The message is computed ONCE, sanitized, and feeds both
+                # sinks (RAG-46).
+                msg = _safe_history_message(e)
                 _journal("history_error", {"repo": slug, "branch": branch,
-                                           "commit": sha, "error": str(e)[:300]})
-                print(f"[{slug}] history {branch}@{sha[:8]}: {e}", flush=True)
+                                           "commit": sha, "error": msg})
+                print(f"[{slug}] history {branch}@{sha[:8]}: {msg}", flush=True)
             backfilled[sha] = ts
         if paused:
             # the tip is NOT recorded: the next cycle redoes this branch from

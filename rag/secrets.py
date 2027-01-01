@@ -16,7 +16,10 @@ be separate duplicates):
 3. value redaction (``redact``): known secret strings (API keys, the Qdrant
    key) are replaced with ``***`` in texts that may reach a response or a log
    (Qdrant error texts are passed through to the API response and may contain
-   URLs).
+   URLs);
+4. diagnostic scrubbing (``scrub_diagnostic`` / ``scrub_structure``): ONE safe
+   message for logs, events, state and acks — known values of the calling
+   service first, then secret-like formats (RAG-46).
 
 Plus the credential bootstrap helper (:func:`resolve_secret_file_refs`): the
 Docker-secrets style ``<BASE>_FILE`` -> ``<BASE>`` reference resolution the
@@ -25,6 +28,7 @@ instead of environment variables.
 """
 import re
 from pathlib import Path
+from urllib.parse import unquote
 
 # --- anti-leak: secrets do not enter the index, working code is not lost -------
 # A file is cut off only by path/name (an explicit secrets store). A value
@@ -195,6 +199,91 @@ def redact(text, secrets=()) -> str:
         if len(secret) >= 4:
             out = out.replace(secret, "***")
     return out
+
+
+# --- diagnostics: one safe message for logs, events, state and acks -------------
+#
+# The patterns below serve DIAGNOSTIC texts only (exception messages, journal
+# fields, state error records); indexed document content keeps going through
+# scrub_secrets alone. Known secret VALUES are the calling service's
+# responsibility (``redact`` with its own secrets - the indexer's token never
+# travels to the API and vice versa, RAG-46); the formats below are shared.
+
+# any-scheme URL with userinfo: git echoes the remote URL in its own errors
+# (SECRET_DSN_RE covers the known DSN schemes, this one covers the rest)
+SECRET_URL_USERINFO_RE = re.compile(
+    r"((?:[a-z][a-z0-9+.\-]{1,15}):\/\/[^\s'\"`/@:]{1,128}:)"
+    r"([^\s'\"`/@]{1,256})(@)"
+)
+# credential-style headers: `Authorization: Bearer x`, `X-API-Key: y`. The
+# value runs to the end of the LINE (`.` never crosses \n): everything after
+# the header name is credential material. With a scheme word (Bearer/Basic)
+# the scheme stays, only the token is masked
+SECRET_HEADER_RE = re.compile(
+    r"(?i)\b(authorization|proxy-authorization|x-api-key|x-auth-token|api-key)"
+    r"(\s*[:=]\s*)(\S.*)"
+)
+
+
+def _header_sub(m: re.Match) -> str:
+    val = m.group(3)
+    low = val.lower()
+    if low.startswith(("bearer ", "basic ")):
+        return m.group(1) + m.group(2) + val.split(None, 1)[0] + " [REDACTED]"
+    return m.group(1) + m.group(2) + "[REDACTED]"
+# `Basic <base64>` auth: the token must carry a digit/symbol/pad character,
+# so prose words after "Basic" (alphabetic-only) stay untouched
+SECRET_BASIC_AUTH_TOKEN_RE = re.compile(
+    r"(?i)\b(basic)\s+(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{16,}={0,2}"
+)
+# query parameters of URLs in error texts: `?token=x`, `&api_key=y`; the value
+# charset includes % so a URL-encoded value is masked as a whole
+SECRET_QUERY_PARAM_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+    r"refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|"
+    r"signature|sig|credential|key)=)"
+    r"([A-Za-z0-9%._~\-+=]{6,})"
+)
+
+
+def scrub_diagnostic(text, secrets=()) -> str:
+    """ONE diagnostic message safe for logs, events, state and acks (RAG-46).
+
+    Order matters: percent-decode (an encoded secret must not hide behind
+    ``%3D``), then the caller's known secret VALUES, then the secret-like
+    formats (headers, user:pass URLs of any scheme, query parameters, Basic
+    auth), then the shared ``scrub_secrets`` recognition (DSN, Bearer, key
+    formats, quoted/bare key-value pairs). Truncation is the CALLER's job and
+    must happen AFTER this call: a cut before scrubbing leaves a secret
+    fragment behind (RAG-46 item 10).
+    """
+    out = str(text)
+    if "%" in out:
+        out = unquote(out)
+    out = redact(out, secrets)
+    out = SECRET_HEADER_RE.sub(_header_sub, out)
+    out = SECRET_URL_USERINFO_RE.sub(lambda m: m.group(1) + "[REDACTED]" + m.group(3), out)
+    out = SECRET_QUERY_PARAM_RE.sub(lambda m: m.group(1) + "[REDACTED]", out)
+    out = SECRET_BASIC_AUTH_TOKEN_RE.sub(lambda m: m.group(1) + " [REDACTED]", out)
+    out, _ = scrub_secrets(out)
+    return out
+
+
+def scrub_structure(obj, secrets=()):
+    """Recursively scrub every string inside a nested structure (RAG-46).
+
+    Journal events and state records nest messages under ``message``/``error``
+    keys and inside dicts/lists; the top-level filter alone does not protect
+    them. Dict keys are field names and are kept; every string value is passed
+    through :func:`scrub_diagnostic`; non-string values pass through untouched.
+    """
+    if isinstance(obj, str):
+        return scrub_diagnostic(obj, secrets)
+    if isinstance(obj, dict):
+        return {k: scrub_structure(v, secrets) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [scrub_structure(v, secrets) for v in obj]
+    return obj
 
 
 def resolve_secret_file_refs(environ) -> tuple[dict, list[str]]:
