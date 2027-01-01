@@ -104,8 +104,12 @@ def main(argv: list[str] | None = None) -> int:
             updated, skipped = backfill_collection(name, dry_run=args.dry_run)
         except Exception as e:  # a missing collection or a connection problem: keep going
             # the store error may carry a connection URL with credentials:
-            # sanitize before stderr (RAG-46)
-            msg = scrub_diagnostic(f"{type(e).__name__}: {e}")[:300]
+            # sanitize before stderr (RAG-46); a scrubbing failure yields the
+            # safe code, never the raw text (review L-6)
+            try:
+                msg = scrub_diagnostic(f"{type(e).__name__}: {e}")[:300]
+            except Exception:
+                msg = "message withheld (sanitization failed)"
             print(f"[kb-backfill] {name}: {msg}", file=sys.stderr, flush=True)
             failed += 1
             continue

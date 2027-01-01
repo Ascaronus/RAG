@@ -94,6 +94,19 @@ def _day_file(stream: str, when: datetime | None = None) -> Path:
     return EVENTS_DIR / f"{stream}-{when.strftime('%Y%m%d')}.jsonl"
 
 
+def _withhold_all(obj):
+    """Recursive last-resort withhold: EVERY string value is replaced, at any
+    nesting depth. The scrub_structure failure path must not leave nested
+    texts raw (review L-5): the event shape is kept, the free texts are not."""
+    if isinstance(obj, str):
+        return "[REDACTED]"
+    if isinstance(obj, dict):
+        return {k: _withhold_all(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_withhold_all(v) for v in obj]
+    return obj
+
+
 def append_event(stream: str, event: dict) -> bool:
     """Append one event to the daily file of ``stream``. Never raises.
 
@@ -115,8 +128,7 @@ def append_event(stream: str, event: dict) -> bool:
 
             event = scrub_structure(event)
         except Exception:
-            event = {k: ("[REDACTED]" if isinstance(v, str) else v)
-                     for k, v in event.items()}
+            event = _withhold_all(event)
         with _day_file(stream).open("a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
         return True

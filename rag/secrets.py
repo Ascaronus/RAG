@@ -1,6 +1,6 @@
 """Anti-leak layer: secrets never enter the index, never reach a log or response.
 
-Three independent mechanisms, shared by the indexer and the API (a single copy
+Four independent mechanisms, shared by the indexer and the API (a single copy
 now - the scrubber in the indexer and the response redactor in the API used to
 be separate duplicates):
 
@@ -210,10 +210,11 @@ def redact(text, secrets=()) -> str:
 # travels to the API and vice versa, RAG-46); the formats below are shared.
 
 # any-scheme URL with userinfo: git echoes the remote URL in its own errors
-# (SECRET_DSN_RE covers the known DSN schemes, this one covers the rest)
+# (SECRET_DSN_RE covers the known DSN schemes, this one covers the rest).
+# Case-insensitive: an echoed URL may carry an upper-case scheme (review L-2)
 SECRET_URL_USERINFO_RE = re.compile(
     r"((?:[a-z][a-z0-9+.\-]{1,15}):\/\/[^\s'\"`/@:]{1,128}:)"
-    r"([^\s'\"`/@]{1,256})(@)"
+    r"([^\s'\"`/@]{1,256})(@)", re.I
 )
 # credential-style headers: `Authorization: Bearer x`, `X-API-Key: y`. The
 # value runs to the end of the LINE (`.` never crosses \n): everything after
@@ -246,26 +247,38 @@ SECRET_QUERY_PARAM_RE = re.compile(
 )
 
 
-def scrub_diagnostic(text, secrets=()) -> str:
-    """ONE diagnostic message safe for logs, events, state and acks (RAG-46).
-
-    Order matters: percent-decode (an encoded secret must not hide behind
-    ``%3D``), then the caller's known secret VALUES, then the secret-like
-    formats (headers, user:pass URLs of any scheme, query parameters, Basic
-    auth), then the shared ``scrub_secrets`` recognition (DSN, Bearer, key
-    formats, quoted/bare key-value pairs). Truncation is the CALLER's job and
-    must happen AFTER this call: a cut before scrubbing leaves a secret
-    fragment behind (RAG-46 item 10).
-    """
-    out = str(text)
-    if "%" in out:
-        out = unquote(out)
+def _scrub_pass(out: str, secrets=()) -> str:
+    """One recognition pass: known values of the caller first, then the
+    secret-like formats (headers, user:pass URLs of any scheme, query
+    parameters, Basic auth), then the shared ``scrub_secrets`` recognition
+    (DSN, Bearer, key formats, quoted/bare key-value pairs)."""
     out = redact(out, secrets)
     out = SECRET_HEADER_RE.sub(_header_sub, out)
     out = SECRET_URL_USERINFO_RE.sub(lambda m: m.group(1) + "[REDACTED]" + m.group(3), out)
     out = SECRET_QUERY_PARAM_RE.sub(lambda m: m.group(1) + "[REDACTED]", out)
     out = SECRET_BASIC_AUTH_TOKEN_RE.sub(lambda m: m.group(1) + " [REDACTED]", out)
     out, _ = scrub_secrets(out)
+    return out
+
+
+def scrub_diagnostic(text, secrets=()) -> str:
+    """ONE diagnostic message safe for logs, events, state and acks (RAG-46).
+
+    Two recognition passes: first on the text AS WRITTEN, then - while the
+    result still contains ``%`` - on the percent-decoded form. Both directions
+    matter: an encoded secret must not hide behind ``%3D``/``%20``, yet
+    decoding FIRST would break matches the raw form satisfies (``?api_key=a%20b``
+    decodes to a space and the query-parameter pattern stops matching;
+    ``user:p%40ss@host`` decodes the ``@`` that ends the userinfo match early;
+    ``user:pa%2Fss@host`` decodes to a ``/`` no pattern class allows) - review
+    M-1. Known secret VALUES are masked in BOTH forms: a value containing a
+    literal ``%XX`` sequence is only found in the raw form (review L-1).
+    Truncation is the CALLER's job and must happen AFTER this call: a cut
+    before scrubbing leaves a secret fragment behind (RAG-46 item 10).
+    """
+    out = _scrub_pass(str(text), secrets)
+    if "%" in out:
+        out = _scrub_pass(unquote(out), secrets)
     return out
 
 

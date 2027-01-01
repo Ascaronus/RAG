@@ -305,8 +305,10 @@ def _scroll_history(slug: str, plan: "ModelPlan | None" = None,
         # a missing collection (nothing indexed yet) or a store failure is not
         # a history-job failure: the pass simply has nothing to act on, and a
         # partial page only ever leaves unseen points untouched. The error
-        # text is sanitized before the log (RAG-46).
-        print(f"[history] scroll failed for {slug}: {scrub_diagnostic(str(e))[:200]}", flush=True)
+        # text is sanitized before the log (RAG-46) with the same safe-code
+        # contract as every other sink: a scrubbing failure yields the code,
+        # never the raw text (review L-6).
+        print(f"[history] scroll failed for {slug}: {_safe_history_message(e, 200)}", flush=True)
         return points
 
 

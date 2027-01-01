@@ -109,9 +109,18 @@ def scrub_jsonl_file(path: Path, dry_run: bool) -> tuple[int, int]:
     reader skips them anyway and rewriting them could hide the damage.
     """
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return 0, 0
+    # split on "\n" ONLY: splitlines() would also cut inside a JSON string at
+    # U+2028/U+2029/U+0085 (json.dumps(ensure_ascii=False) prints them
+    # literally), turning one valid record into two torn lines and losing the
+    # event (review L-3). read_text normalises CRLF, so "\n" is the only real
+    # separator here.
+    trailing_newline = text.endswith("\n")
+    lines = text.split("\n")
+    if trailing_newline:
+        lines = lines[:-1]  # the empty tail element is not a line
     changed = 0
     out_lines: list[str] = []
     for line in lines:
@@ -137,7 +146,8 @@ def scrub_jsonl_file(path: Path, dry_run: bool) -> tuple[int, int]:
         out_lines.append(new_line)
     if changed and not dry_run:
         tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        tmp.write_text("\n".join(out_lines) + ("\n" if trailing_newline else ""),
+                       encoding="utf-8")
         tmp.replace(path)
     return changed, len(lines)
 

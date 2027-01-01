@@ -76,7 +76,7 @@ from rag.indexer.settings import DISTRIBUTED_ENABLED, RAG_REPOS, WORKER_ID
 from rag.indexer.sources import source_names
 from rag.indexer.state import load_state
 from rag.indexer.store import ensure_collection, ensure_tenant_collections, tenant_enabled
-from rag.indexer.sync import sync_all
+from rag.indexer.sync import _safe_message, sync_all
 from rag.providers import get_embedding_provider
 
 # while window-paused the loop wakes this often: the heartbeat (the liveness
@@ -359,16 +359,21 @@ def main():
         try:
             sync_all(plan, state)
         except Exception as e:
-            print(f"cycle error: {e}", flush=True)
+            # ONE sanitized message for every sink (stdout, journal, notify):
+            # the outermost handler must not re-print the raw exception text
+            # (RAG-46; the inner handlers sanitize their own failures, this
+            # one is the last net for the infrastructure-level errors)
+            msg = _safe_message(e)
+            print(f"cycle error: {msg}", flush=True)
             events.append_event("indexing", {
                 "type": "error",
                 "component": "indexer",
                 "operation": "cycle",
                 "source": None,
-                "message": str(e)[:300],
+                "message": msg,
                 "run_id": run_id,
             })
-            notify.notify_cycle(False, None, str(e))
+            notify.notify_cycle(False, None, msg)
         else:
             notify.notify_cycle(True, _cycle_stats(state, time.monotonic() - cycle_started))
         _write_heartbeat({

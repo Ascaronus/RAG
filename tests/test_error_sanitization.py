@@ -70,6 +70,51 @@ def test_scrub_diagnostic_plain_text_untouched():
     assert scrub_diagnostic(text) == text
 
 
+def test_scrub_diagnostic_encoded_query_param():
+    # review M-1: decoding must not run before the format recognition - the
+    # raw form `abc%20tok...` matches the query-parameter pattern, while the
+    # decoded `abc tok...` stops matching (a space is outside the value class)
+    out = scrub_diagnostic("https://api.example.com/v1?api_key=abc%20tok1234567890")
+    assert "tok1234567890" not in out
+    assert "[REDACTED]" in out
+
+
+def test_scrub_diagnostic_encoded_userinfo():
+    # review M-1: `%40` decodes to the `@` that ends the userinfo match early
+    # (only the password HEAD would be masked), `%2F` decodes to a `/` no
+    # pattern class allows (nothing matches, the password leaks whole)
+    secret = "SYNTHPASS-DO-NOT-LEAK-4b7c"
+    for text in (
+        f"https://user:p%40ss{secret}@host.example/x.git",
+        f"https://user:pa%2Fss{secret}@host.example/x.git",
+        f"ssh://user:pa%3A{secret}@host.example/repo",
+    ):
+        out = scrub_diagnostic(text)
+        assert secret not in out, f"secret survived: {text!r} -> {out!r}"
+        for frag in ("SYNTHPASS", "4b7c"):
+            assert frag not in out
+
+
+def test_scrub_diagnostic_known_value_percent_sequence():
+    # review L-1: a known value carrying a literal `%XX` is only found in the
+    # RAW form (before decoding); a known value in its decoded form is only
+    # found AFTER decoding - both passes must run the known-value masking
+    raw_secret = "SYNTH%41VALUE9f3a"
+    out = scrub_diagnostic(f"clone failed: denied {raw_secret}", [raw_secret])
+    assert raw_secret not in out and "SYNTH" not in out
+    out = scrub_diagnostic("clone failed: denied SYNTH%41VALUE9f3a",
+                           ["SYNTHAVALUE9f3a"])
+    assert "SYNTHAVALUE9f3a" not in out and "SYNTH" not in out
+
+
+def test_scrub_diagnostic_uppercase_scheme_short_password():
+    # review L-2: an upper-case scheme and a short password (the DSN fallback
+    # needs >= 6 chars): the userinfo pattern is case-insensitive
+    out = scrub_diagnostic("HTTPS://user:ab12SYNTH@host.example/x.git")
+    assert "SYNTH" not in out
+    assert "[REDACTED]" in out
+
+
 def test_scrub_structure_nested_values():
     event = {
         "type": "error",
@@ -172,6 +217,25 @@ def test_git_bytes_failure_is_safe(tmp_path, monkeypatch):
     text = str(ei.value)
     _assert_no_marker(text)
     assert "show" in text and "exit 128" in text
+
+
+def test_git_decode_error_is_safe(tmp_path, monkeypatch):
+    # review L-8: the text=True decode failure carries the offending output
+    # (which may hold the token URL) in its own str(); the caught message must
+    # keep only the operation, with no command and no chained exception
+    monkeypatch.setattr(gitops, "GITHUB_TOKEN", MARKER)
+    monkeypatch.setattr(
+        subprocess, "run",
+        _fake_run(raises=UnicodeDecodeError(
+            "utf-8", TOKEN_URL.encode() + b"\xff", 0, 1, "invalid start byte")))
+    with pytest.raises(RuntimeError) as ei:
+        gitops.git(tmp_path, "clone", TOKEN_URL, str(tmp_path / "repo"))
+    text = str(ei.value)
+    _assert_no_marker(text)
+    assert TOKEN_URL not in text
+    assert "clone" in text and "UTF-8" in text
+    assert ei.value.__cause__ is None
+    assert ei.value.__suppress_context__ is True
 
 
 def test_git_multiline_stderr_network_error_is_safe(tmp_path, monkeypatch):
@@ -474,3 +538,41 @@ def test_scrub_state_tool_dry_run_and_archives(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     _assert_no_marker(archive.read_text(encoding="utf-8"))
     json.loads(archive.read_text(encoding="utf-8"))
+
+
+def test_scrub_jsonl_keeps_u2028_records(tmp_path):
+    # review L-3: U+2028 inside a string field must not split one valid record
+    # into two torn lines (json.dumps(ensure_ascii=False) prints the character
+    # literally; splitlines() would cut inside the JSON string)
+    path = tmp_path / "api-20270101.jsonl"
+    event = {"type": "search", "query": "line\u2028separator",
+             "message": f"boom {TOKEN_URL}"}
+    path.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
+    changed, total = scrub_state.scrub_jsonl_file(path, dry_run=False)
+    assert total == 1 and changed == 1
+    text = path.read_text(encoding="utf-8")
+    assert text.count("\n") == 1  # exactly one line, the record was not split
+    ev = json.loads(text)  # the whole file is one valid JSON record
+    _assert_no_marker(ev["message"])
+    assert ev["query"] == "line\u2028separator"  # the exotic character survives
+    # idempotent: a second pass reports no change
+    changed2, _ = scrub_state.scrub_jsonl_file(path, dry_run=False)
+    assert changed2 == 0
+
+
+def test_scrub_jsonl_keeps_torn_lines(tmp_path):
+    # review L-8: a torn line (a crash mid-write) is kept byte-for-byte:
+    # rewriting it could hide the damage and the reader skips it anyway; the
+    # valid record next to it is still sanitized, no extra newline is added
+    path = tmp_path / "api-20270101.jsonl"
+    good = json.dumps({"type": "search", "message": f"ok {TOKEN_URL}"},
+                      ensure_ascii=False)
+    path.write_text(good + "\n" + '{"type": "search", "message": "torn',
+                    encoding="utf-8")
+    changed, total = scrub_state.scrub_jsonl_file(path, dry_run=False)
+    assert changed == 1 and total == 2
+    lines = path.read_text(encoding="utf-8").split("\n")
+    assert len(lines) == 2
+    _assert_no_marker(lines[0])
+    assert json.loads(lines[0])["type"] == "search"  # the valid record stays valid
+    assert lines[1] == '{"type": "search", "message": "torn'  # torn: untouched
