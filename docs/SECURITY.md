@@ -377,12 +377,12 @@ RAG_WEB_DOCKER_SOCK=/dev/null
 
 | Операция | Маршрут | Ограничения |
 |---|---|---|
-| рукопожатие CLI | `GET /_ping`, `GET /version` | с префиксом `/vN.M/` (согласование версии API) |
+| рукопожатие CLI | `HEAD /_ping`, `GET /_ping`, `GET /version` | с префиксом `/vN.M/` (согласование версии API); `HEAD` ретранслируется только заголовком |
 | статус, лимиты | `GET /containers/<name>/json` | только 5 rag-контейнеров |
-| потребление | `GET /containers/<name>/stats?stream=false` | только 5; только `--no-stream` |
+| потребление | `GET /containers/<name>/stats?stream=0\|false` | только 5; только `--no-stream` (`stream=0` — формат CLI 27.x, `stream=false` — новых); допустим только `one-shot=1` |
 | диск | `GET /system/df` | — |
-| start/stop/restart | `POST /containers/<name>/start\|stop\|restart` | только 5; grace-период `?t=<сек>` |
-| лимиты | `PATCH /containers/<name>/update` | только 5; ключи тела — только ресурсы (`NanoCpus`, `Memory`, …): update не меняет монтирования, сети и привилегии |
+| start/stop/restart | `POST /containers/<name>/start\|stop\|restart` | только 5; grace-период `?t=<сек>`; тело 204/304 не читается (иначе держался бы слот на весь таймаут) |
+| лимиты | `PATCH /containers/<name>/update` | только 5; тело — ровно полная форма `UpdateConfig` от docker CLI: ресурсы разрешены, а монтирования/сети/устройства/привилегии — только пустые или нулевые значения (`CgroupParent`, `Devices`, `Ulimits`, …), любой ненулевой «не-ресурс» — 403 |
 | бэкапы | `POST /containers/rag-api/exec` | только `rag-api`; `Cmd` строго `python -m rag.backup snapshot/restore` с именем бандла под маской; exec-id отслеживаются прокси, `/exec/<id>/start` и `/exec/<id>/json` — только для выданных им id |
 
 **Что даёт режим прокси.** Скомпрометированный процесс панели больше не имеет

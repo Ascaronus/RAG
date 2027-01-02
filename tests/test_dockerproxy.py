@@ -45,10 +45,78 @@ def test_backup_name_mask_matches_the_web_backups():
     assert dockerproxy.NAME_RE.pattern == backups.NAME_RE.pattern
 
 
+def test_backup_argv_matches_the_proxy_allow_list(monkeypatch):
+    """Drift guard: the argv backups.py builds must stay inside the proxy's
+    exec allow-list (BACKUP_CMD + BACKUP_FLAGS + the snapshot/restore shapes).
+    A new flag added to the panel without a proxy sync would silently break
+    backups in proxy mode — this test catches that."""
+    from rag.web import backups
+
+    captured: list[list[str]] = []
+
+    def fake_docker(argv, **kwargs):
+        captured.append(list(argv))
+        return False, "captured"          # stop before the manifest is read
+
+    monkeypatch.setattr(backups.dockerctl, "docker", fake_docker)
+    monkeypatch.setattr(backups, "_read_manifest", lambda name: {"version": 1})
+
+    seen_flags: set[str] = set()
+    for with_acl, with_lessons in ((True, True), (False, True),
+                                   (False, False)):
+        captured.clear()
+        with pytest.raises(Exception):     # the fake docker failure is a 502
+            backups.create_backup(with_acl=with_acl,
+                                  with_lessons=with_lessons)
+        argv = captured[0]
+        assert argv[0] == "exec"
+        assert argv[1] == dockerproxy.BACKUP_CONTAINER
+        rest = argv[2:]
+        assert rest[:len(dockerproxy.BACKUP_CMD)] == list(dockerproxy.BACKUP_CMD)
+        sub = rest[len(dockerproxy.BACKUP_CMD):]
+        assert sub[0] == "snapshot" and sub[1] == "--out"
+        assert sub[2].startswith("/backups/")     # inside the bundle volume
+        flags = {a for a in sub[3:] if a.startswith("--")}
+        assert flags <= set(dockerproxy.BACKUP_FLAGS)
+        seen_flags |= flags
+    # the proxy allow-list is exactly the union of the flags the panel emits
+    assert seen_flags == set(dockerproxy.BACKUP_FLAGS)
+
+    # the restore shape stays inside the allow-list too
+    captured.clear()
+    with pytest.raises(Exception):
+        backups.restore_backup("20260102T000000Z", confirm=True)
+    argv = captured[0]
+    assert argv[:2] == ["exec", dockerproxy.BACKUP_CONTAINER]
+    rest = argv[2:]
+    assert rest[:len(dockerproxy.BACKUP_CMD)] == list(dockerproxy.BACKUP_CMD)
+    sub = rest[len(dockerproxy.BACKUP_CMD):]
+    assert sub[0] == "restore" and sub[1] == "--manifest"
+    assert sub[2].startswith("/backups/20260102T000000Z/")
+    assert not any(a.startswith("--") for a in sub[3:])
+
+
 # --- the classifier: allow-list ------------------------------------------------
+
+# the exact body the docker CLI (27.4.1 pinned in web.Dockerfile, and 29.x)
+# sends for `docker update --cpus 0.5 --memory 512m`: the FULL UpdateConfig
+# — every resource field, zero/null where unset, plus an empty RestartPolicy
+UPDATE_CLI_BODY = (b'{"CpuShares":0,"Memory":536870912,"NanoCpus":500000000,'
+                   b'"CgroupParent":"","BlkioWeight":0,"BlkioWeightDevice":null,'
+                   b'"BlkioDeviceReadBps":null,"BlkioDeviceWriteBps":null,'
+                   b'"BlkioDeviceReadIOps":null,"BlkioDeviceWriteIOps":null,'
+                   b'"CpuPeriod":0,"CpuQuota":0,"CpuRealtimePeriod":0,'
+                   b'"CpuRealtimeRuntime":0,"CpusetCpus":"","CpusetMems":"",'
+                   b'"Devices":null,"DeviceCgroupRules":null,'
+                   b'"DeviceRequests":null,"MemoryReservation":0,'
+                   b'"MemorySwap":0,"MemorySwappiness":null,'
+                   b'"OomKillDisable":null,"PidsLimit":null,"Ulimits":null,'
+                   b'"RestartPolicy":{"Name":""}}')
 
 ALLOWED = [
     ("GET", "/_ping", b""),
+    ("HEAD", "/_ping", b""),                             # the CLI pings HEAD first
+    ("HEAD", "/v1.47/_ping", b""),                      # versioned handshake
     ("GET", "/version", b""),
     ("GET", "/v1.51/version", b""),          # the CLI negotiation prefix
     ("GET", "/v1.43/containers/rag-api/json", b""),
@@ -58,6 +126,8 @@ ALLOWED = [
     ("GET", "/containers/rag-mcp/json", b""),
     ("GET", "/containers/rag-web/json", b""),
     ("GET", "/containers/rag-api/stats?stream=false", b""),
+    ("GET", "/containers/rag-api/stats?stream=0", b""),  # the CLI 27.x wire form
+    ("GET", "/containers/rag-api/stats?stream=0&one-shot=1", b""),
     ("GET", "/system/df", b""),
     ("POST", "/containers/rag-qdrant/start", b""),
     ("POST", "/containers/rag-indexer/stop?t=10", b""),
@@ -70,12 +140,19 @@ ALLOWED = [
                 "--out", "/backups/20260102T000000Z",
                 "--include-acl", "--include-lessons"]}).encode()),
     ("POST", "/containers/rag-api/exec", json.dumps({
+        "AttachStdin": False, "Tty": False,          # the explicit CLI form
+        "Cmd": ["python", "-m", "rag.backup", "snapshot",
+                "--out", "/backups/20260102T000000Z"]}).encode()),
+    ("POST", "/containers/rag-api/exec", json.dumps({
         "Cmd": ["python", "-m", "rag.backup", "restore", "--manifest",
                 "/backups/20260102T000000Z/manifest.json"]}).encode()),
     ("PATCH", "/containers/rag-qdrant/update",
      json.dumps({"NanoCpus": 800000000, "Memory": 2147483648}).encode()),
     ("PATCH", "/containers/rag-api/update",
      json.dumps({"CpusetCpus": "0-1"}).encode()),
+    # the FULL UpdateConfig the docker CLI 27.4.1/29 always sends (every
+    # resource field, zero/null where unset, empty RestartPolicy)
+    ("PATCH", "/containers/rag-api/update", UPDATE_CLI_BODY),
 ]
 
 DENIED = [
@@ -94,7 +171,16 @@ DENIED = [
     ("GET", "/containers/rag-api/json?x=1", b""),
     ("GET", "/containers/rag-api/stats", b""),              # streaming stats
     ("GET", "/containers/rag-api/stats?stream=true", b""),
+    ("GET", "/containers/rag-api/stats?stream=0&x=1", b""),  # extra parameter
+    ("GET", "/containers/rag-api/stats?stream=0&one-shot=2", b""),
     ("POST", "/containers/rag-api/start?evil=1", b""),
+    # HEAD is relayed for the CLI handshake only
+    ("HEAD", "/version", b""),
+    ("HEAD", "/containers/rag-api/json", b""),
+    ("HEAD", "/containers/rag-api/stats?stream=0", b""),
+    # exec routes take no query parameters
+    ("GET", "/exec/" + "e" * 64 + "/json?x=1", b""),
+    ("POST", "/exec/" + "e" * 64 + "/start?t=1", b""),
 ]
 
 
@@ -157,6 +243,12 @@ EXEC_DENIED_BODIES = [
     json.dumps({"AttachStdin": True,
                 "Cmd": ["python", "-m", "rag.backup", "snapshot", "--out",
                         "/backups/b"]}).encode(),               # stdin would hang
+    json.dumps({"AttachStdin": 1,
+                "Cmd": ["python", "-m", "rag.backup", "snapshot", "--out",
+                        "/backups/b"]}).encode(),               # a truthy int, not false
+    json.dumps({"AttachStdin": "false",
+                "Cmd": ["python", "-m", "rag.backup", "snapshot", "--out",
+                        "/backups/b"]}).encode(),               # a string, not a bool
 ]
 
 
@@ -184,10 +276,23 @@ UPDATE_DENIED_BODIES = [
     b"not json",
     json.dumps({"Privileged": True}).encode(),
     json.dumps({"RestartPolicy": {"Name": "always"}}).encode(),
+    json.dumps({"RestartPolicy": {"Name": "", "MaximumRetryCount": 3}}).encode(),
     json.dumps({"Memory": "unlimited"}).encode(),       # non-numeric memory
     json.dumps({"NanoCpus": float("nan")}).encode(),
+    json.dumps({"NanoCpus": float("inf")}).encode(),
     json.dumps({"NanoCpus": True}).encode(),            # bool is not a number
     json.dumps(["NanoCpus"]).encode(),                  # not an object
+    # the CLI sends these as null/empty; a real value would change mounts,
+    # networks, devices or privileges — the proxy must refuse it
+    json.dumps({"CgroupParent": "other-cgroup"}).encode(),
+    json.dumps({"Devices": [{"PathOnHost": "/dev/sda",
+                             "PathInContainer": "/dev/sda",
+                             "Permissions": "rwm"}]}).encode(),
+    json.dumps({"Ulimits": [{"Name": "nofile", "Soft": 100, "Hard": 200}]}).encode(),
+    json.dumps({"DeviceCgroupRules": ["c 19:* rwm"]}).encode(),
+    json.dumps({"CpusetCpus": 5}).encode(),             # selector must be a string
+    json.dumps({"OomKillDisable": "yes"}).encode(),     # not a boolean
+    json.dumps({"PidsLimit": True}).encode(),           # bool is not a number
 ]
 
 
@@ -204,8 +309,10 @@ def test_exec_store_expires_and_caps():
     store = dockerproxy.ExecStore(ttl=0.05, max_entries=4)
     store.add("a")
     assert store.has("a")
-    import time
-    time.sleep(0.06)
+    # age the entry past the ttl deterministically: a real sleep races the
+    # host clock granularity (Windows returned sleep(0.06) at 0.046 here)
+    with store._lock:
+        store._ids["a"] -= store._ttl + 0.01
     assert not store.has("a")           # expired
     for i in range(10):
         store.add(f"id{i}")
@@ -253,13 +360,33 @@ class FakeDaemon(BaseHTTPRequestHandler):
         else:
             self._json(404, {"message": "not found"})
 
+    def do_HEAD(self):
+        # the CLI handshake pings with HEAD first; a real daemon answers
+        # with headers only (no body) and keeps the connection alive
+        if self.path == "/_ping":
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         if length:
             self.rfile.read(length)
-        if self.path == "/containers/rag-api/exec":
+        route = self.path.split("?")[0]
+        if route == "/containers/rag-api/exec":
             self._json(201, {"Id": EXEC_ID, "Warnings": None})
-        elif self.path == f"/exec/{EXEC_ID}/start":
+        elif route in ("/containers/rag-qdrant/start",
+                       "/containers/rag-indexer/stop",
+                       "/containers/rag-mcp/restart"):
+            # start/stop/restart answer 204 (304 when already stopped) and
+            # the daemon holds the keep-alive connection — the proxy must
+            # not wait for a body that never comes
+            self.send_response(304 if route.endswith("stop") else 204)
+            self.end_headers()
+        elif route == f"/exec/{EXEC_ID}/start":
             # the hijacked exec stream: headers, then raw frames, then close
             self.close_connection = True
             self.wfile.write(
@@ -348,6 +475,28 @@ def test_proxy_exec_flow_tracks_the_id(proxy_stack):
 
 def test_proxy_healthcheck(proxy_stack):
     assert proxy_stack.healthcheck(timeout=5.0) == 0
+
+
+def test_proxy_head_ping_is_relayed_head_only(proxy_stack):
+    # the CLI handshake starts with HEAD /_ping: the daemon answers with
+    # headers only — the proxy relays the head and closes without waiting
+    # for a body that never comes
+    resp = raw_request(proxy_stack, http_line("HEAD", "/_ping"))
+    assert resp.startswith(b"HTTP/1.1 200")
+    assert not resp.endswith(b"OK")          # no body relayed for HEAD
+
+
+def test_proxy_control_204_304_are_relayed_without_hanging(proxy_stack):
+    # start/stop/restart answer 204/304 and the daemon holds the keep-alive
+    # connection: reading a body that never comes would block the handler
+    # for the full upstream timeout (a 300 s slot leak per call, and at 64
+    # such calls the proxy would 503 everything)
+    resp = raw_request(proxy_stack,
+                       http_line("POST", "/containers/rag-qdrant/start"))
+    assert resp.startswith(b"HTTP/1.1 204")
+    resp = raw_request(proxy_stack,
+                       http_line("POST", "/containers/rag-indexer/stop?t=10"))
+    assert resp.startswith(b"HTTP/1.1 304")
 
 
 def test_main_healthcheck_connects_without_rebinding(proxy_stack, monkeypatch):

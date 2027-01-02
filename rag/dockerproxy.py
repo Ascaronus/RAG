@@ -18,14 +18,20 @@ socket, so an upgrade never changes behaviour on its own.
 Allowed routes (the complete surface; the docker CLI in rag-web may reach the
 daemon through the proxy ONLY via these):
 
-- ``GET /_ping`` and ``GET /version`` — the docker CLI handshake;
+- ``HEAD /_ping`` (head-only relay) and ``GET /_ping`` / ``GET /version`` —
+  the docker CLI handshake;
 - ``GET /containers/<name>/json`` — inspect (status, resource limits);
-- ``GET /containers/<name>/stats?stream=false`` — one-shot usage;
+- ``GET /containers/<name>/stats?stream=0|false`` (optionally ``&one-shot=1``)
+  — one-shot usage (the CLI wire format differs by version: 27.x sends
+  ``stream=0``, newer ones ``stream=false``);
 - ``GET /system/df`` — host disk overview for the panel;
 - ``POST /containers/<name>/start|stop|restart`` — the panel's service
   actions (the panel re-checks its own allow-list first, rag.control);
-- ``PATCH /containers/<name>/update`` — resource limits only: the body keys
-  are restricted to the resource fields ``docker update`` can set;
+- ``PATCH /containers/<name>/update`` — resource limits only: the CLI sends
+  the full UpdateConfig (every resource field, zero/null where unset, plus
+  ``RestartPolicy {"Name": ""}``); the proxy accepts exactly that shape with
+  resource values only and rejects anything that could change mounts,
+  networks, devices or privileges;
 - ``POST /containers/rag-api/exec`` — exec ONLY in rag-api and ONLY with
   ``Cmd`` starting ``python -m rag.backup`` (snapshot/restore with the fixed
   argument shapes of rag.web.backups); the exec id is tracked here, so
@@ -42,7 +48,7 @@ only the proxy and the web panel mount it) and forwards to the upstream daemon
 socket (default ``/var/run/docker.sock``, mounted read-only into the proxy
 container ONLY). The web container points the docker CLI at it with
 ``RAG_DOCKER_PROXY_URL`` (rag.web.dockerctl sets ``DOCKER_HOST``). A TCP mode
-exists for tests (``RAG_DOCKER_PROXY_TCP`` / ``RAG_D_DOCKER_PROXY_UPSTREAM_TCP``).
+exists for tests (``RAG_DOCKER_PROXY_TCP`` / ``RAG_DOCKER_PROXY_UPSTREAM_TCP``).
 
 The service code is stdlib only and runs as ``python -m rag.dockerproxy``;
 the image is docker/proxy.Dockerfile (single-file copy, the OCR sidecar
@@ -77,15 +83,35 @@ BACKUP_FLAGS = frozenset({"--include-acl", "--include-lessons"})
 # (they match it yet resolve to a parent directory).
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
-# The resource fields `docker update` can set (the panel uses NanoCpus and
-# Memory only; the rest are the other resource-only knobs — update cannot
-# change mounts, networks or privileges, so this set cannot escape the
-# container). String-valued keys are the cpuset selectors.
+# The resource fields `docker update` may carry (the panel uses NanoCpus and
+# Memory only; the rest are the other resource-only knobs of the container's
+# Resources struct — update cannot change mounts, networks or privileges, so
+# this set cannot escape the container). The docker CLI always sends the FULL
+# UpdateConfig: every field, zero/null where unset, plus RestartPolicy
+# {"Name": ""}; the validator below accepts exactly that shape.
 UPDATE_BODY_KEYS = frozenset({
     "NanoCpus", "Memory", "MemorySwap", "MemoryReservation",
-    "CpuShares", "CpuQuota", "CpuPeriod", "PidsLimit",
+    "CpuShares", "CpuQuota", "CpuPeriod", "CpuRealtimePeriod",
+    "CpuRealtimeRuntime", "CpuCount", "CpuPercent", "BlkioWeight",
+    "KernelMemory", "KernelMemoryTCP", "OomScoreAdj",
+    "IOMaximumIOps", "IOMaximumBandWidth",
 })
+# cpuset selectors: free-form strings (they only restrict the container)
 UPDATE_STR_KEYS = frozenset({"CpusetCpus", "CpusetMems"})
+# the CLI sends this one empty; a non-empty value would move the container
+# to another cgroup parent, so only the empty string is accepted
+UPDATE_EMPTY_STR_KEYS = frozenset({"CgroupParent"})
+# list-shaped API fields: the CLI sends null (or [] when empty) — any real
+# content would be a device/ulimit/blkio change
+UPDATE_NULLABLE_LIST_KEYS = frozenset({
+    "BlkioWeightDevice", "BlkioDeviceReadBps", "BlkioDeviceWriteBps",
+    "BlkioDeviceReadIOps", "BlkioDeviceWriteIOps", "Devices",
+    "DeviceCgroupRules", "DeviceRequests", "Ulimits",
+})
+# pointer fields: null when the CLI flag is absent; a real value is still a
+# resource limit (OomKillDisable is a boolean, the others numbers)
+UPDATE_NULLABLE_SCALARS = frozenset({"OomKillDisable", "PidsLimit",
+                                     "MemorySwappiness"})
 
 # defaults (env overrides below; see the module docstring)
 DEFAULT_SOCK = "/run/docker-proxy/docker.sock"
@@ -110,7 +136,7 @@ _CONTAINER_RE = re.compile(r"^/containers/([^/]+)/(json|stats|start|stop|"
 _EXEC_RE = re.compile(r"^/exec/([^/]+)/(json|start)$", re.ASCII)
 _EXEC_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _BACKUP_PATH_RE = re.compile(r"^/backups/([A-Za-z0-9._-]+)$")
-_GRACE_RE = re.compile(r"^t=\d{1,3}$")
+_GRACE_RE = re.compile(r"^t=\d{1,3}$", re.ASCII)
 
 
 class Decision(NamedTuple):
@@ -162,8 +188,34 @@ def _allow(mode: str) -> Decision:
     return Decision(True, "", mode)
 
 
+def _check_stats_query(query: str) -> str | None:
+    """Accept exactly the non-streaming stats forms the docker CLI sends:
+    ``stream=0`` (CLI 27.x), ``stream=false`` (newer CLI), optionally with
+    ``one-shot=1``. Streaming stats and extra parameters are rejected."""
+    if not query:
+        return "stats requires a non-streaming query (stream=0|false)"
+    params: dict[str, str] = {}
+    for part in query.split("&"):
+        name, sep, value = part.partition("=")
+        if not sep or not name or name in params:
+            return "stats query is malformed"
+        params[name] = value
+    if params.pop("stream", None) not in ("0", "false"):
+        return "stats requires stream=0|false (--no-stream)"
+    if params and params != {"one-shot": "1"}:
+        return "stats query has unexpected parameters"
+    return None
+
+
 def _check_update_body(body: bytes) -> str | None:
-    """Validate a PATCH /containers/<name>/update body; reason or None."""
+    """Validate a PATCH /containers/<name>/update body; reason or None.
+
+    The docker CLI always sends the FULL UpdateConfig: every resource field
+    (zero where unset), the nullable device/ulimit fields as null, the
+    cpuset strings empty and ``RestartPolicy {"Name": ""}``. The proxy
+    accepts exactly that shape and nothing else: resource values may be set,
+    but no field that could change mounts, networks, devices or privileges
+    may carry a non-empty value — fail-closed."""
     if not body:
         return "update: empty body"
     try:
@@ -172,10 +224,32 @@ def _check_update_body(body: bytes) -> str | None:
         return "update: body is not valid JSON"
     if not isinstance(data, dict):
         return "update: body must be a JSON object"
+    restart = data.pop("RestartPolicy", None)
+    if restart is not None and restart != {"Name": ""}:
+        return "update: only an empty RestartPolicy is allowed"
     for key, value in data.items():
         if key in UPDATE_STR_KEYS:
             if not isinstance(value, str):
                 return f"update: {key} must be a string"
+            continue
+        if key in UPDATE_EMPTY_STR_KEYS:
+            if value != "":
+                return f"update: {key} must be empty"
+            continue
+        if key in UPDATE_NULLABLE_LIST_KEYS:
+            if value is not None and value != []:
+                return f"update: {key} must be null or empty"
+            continue
+        if key in UPDATE_NULLABLE_SCALARS:
+            if value is None:
+                continue
+            if key == "OomKillDisable":
+                if not isinstance(value, bool):
+                    return f"update: {key} must be a boolean or null"
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value):
+                return f"update: {key} must be a finite number or null"
             continue
         if key not in UPDATE_BODY_KEYS:
             return f"update: key {key!r} is not a resource limit"
@@ -207,9 +281,10 @@ def _check_exec_body(body: bytes) -> str | None:
         return "exec: body is not valid JSON"
     if not isinstance(data, dict):
         return "exec: body must be a JSON object"
-    if data.get("AttachStdin") is True:
+    if "AttachStdin" in data and data["AttachStdin"] is not False:
         # the proxy never attaches stdin; a daemon waiting for it would hang
-        # the stream forever (the legitimate CLI never sets it)
+        # the stream forever. Anything but an explicit false (missing key,
+        # 1, "true", null) is rejected — defence in depth for the Go bool.
         return "exec: AttachStdin is not allowed"
     cmd = data.get("Cmd")
     if not isinstance(cmd, list) or not all(isinstance(x, str) for x in cmd):
@@ -262,12 +337,19 @@ def classify(method: str, target: str, body: bytes,
     (defaults to the process-wide EXEC_STORE).
     """
     store = store if store is not None else EXEC_STORE
-    if method not in ("GET", "POST", "PATCH"):
+    if method not in ("GET", "HEAD", "POST", "PATCH"):
         return _deny(f"method {method} is not allowed")
     path, _, query = target.partition("?")
     if not path.startswith("/") or path.startswith("//") or "://" in path:
         return _deny("malformed request target")
     path = _VERSION_PREFIX_RE.sub("", path, count=1)
+
+    if method == "HEAD":
+        # the CLI pings with HEAD first (client ping): the reply carries no
+        # body, the handler relays the response head only
+        if path == "/_ping" and not query:
+            return _allow("head")
+        return _deny(f"HEAD {path} is not allowed")
 
     if method == "GET":
         if path in ("/_ping", "/version") and not query:
@@ -284,11 +366,14 @@ def classify(method: str, target: str, body: bytes,
         if m and m.group(2) == "stats":
             if unquote(m.group(1)) not in ALLOWED_CONTAINERS:
                 return _deny(f"container {m.group(1)!r} is not allowed")
-            if query != "stream=false":
-                return _deny("stats requires stream=false (--no-stream)")
+            reason = _check_stats_query(query)
+            if reason:
+                return _deny(reason)
             return _allow("buffer")
         m = _EXEC_RE.fullmatch(path)
         if m and m.group(2) == "json":
+            if query:
+                return _deny("exec inspect does not take query parameters")
             if not _EXEC_ID_RE.fullmatch(m.group(1)):
                 return _deny("malformed exec id")
             if not store.has(m.group(1)):
@@ -316,6 +401,8 @@ def classify(method: str, target: str, body: bytes,
             return _allow("exec_create")
         m = _EXEC_RE.fullmatch(path)
         if m and m.group(2) == "start":
+            if query:
+                return _deny("exec start does not take query parameters")
             if not _EXEC_ID_RE.fullmatch(m.group(1)):
                 return _deny("malformed exec id")
             if not store.has(m.group(1)):
@@ -441,6 +528,36 @@ def _parse_response_head(head: bytes):
         elif key == "transfer-encoding" and "chunked" in val.lower():
             chunked = True
     return status_parts, content_length, chunked
+
+
+def _status_code(status_parts) -> int:
+    """The numeric status code of a parsed head; 0 when malformed."""
+    try:
+        return int(status_parts[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _decode_chunked(raw: bytes) -> bytes:
+    """Join the data sections of a chunked response body (best-effort)."""
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        j = raw.find(b"\r\n", i)
+        if j < 0:
+            break
+        try:
+            size = int(raw[i:j].split(b";")[0].strip() or b"0", 16)
+        except ValueError:
+            return b""
+        if size == 0:
+            break
+        i += 2
+        if i + size > len(raw):
+            break
+        out += raw[i:i + size]
+        i += size + 2  # skip the trailing CRLF
+    return bytes(out)
 
 
 def _respond(conn, status: str, reason: str) -> None:
@@ -615,6 +732,10 @@ class ProxyServer:
                                        args=(conn,), daemon=True)
             handler.start()
             self._threads.append(handler)
+            if len(self._threads) >= 128:
+                # reap finished handlers: the panel polls constantly and a
+                # long uptime must not grow the list without bound
+                self._threads = [t for t in self._threads if t.is_alive()]
 
     def _handle_guarded(self, conn: socket.socket) -> None:
         if not self._slots.acquire(blocking=False):
@@ -671,10 +792,21 @@ class ProxyServer:
             urbuf = _Buf(up)
             resp_head = urbuf.read_until(b"\r\n\r\n")
             conn.sendall(resp_head)
-            _status, content_length, chunked = _parse_response_head(resp_head)
+            status_parts, content_length, chunked = _parse_response_head(resp_head)
+            code = _status_code(status_parts)
+            if decision.mode == "head" or code == 204 or code == 304 \
+                    or 100 <= code < 200:
+                # HEAD replies and 204/304 (start/stop/restart) carry no
+                # body: reading one would block until the daemon's
+                # keep-alive connection closes (a 300 s handler leak per
+                # call — at 64 such calls the proxy would 503 everything)
+                return
             resp_body = _relay_body(conn, urbuf, content_length, chunked)
             if decision.mode == "exec_create":
-                self._register_exec(resp_body)
+                # the real daemon replies with Content-Length; decode the
+                # (rare) chunked framing so the exec id still registers
+                payload = _decode_chunked(resp_body) if chunked else resp_body
+                self._register_exec(payload)
         finally:
             up.close()
 

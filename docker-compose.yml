@@ -255,8 +255,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       # the private socket volume the panel connects to (web mounts it too)
       - rag-proxy-sock:/run/docker-proxy
-    # hardening: the proxy needs no capabilities, no writable rootfs and no
-    # network role (the panel reaches it over the volume, not TCP)
+    # hardening: the proxy needs no capabilities and no writable rootfs; it
+    # never listens on TCP — the panel reaches it over the socket volume
     read_only: true
     cap_drop: [ALL]
     security_opt:
