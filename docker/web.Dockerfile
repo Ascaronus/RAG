@@ -3,8 +3,11 @@
 FROM python:3.12-slim
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
-# The docker CLI for the allow-listed container actions (start/stop/restart);
-# the daemon itself lives on the host (socket mounted by docker-compose).
+# The docker CLI for the allow-listed container actions (start/stop/restart).
+# The daemon itself lives on the host: by default (legacy mode) its socket is
+# mounted by docker-compose; in proxy mode (RAG-74 feature flag) the panel
+# reaches the daemon through the scoped proxy instead (rag/dockerproxy.py,
+# RAG_DOCKER_PROXY_URL) and holds no socket of its own.
 # Pinned static binary, architecture-aware; no docker packages from apt.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates \

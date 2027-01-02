@@ -4743,4 +4743,98 @@ helper из окружения, миграция старых origin).
 старых remote на чистые URL произойдёт автоматически при первой
 синхронизации.
 
+## Релиз: 0.8.4a16 (2 янв 2027)
+
+Версия 0.8.4a16 (бамп выполнен в коммите задачи). Состав относительно
+0.8.4a15 — RAG-74 (scoped-прокси docker-операций панели, фиче-флаг —
+по умолчанию выключен) и RAG-75 (хранилище памяти агентов в бэкапах).
+
+### RAG-74: scoped docker-прокси (фиче-флаг, по умолчанию выключен)
+
+Контейнер `rag-web` исторически монтировал host `/var/run/docker.sock`:
+доступ к сокету равнозначен root на хосте. По умолчанию (ничего не задано)
+стек работает байт-в-байт как прежде: web монтирует сокет, контейнера
+`rag-proxy` нет. Режим прокси включается при установке тремя строками в
+`.env` (`COMPOSE_PROFILES=docker-proxy`,
+`RAG_DOCKER_PROXY_URL=unix:///run/docker-proxy/docker.sock`,
+`RAG_WEB_DOCKER_SOCK=/dev/null`); обновление без флага ничего не меняет.
+
+Изменения:
+
+- `rag/dockerproxy.py` (новый, только stdlib) — scoped-прокси Docker API,
+  fail-closed: allow-list ровно тех операций, что нужны панели
+  (`/_ping`, `/version` с версионным префиксом `/vN.M/`; inspect и
+  `stats?stream=false`, `system/df`, start/stop/restart (grace `?t=`),
+  PATCH update — только ресурсные ключи — на 5 rag-контейнеров; exec —
+  только `rag-api` с фиксированной командой `python -m rag.backup
+  snapshot/restore` и маской имени бандла); exec-id отслеживаются прокси
+  (`ExecStore`, TTL 900 c, cap 256); всё остальное — 403 до обращения к
+  демону, отказы логируются. `ProxyServer`: unix/tcp listen и upstream,
+  потоковая ретрансляция (hijack-поток exec), semaphore 64, healthcheck
+  `--healthcheck` через `/_ping`;
+- `rag/web/dockerctl.py`: при заданном `RAG_DOCKER_PROXY_URL` в env
+  docker-CLI-подпроцесса проставляется `DOCKER_HOST` (не задан — legacy,
+  окружение наследуется целиком);
+- `docker-compose.yml`: сервис `rag-proxy` под профилем `docker-proxy`
+  (единственный держатель сокета в режиме прокси; ужесточён: `read_only`,
+  `cap_drop: ALL`, `no-new-privileges`, без портов и сетевой роли,
+  healthcheck, 0.1 CPU / 64 MiB); у web — `RAG_DOCKER_PROXY_URL` в
+  environment и монтирование сокета через `RAG_WEB_DOCKER_SOCK`
+  (дефолт — реальный host-сокет; `/dev/null` в режиме прокси), том
+  `rag-proxy-sock` монтируется только proxy и web;
+- `docker/proxy.Dockerfile` — минимальный образ (лицензии + `rag/__init__.py`
+  + модуль; образец single-file sidecar'а OCR); комментарий в
+  `docker/web.Dockerfile` приведён в соответствие.
+
+Операции панели не меняются: те же эндпоинты, ответы и авторизация
+(allow-list `rag/control.py` по-прежнему проверяется панелью до вызова).
+
+Тесты: `tests/test_dockerproxy.py` — матрица классификатора (allow/deny по
+всей поверхности панели, валидация тел exec/update), drift-guards против
+`settings.CONTAINER_NAMES` и `backups.NAME_RE`, `ExecStore` (TTL/cap),
+end-to-end через фейковый upstream (провязка, 403, exec-flow
+create→start→inspect, healthcheck), wiring `dockerctl` (`DOCKER_HOST`
+проставляется/не проставляется).
+
+### RAG-75: хранилище памяти агентов в бэкапах
+
+- `rag/backup.py`: вид side-file `lessons` (по образцу acl/graph/state):
+  источник `RAG_LESSONS_FILE` (дефолт `/lessons/lessons.json`), флаг
+  `--include-lessons`; отсутствующий файл — мягкий пропуск с записью в лог
+  (фича выключена — легальное состояние, не ошибка); контрольная сумма в
+  манифесте, при восстановлении — атомарная копия с повторной сверкой;
+- `rag/web/backups.py`: `create_backup(with_acl, with_lessons=True)`;
+  поле `has_lessons` в сводке манифестов; `BackupCreateBody.with_lessons`
+  (дефолт `true`) в `rag/web/main.py` — память агентов покрывается из
+  панели без отдельного действия оператора;
+- `scripts/backup.sh`: `lessons.json` через `docker cp` из rag-api (только
+  если файл есть) + sha256 в `MANIFEST.txt`;
+- `scripts/restore.sh`: если в архиве есть `lessons.json` — stop api →
+  копия → start api (api единственный писатель, гонка исключена; кэша у
+  хранилища нет — следующая операция прочитает восстановленный файл).
+
+Тесты: `tests/test_backup.py` (checksum, мягкий пропуск, round-trip,
+дефолтный путь, CLI-флаги), `tests/test_backups_web.py` (`has_lessons`,
+`with_lessons`).
+
+### Документация
+
+`docs/SECURITY.md` — новый раздел «Docker socket и scoped-прокси»
+(allow-list маршрутов, порядок включения, что режим даёт и не даёт, честные
+ограничения); `docs/CONFIGURATION.md` — переменные `RAG_DOCKER_PROXY_URL` и
+`RAG_WEB_DOCKER_SOCK`; `docs/WEB-PANEL.md`, `docs/ARCHITECTURE.md`
+(сервисы, тома, docker-операции), `docs/CONTROL.md`, `docs/INSTALLATION.md`
+(порядок включения флага), `docs/TROUBLESHOOTING.md` (диагностика прокси);
+`docs/BACKUP-RESTORE.md` — lessons в `backup.sh`/`restore.sh` и в бандлах
+`rag.backup`, `has_lessons`/`with_lessons`; `.env.example` — закомментированный
+блок включения флага.
+
+### Деплой на стенд
+
+Режим по умолчанию (флаг выключен) — образы и поведение не меняются; для
+проверки критериев RAG-74 на стенде флаг включается в `.env` с пересозданием
+web/proxy (операции панели работают через прокси, лишнего доступа к демону
+нет), затем проверяется и legacy-режим. RAG-75: бандл с lessons и
+восстановление проверяются штатным сценарием панели.
+
 

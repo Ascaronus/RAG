@@ -10,9 +10,11 @@
 #   3. Copies the Qdrant snapshots into the qdrant container and recovers
 #      both collections from them (async operation; the script waits).
 #   4. Copies state.json back into the indexer container.
-#   5. Optionally restores .env (only with --with-env; it overwrites the
+#   5. Restores lessons.json when the archive carries it (api stopped for
+#      the copy; the archive predates agent memory -> nothing to restore).
+#   6. Optionally restores .env (only with --with-env; it overwrites the
 #      current configuration, secrets included).
-#   6. Restarts the indexer.
+#   7. Restarts the indexer.
 #
 # After the restore the index equals the state at backup time; the next
 # indexer cycle re-syncs whatever changed since then (state.json drives it).
@@ -86,6 +88,22 @@ done
 
 echo "[restore] restoring state.json"
 docker cp "$WORK/state.json" rag-indexer:/repos/state.json
+
+# Lessons store (agent memory, RAG-75) when the archive carries it. The api
+# is the single writer of lessons.json: stop it for the copy so the restore
+# cannot race a concurrent save (the store has no cache — the next api
+# operation reads the restored file from disk).
+if [ -f "$WORK/lessons.json" ]; then
+    LESSONS_FILE="${RAG_LESSONS_FILE:-/lessons/lessons.json}"
+    if docker exec rag-api test -d "$(dirname "$LESSONS_FILE")" 2>/dev/null; then
+        echo "[restore] restoring lessons.json (api stopped for the copy)"
+        $COMPOSE stop api
+        docker cp "$WORK/lessons.json" "rag-api:$LESSONS_FILE"
+        $COMPOSE start api
+    else
+        echo "[restore] WARNING: $(dirname "$LESSONS_FILE") not present in rag-api; lessons.json skipped" >&2
+    fi
+fi
 
 if [ "$WITH_ENV" = "1" ]; then
     echo "[restore] restoring .env (overwrites current configuration!)"

@@ -1071,6 +1071,8 @@ sidecar-сервиса (читаются внутри контейнера `ocr`
 | `RAG_WEB_COOKIE_SECURE` | `0` | `1` — cookie с флагом Secure (за TLS reverse proxy). |
 | `RAG_WEB_HOST` | `127.0.0.1` (только код, в `.env.example` отсутствует) | Адрес запуска backend панели в dev-режиме. |
 | `RAG_WEB_PORT` | `8080` (только код, в `.env.example` отсутствует) | Порт backend панели внутри контейнера (наружу compose публикует 8082). |
+| `RAG_DOCKER_PROXY_URL` | пусто | Маршрутизация docker CLI панели через scoped-прокси (RAG-74, фиче-флаг): при значении dockerctl передаёт его в `DOCKER_HOST`. Пусто (дефолт) — прямой сокет (legacy). Включение — три строки в `.env` (`COMPOSE_PROFILES=docker-proxy`, `RAG_DOCKER_PROXY_URL`, `RAG_WEB_DOCKER_SOCK`), allow-list и границы — [SECURITY.md](SECURITY.md). |
+| `RAG_WEB_DOCKER_SOCK` | `/var/run/docker.sock` | Что compose монтирует в `/var/run/docker.sock` контейнера `rag-web` (RAG-74): по умолчанию — реальный host-сокет; в режиме прокси задаётся `/dev/null` в `.env`, чтобы панель не держала сокет напрямую. |
 
 Подробности — в [WEB-PANEL.md](WEB-PANEL.md).
 
@@ -1222,4 +1224,10 @@ RAG_TELEGRAM_CHAT_ID=<id-чата>
 **Отдельно про docker socket:** контейнер `web` монтирует `/var/run/docker.sock`
 для allow-listed операций (start/stop/restart + управление лимитами). Доступ к
 сокету эквивалентен root на хосте — панель нельзя выставлять в открытый интернет
-(Tailscale/loopback, reverse proxy с аутентификацией).
+(Tailscale/loopback, reverse proxy с аутентификацией). Опциональный режим
+прокси (RAG-74, фиче-флаг — по умолчанию выключен): три строки в `.env`
+(`COMPOSE_PROFILES=docker-proxy`, `RAG_DOCKER_PROXY_URL=unix:///run/docker-proxy/docker.sock`,
+`RAG_WEB_DOCKER_SOCK=/dev/null`) передают все docker-операции панели через
+scoped-прокси `rag-proxy` с fail-closed allow-list'ом; у `web` сокета при этом
+не остаётся, операции панели не меняются. Полный список маршрутов и границы —
+[SECURITY.md](SECURITY.md).

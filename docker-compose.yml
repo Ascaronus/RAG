@@ -191,6 +191,15 @@ services:
       # the bundle volume the panel reads manifests from (the api service
       # writes them; see rag/web/backups.py)
       RAG_BACKUPS_DIR: /backups
+      # RAG-74 (feature flag, default OFF): route the panel's docker
+      # operations through the scoped proxy instead of the host socket.
+      # Enable at install time in .env (all three lines together):
+      #   COMPOSE_PROFILES=docker-proxy
+      #   RAG_DOCKER_PROXY_URL=unix:///run/docker-proxy/docker.sock
+      #   RAG_WEB_DOCKER_SOCK=/dev/null
+      # Empty here (the default) = legacy direct-socket mode, unchanged.
+      # Details: docs/SECURITY.md («Docker socket and the scoped proxy»).
+      RAG_DOCKER_PROXY_URL: ${RAG_DOCKER_PROXY_URL:-}
     volumes:
       # control plane (TB-55): the web service is the only writer of the
       # control files (pause/trigger/rerank) and the audit log
@@ -201,11 +210,17 @@ services:
       # backup bundles: read-only (manifest listing); snapshots and restores
       # are executed by the api container through the docker socket
       - rag-backups:/backups:ro
-      # docker actions (start/stop/restart) go through the socket; the app
-      # enforces an allow-list of operations and services (rag/control.py).
-      # NOTE: socket access is root-equivalent on the host — keep the panel
-      # off the public internet (Tailscale/loopback binding, reverse proxy auth).
-      - /var/run/docker.sock:/var/run/docker.sock
+      # scoped docker proxy socket (RAG-74): the panel's allow-listed path to
+      # the daemon; used together with RAG_DOCKER_PROXY_URL above
+      - rag-proxy-sock:/run/docker-proxy
+      # host docker socket (legacy mode — the default): RAG_WEB_DOCKER_SOCK
+      # selects what lands at /var/run/docker.sock. Proxy mode sets it to
+      # /dev/null in .env so the panel container gets NO direct daemon access
+      # (only the proxy's allow-listed operations). The default (unset) is
+      # the historical direct mount — socket access is root-equivalent on the
+      # host, keep the panel off the public internet (Tailscale/loopback
+      # binding, reverse proxy auth); see docs/SECURITY.md.
+      - ${RAG_WEB_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
     networks: [tamir-rag-net]
     depends_on:
       - api
@@ -215,6 +230,48 @@ services:
         limits:
           cpus: "0.2"
           memory: 256M
+
+  # Scoped Docker API proxy (RAG-74 — feature flag, default OFF, compose
+  # profile "docker-proxy"). The ONLY service that may hold the host docker
+  # socket in proxy mode: it forwards the panel's allow-listed operations
+  # (inspect/stats/system-df reads, start/stop/restart, resource-limit
+  # updates, the fixed rag.backup exec in rag-api) and rejects everything
+  # else with 403 before the daemon is touched (fail-closed, rag/dockerproxy.
+  # py). Enable at install time in .env (all three lines together):
+  #   COMPOSE_PROFILES=docker-proxy
+  #   RAG_DOCKER_PROXY_URL=unix:///run/docker-proxy/docker.sock
+  #   RAG_WEB_DOCKER_SOCK=/dev/null
+  # then `docker compose up -d --build` (the profile pick-up is automatic
+  # from .env). Details: docs/SECURITY.md.
+  proxy:
+    build:
+      context: .
+      dockerfile: docker/proxy.Dockerfile
+    container_name: rag-proxy
+    restart: unless-stopped
+    profiles: ["docker-proxy"]
+    volumes:
+      # the host socket — read-only, and ONLY in this container (proxy mode)
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # the private socket volume the panel connects to (web mounts it too)
+      - rag-proxy-sock:/run/docker-proxy
+    # hardening: the proxy needs no capabilities and no writable rootfs; it
+    # never listens on TCP — the panel reaches it over the socket volume
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "rag.dockerproxy", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: 64M
 
   # Optional local OCR sidecar: Tesseract behind a small stdlib HTTP endpoint
   # that speaks the same contract as the external OCR client (RAG_OCR_URL),
@@ -277,6 +334,10 @@ volumes:
   # service (manifest listing); snapshots are self-contained directories
   rag-backups:
     name: rag-backups
+  # scoped docker proxy socket (RAG-74): the proxy service listens here, the
+  # web panel connects; only these two services mount the volume
+  rag-proxy-sock:
+    name: rag-proxy-sock
   # agent memory (ADR-0004): the versioned lessons JSON store, mounted
   # read-write by the api service only (single writer); join volume-level
   # backups when the feature is enabled (RAG_LESSONS_ENABLED)

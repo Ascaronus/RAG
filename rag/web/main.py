@@ -645,6 +645,7 @@ class RetrievalUpdateBody(BaseModel):
 
 class BackupCreateBody(BaseModel):
     with_acl: bool = False           # include the ACL file in the bundle
+    with_lessons: bool = True        # include the lessons store (RAG-75)
 
 
 class BackupRestoreBody(BaseModel):
@@ -727,9 +728,9 @@ def control_backups_list(user: dict = Depends(auth.require_user)):
 def control_backups_create(body: BackupCreateBody,
                            user: dict = Depends(auth.require_manage)):
     """Take a snapshot bundle; its name is a server-generated UTC stamp."""
-    params = {"with_acl": body.with_acl}
+    params = {"with_acl": body.with_acl, "with_lessons": body.with_lessons}
     try:
-        data = backups.create_backup(body.with_acl)
+        data = backups.create_backup(body.with_acl, body.with_lessons)
     except HTTPException:
         _audit(user, "backup_create", params, result="error")
         raise

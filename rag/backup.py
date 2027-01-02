@@ -1,8 +1,8 @@
 """Per-tenant backup and restore with checksum verification (epic TB-64, item 7).
 
 A bundle is one directory: a Qdrant snapshot file per DENSE collection plus an
-optional set of side files (the ACL store, the link graph, the indexer state),
-all listed in ``manifest.json`` with their sha256 and size. The snapshot side
+optional set of side files (the ACL store, the link graph, the indexer state,
+the lessons store), all listed in ``manifest.json`` with their sha256 and size. The snapshot side
 is the tenant plan when ``RAG_TENANT_ISOLATION`` is on (every planned
 ``tenant_<kb>`` collection; the sparse mirrors are not snapshotted here -- the
 indexer rebuilds them via lex-reconcile/backfill) and the single shared
@@ -40,13 +40,17 @@ from rag.qdrant import Qdrant, QdrantError
 MANIFEST_VERSION = 1
 MANIFEST_NAME = "manifest.json"
 
-# bundle item kinds: one Qdrant snapshot per dense collection plus the three
+# bundle item kinds: one Qdrant snapshot per dense collection plus the four
 # optional side files
 KIND_SNAPSHOT = "snapshot"
 KIND_ACL = "acl"
 KIND_GRAPH = "graph"
 KIND_STATE = "state"
-_SIDEBAR_KINDS = (KIND_ACL, KIND_GRAPH, KIND_STATE)
+KIND_LESSONS = "lessons"
+_SIDEBAR_KINDS = (KIND_ACL, KIND_GRAPH, KIND_STATE, KIND_LESSONS)
+
+# The lessons store default path — keep in sync with rag.api.settings.LESSONS_FILE
+LESSONS_DEFAULT_PATH = "/lessons/lessons.json"
 
 _CHUNK = 1024 * 1024
 
@@ -120,6 +124,14 @@ def state_source_path() -> Path:
     return state.state_path()
 
 
+def lessons_source_path() -> Path:
+    """The lessons store file (``RAG_LESSONS_FILE`` on the rag-lessons volume;
+    the api default). Unlike the ACL store there is always a path: with the
+    feature off the file simply does not exist (RAG-75)."""
+    raw = os.environ.get("RAG_LESSONS_FILE", "").strip()
+    return Path(raw) if raw else Path(LESSONS_DEFAULT_PATH)
+
+
 def restore_target_path(kind: str) -> Path:
     """Where a restored side file goes: the same env-driven location the
     services read it from."""
@@ -132,16 +144,20 @@ def restore_target_path(kind: str) -> Path:
         return graph_source_path()
     if kind == KIND_STATE:
         return state_source_path()
+    if kind == KIND_LESSONS:
+        return lessons_source_path()
     raise BackupError(f"unknown bundle item kind: {kind!r}")
 
 
 def _side_file_specs(include_acl: bool, include_graph: bool,
-                     include_state: bool) -> list[tuple[str, bool, object]]:
+                     include_state: bool, include_lessons: bool
+                     ) -> list[tuple[str, bool, object]]:
     """``(kind, enabled, path resolver)`` triples in the manifest order."""
     return [
         (KIND_ACL, include_acl, acl_source_path),
         (KIND_GRAPH, include_graph, graph_source_path),
         (KIND_STATE, include_state, state_source_path),
+        (KIND_LESSONS, include_lessons, lessons_source_path),
     ]
 
 
@@ -163,6 +179,7 @@ def _write_manifest(out: Path, manifest: dict) -> None:
 
 def create_snapshot_bundle(out_dir, *, include_acl: bool = False,
                            include_graph: bool = False, include_state: bool = False,
+                           include_lessons: bool = False,
                            client=None, log=print) -> dict:
     """Take the bundle into ``out_dir`` and write its manifest; returns the dict.
 
@@ -209,7 +226,8 @@ def create_snapshot_bundle(out_dir, *, include_acl: bool = False,
             "size": size,
         })
         log(f"[backup] {coll}: {file_name} ({size} bytes)")
-    for kind, enabled, resolve in _side_file_specs(include_acl, include_graph, include_state):
+    for kind, enabled, resolve in _side_file_specs(include_acl, include_graph,
+                                                   include_state, include_lessons):
         if not enabled:
             continue
         src = resolve()
@@ -217,6 +235,13 @@ def create_snapshot_bundle(out_dir, *, include_acl: bool = False,
             raise BackupError(f"{kind}: the source location is not configured")
         src = Path(src)
         if not src.is_file():
+            if kind == KIND_LESSONS:
+                # The panel asks for lessons on every snapshot (RAG-75); a
+                # deployment without the feature simply has no store file --
+                # a legitimate state, not a misconfiguration (unlike the ACL
+                # store, where an explicit opt-in with a missing file errors).
+                log(f"[backup] {kind}: no store file at {src}, skipping")
+                continue
             raise BackupError(f"{kind}: source file not found: {src}")
         dest = out / src.name
         shutil.copy2(src, dest)  # raw bytes only; the content is never parsed
@@ -368,6 +393,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="include the link graph (graph.json)")
     p_snap.add_argument("--include-state", action="store_true",
                         help="include the indexer state (state.json)")
+    p_snap.add_argument("--include-lessons", action="store_true",
+                        help="include the lessons store (RAG_LESSONS_FILE); "
+                             "skipped with a log line when the file is absent")
 
     p_rest = sub.add_parser("restore", help="restore a bundle")
     p_rest.add_argument("--manifest", required=True,
@@ -383,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_acl=args.include_acl,
                 include_graph=args.include_graph,
                 include_state=args.include_state,
+                include_lessons=args.include_lessons,
             )
         else:
             client = None

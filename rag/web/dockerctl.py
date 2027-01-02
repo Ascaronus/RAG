@@ -1,15 +1,24 @@
-"""Docker actions for the panel, allow-list enforced (TB-55).
+"""Docker actions for the panel, allow-list enforced (TB-55, RAG-74).
 
-The container talks to the host docker socket; the panel never gets a raw
-docker call — every operation is checked against ``rag.control``'s allow-list
-(``ALLOWED_DOCKER_OPS`` x ``ALLOWED_SERVICES``) before anything is executed.
-Socket access is root-equivalent on the host, which is why the panel must
-stay off the public internet (Tailscale/loopback binding, reverse proxy).
+The panel never gets a raw docker call — every operation is checked against
+``rag.control``'s allow-list (``ALLOWED_DOCKER_OPS`` x ``ALLOWED_SERVICES``)
+before anything is executed.
+
+Transport (RAG-74, feature flag — default OFF): with ``RAG_DOCKER_PROXY_URL``
+set (the compose proxy mode) every docker CLI call is pointed at the scoped
+proxy (``rag/dockerproxy.py``) through ``DOCKER_HOST``; the proxy is the only
+container that may hold the host socket and it forwards just the allow-listed
+panel operations (fail-closed). Without the variable the CLI uses the ambient
+environment as before — the historical direct ``/var/run/docker.sock`` mount —
+so an upgrade never changes behaviour on its own. Socket/proxy access is
+root-equivalent on the host, which is why the panel must stay off the public
+internet (Tailscale/loopback binding, reverse proxy).
 
 Status is read with ``docker inspect``; start/stop/restart shell out to the
 docker CLI (installed in the image). Every call is bounded by a timeout so a
 wedged container cannot pin a panel request.
 """
+import os
 import subprocess
 
 from rag import control
@@ -24,11 +33,19 @@ def container_for(service: str) -> str | None:
 
 
 def docker(args: list[str]) -> tuple[bool, str]:
-    """Run the docker CLI; (ok, output). Never raises."""
+    """Run the docker CLI; (ok, output). Never raises.
+
+    ``RAG_DOCKER_PROXY_URL`` (RAG-74 proxy mode) routes the CLI through the
+    scoped proxy via ``DOCKER_HOST``; when unset the ambient environment
+    decides (legacy direct-socket mode, unchanged)."""
+    env = None
+    proxy_url = os.environ.get("RAG_DOCKER_PROXY_URL", "").strip()
+    if proxy_url:
+        env = {**os.environ, "DOCKER_HOST": proxy_url}
     try:
         proc = subprocess.run(
             ["docker", *args],
-            capture_output=True, text=True, timeout=DOCKER_TIMEOUT,
+            capture_output=True, text=True, timeout=DOCKER_TIMEOUT, env=env,
         )
         output = (proc.stdout or proc.stderr).strip()
         return proc.returncode == 0, output[:500]
