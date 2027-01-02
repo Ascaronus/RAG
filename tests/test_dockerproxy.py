@@ -98,20 +98,24 @@ def test_backup_argv_matches_the_proxy_allow_list(monkeypatch):
 
 # --- the classifier: allow-list ------------------------------------------------
 
-# the exact body the docker CLI (27.4.1 pinned in web.Dockerfile, and 29.x)
-# sends for `docker update --cpus 0.5 --memory 512m`: the FULL UpdateConfig
-# — every resource field, zero/null where unset, plus an empty RestartPolicy
-UPDATE_CLI_BODY = (b'{"CpuShares":0,"Memory":536870912,"NanoCpus":500000000,'
-                   b'"CgroupParent":"","BlkioWeight":0,"BlkioWeightDevice":null,'
-                   b'"BlkioDeviceReadBps":null,"BlkioDeviceWriteBps":null,'
-                   b'"BlkioDeviceReadIOps":null,"BlkioDeviceWriteIOps":null,'
-                   b'"CpuPeriod":0,"CpuQuota":0,"CpuRealtimePeriod":0,'
-                   b'"CpuRealtimeRuntime":0,"CpusetCpus":"","CpusetMems":"",'
-                   b'"Devices":null,"DeviceCgroupRules":null,'
-                   b'"DeviceRequests":null,"MemoryReservation":0,'
-                   b'"MemorySwap":0,"MemorySwappiness":null,'
-                   b'"OomKillDisable":null,"PidsLimit":null,"Ulimits":null,'
-                   b'"RestartPolicy":{"Name":""}}')
+# Byte-exact capture of what the docker CLI sends for
+# `docker update --cpus 0.5 --memory 512m <container>`: the FULL UpdateConfig
+# — every resource field, zero/null where unset, plus the zero-value
+# RestartPolicy. Captured inside rag-web from CLI 27.4.1 (the version pinned
+# in web.Dockerfile) against a fake daemon; the shape is identical in 29.x.
+# A hand-crafted fixture once let a validator reject this exact shape slip
+# through CI — keep this byte-exact (do not retype it from memory).
+UPDATE_CLI_BODY = (b'{"CpuShares":0,"Memory":536870912,"NanoCpus":500000000,"C'
+                   b'groupParent":"","BlkioWeight":0,"BlkioWeightDevice":null,'
+                   b'"BlkioDeviceReadBps":null,"BlkioDeviceWriteBps":null,"Blk'
+                   b'ioDeviceReadIOps":null,"BlkioDeviceWriteIOps":null,"CpuPe'
+                   b'riod":0,"CpuQuota":0,"CpuRealtimePeriod":0,"CpuRealtimeRu'
+                   b'ntime":0,"CpusetCpus":"","CpusetMems":"","Devices":null,"'
+                   b'DeviceCgroupRules":null,"DeviceRequests":null,"MemoryRese'
+                   b'rvation":0,"MemorySwap":0,"MemorySwappiness":null,"OomKil'
+                   b'lDisable":null,"PidsLimit":null,"Ulimits":null,"CpuCount"'
+                   b':0,"CpuPercent":0,"IOMaximumIOps":0,"IOMaximumBandwidth":'
+                   b'0,"RestartPolicy":{"Name":"","MaximumRetryCount":0}}\n')
 
 ALLOWED = [
     ("GET", "/_ping", b""),
@@ -151,8 +155,8 @@ ALLOWED = [
      json.dumps({"NanoCpus": 800000000, "Memory": 2147483648}).encode()),
     ("POST", "/containers/rag-api/update",
      json.dumps({"CpusetCpus": "0-1"}).encode()),
-    # the FULL UpdateConfig the docker CLI 27.4.1/29 always sends (every
-    # resource field, zero/null where unset, empty RestartPolicy)
+    # the FULL UpdateConfig the pinned CLI always sends (every resource
+    # field, zero/null where unset, zero-value RestartPolicy)
     ("POST", "/containers/rag-api/update", UPDATE_CLI_BODY),
 ]
 
@@ -169,8 +173,10 @@ DENIED = [
     ("POST", "/containers/nginx/start", b""),
     ("POST", "/containers/nginx/update", b'{"Memory": 1}'),
     # PATCH is not the Engine API method (POST only): denied even with a
-    # body that would pass the resource validation
+    # body that would pass the resource validation, and for foreign
+    # containers with an empty body (the method gate runs first)
     ("PATCH", "/containers/rag-api/update", UPDATE_CLI_BODY),
+    ("PATCH", "/containers/nginx/update", b""),
     # malformed routes and queries
     ("GET", "/containers/rag-api/json?x=1", b""),
     ("GET", "/containers/rag-api/stats", b""),              # streaming stats

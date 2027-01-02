@@ -30,9 +30,10 @@ daemon through the proxy ONLY via these):
 - ``POST /containers/<name>/update`` — resource limits only: POST is the
   Engine API method for updates (the CLI never sends PATCH); the CLI sends
   the full UpdateConfig (every resource field, zero/null where unset, plus
-  ``RestartPolicy {"Name": ""}``); the proxy accepts exactly that shape with
-  resource values only and rejects anything that could change mounts,
-  networks, devices or privileges;
+  the zero-value ``RestartPolicy {"Name": "", "MaximumRetryCount": 0}``);
+  the proxy accepts exactly that shape with resource values only and
+  rejects anything that could change mounts, networks, devices or
+  privileges;
 - ``POST /containers/rag-api/exec`` — exec ONLY in rag-api and ONLY with
   ``Cmd`` starting ``python -m rag.backup`` (snapshot/restore with the fixed
   argument shapes of rag.web.backups); the exec id is tracked here, so
@@ -88,14 +89,16 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 # Memory only; the rest are the other resource-only knobs of the container's
 # Resources struct — update cannot change mounts, networks or privileges, so
 # this set cannot escape the container). The docker CLI always sends the FULL
-# UpdateConfig: every field, zero/null where unset, plus RestartPolicy
-# {"Name": ""}; the validator below accepts exactly that shape.
+# UpdateConfig: every field, zero/null where unset, plus the zero-value
+# RestartPolicy (see EMPTY_RESTART_POLICY); the validator below accepts
+# exactly that shape. OomScoreAdj is not a Resources field (the daemon
+# ignores it on update), so it is not accepted here.
 UPDATE_BODY_KEYS = frozenset({
     "NanoCpus", "Memory", "MemorySwap", "MemoryReservation",
     "CpuShares", "CpuQuota", "CpuPeriod", "CpuRealtimePeriod",
     "CpuRealtimeRuntime", "CpuCount", "CpuPercent", "BlkioWeight",
-    "KernelMemory", "KernelMemoryTCP", "OomScoreAdj",
-    "IOMaximumIOps", "IOMaximumBandWidth",
+    "KernelMemory", "KernelMemoryTCP",
+    "IOMaximumIOps", "IOMaximumBandwidth",
 })
 # cpuset selectors: free-form strings (they only restrict the container)
 UPDATE_STR_KEYS = frozenset({"CpusetCpus", "CpusetMems"})
@@ -113,6 +116,10 @@ UPDATE_NULLABLE_LIST_KEYS = frozenset({
 # resource limit (OomKillDisable is a boolean, the others numbers)
 UPDATE_NULLABLE_SCALARS = frozenset({"OomKillDisable", "PidsLimit",
                                      "MemorySwappiness"})
+# the CLI marshals the zero-value RestartPolicy struct without omitempty, so
+# the wire form of "no restart policy change" is exactly this (verified
+# against captures from CLI 27.4.1, the web image pin, and 29.10.2)
+EMPTY_RESTART_POLICY = {"Name": "", "MaximumRetryCount": 0}
 
 # defaults (env overrides below; see the module docstring)
 DEFAULT_SOCK = "/run/docker-proxy/docker.sock"
@@ -213,8 +220,9 @@ def _check_update_body(body: bytes) -> str | None:
 
     The docker CLI always sends the FULL UpdateConfig: every resource field
     (zero where unset), the nullable device/ulimit fields as null, the
-    cpuset strings empty and ``RestartPolicy {"Name": ""}``. The proxy
-    accepts exactly that shape and nothing else: resource values may be set,
+    cpuset strings empty and the zero-value ``RestartPolicy`` (Name and
+    MaximumRetryCount both empty/zero). The proxy accepts exactly that
+    shape and nothing else: resource values may be set,
     but no field that could change mounts, networks, devices or privileges
     may carry a non-empty value — fail-closed."""
     if not body:
@@ -226,7 +234,7 @@ def _check_update_body(body: bytes) -> str | None:
     if not isinstance(data, dict):
         return "update: body must be a JSON object"
     restart = data.pop("RestartPolicy", None)
-    if restart is not None and restart != {"Name": ""}:
+    if restart is not None and restart != EMPTY_RESTART_POLICY:
         return "update: only an empty RestartPolicy is allowed"
     for key, value in data.items():
         if key in UPDATE_STR_KEYS:
