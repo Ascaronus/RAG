@@ -13,6 +13,12 @@ Security: the bundle name is the only client-supplied path fragment and it is
 validated against ``[A-Za-z0-9._-]+`` (path traversal is a 400); the manifest
 and the docker output never carry key values (rag.backup checksums and copies
 the ACL file as raw bytes); responses carry names, sizes and flags only.
+
+Lessons (RAG-75): the panel asks for the lessons store on EVERY snapshot
+(``--include-lessons``, body default true) so agent memory is covered without
+opt-in; rag.backup skips the item with a log line when the store file is
+absent (feature off is a legitimate state, not an error). The ACL store stays
+explicit opt-in (``--include-acl``): it carries key material.
 """
 import json
 import os
@@ -65,6 +71,7 @@ def _manifest_summary(manifest: dict) -> dict:
         "with_acl": backup.KIND_ACL in kinds,
         "has_graph": backup.KIND_GRAPH in kinds,
         "has_state": backup.KIND_STATE in kinds,
+        "has_lessons": backup.KIND_LESSONS in kinds,
     }
 
 
@@ -91,20 +98,24 @@ def list_backups() -> list[dict]:
     return out
 
 
-def create_backup(with_acl: bool) -> dict:
+def create_backup(with_acl: bool, with_lessons: bool = True) -> dict:
     """Take a snapshot bundle through the api container; return its summary.
 
     The bundle name is a server-generated UTC stamp (rag.backup.utc_stamp) —
     the client never chooses it. The command is the fixed argv
     ``docker exec <api> python -m rag.backup snapshot --out /backups/<name>``
-    (``--include-acl`` when requested); a docker failure is a 502 carrying
-    the command output (names and messages only — never secrets).
+    (``--include-acl`` when requested; ``--include-lessons`` by default —
+    rag.backup skips the item when the store file is absent); a docker failure
+    is a 502 carrying the command output (names and messages only — never
+    secrets).
     """
     name = backup.utc_stamp()
     args = ["exec", settings.CONTAINER_NAMES["api"], "python", "-m",
             "rag.backup", "snapshot", "--out", f"{API_BACKUPS_DIR}/{name}"]
     if with_acl:
         args.append("--include-acl")
+    if with_lessons:
+        args.append("--include-lessons")
     ok, out = dockerctl.docker(args)
     if not ok:
         raise HTTPException(

@@ -8,6 +8,8 @@
 # It contains:
 #   qdrant/<collection>.snapshot   Qdrant snapshots (dense + lexical)
 #   state.json                     indexer incremental-sync memory
+#   lessons.json                   lessons store (only when RAG_LESSONS_FILE
+#                                  exists in rag-api; agent memory, RAG-75)
 #   .env                           full configuration (SECRETS INSIDE!)
 #   MANIFEST.txt                   versions and checksums
 #
@@ -80,16 +82,28 @@ docker cp "rag-qdrant:/qdrant/snapshots/$LEX_COLLECTION/$SNAP_LEX" \
 # 3) Indexer state (incremental-sync memory).
 docker cp rag-indexer:/repos/state.json "$WORK/state.json"
 
-# 4) Configuration (secrets inside — mode 600 below).
+# 4) Lessons store (agent memory, RAG-75): only when rag-api has the file
+# (feature on). The path follows the api-side env, default /lessons/...
+LESSONS_FILE="${RAG_LESSONS_FILE:-/lessons/lessons.json}"
+if docker exec rag-api test -f "$LESSONS_FILE" 2>/dev/null; then
+    docker cp "rag-api:$LESSONS_FILE" "$WORK/lessons.json"
+else
+    echo "[backup] lessons: $LESSONS_FILE not present in rag-api, skipping"
+fi
+
+# 5) Configuration (secrets inside — mode 600 below).
 cp "$REPO_ROOT/.env" "$WORK/.env"
 
-# 5) Manifest.
+# 6) Manifest.
 {
     echo "created_utc: $STAMP"
     echo "version: $(cat "$REPO_ROOT/VERSION" 2>/dev/null || echo unknown)"
     echo "collections: $COLLECTION, $LEX_COLLECTION"
     echo "--- checksums ---"
-    (cd "$WORK" && sha256sum qdrant/*.snapshot state.json .env)
+    FILES="qdrant/*.snapshot state.json .env"
+    [ -f "$WORK/lessons.json" ] && FILES="$FILES lessons.json"
+    # shellcheck disable=SC2086  # word splitting is intentional: glob + optional file
+    (cd "$WORK" && sha256sum $FILES)
 } > "$WORK/MANIFEST.txt"
 
 chmod 600 "$WORK/.env"

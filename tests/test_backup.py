@@ -10,6 +10,9 @@ and no network. Covered:
   file stops the restore BEFORE any mutation (no delete, no upload);
 - the ACL side file: copied with the same checksum, atomically restored, and
   its secret content never reaches stdout or the manifest (masking);
+- the lessons side file (RAG-75): copied with checksum, skipped gracefully
+  when the store file is absent (feature off), restored to the env-driven
+  target (RAG_LESSONS_FILE, default path as a module constant);
 - the CLI wiring: the flags reach the bundle functions, --qdrant-url reaches
   the client, and a connection failure exits 1 with a readable message.
 """
@@ -348,6 +351,83 @@ def test_restore_acl_is_atomic_and_secret_free(isolation_off, tmp_path, monkeypa
     assert SECRET not in stdout
 
 
+# ---------------- side files: lessons (RAG-75) ----------------------------------
+
+
+def test_include_lessons_copies_with_the_same_checksum(isolation_off, tmp_path,
+                                                       monkeypatch):
+    lessons_file = tmp_path / "lessons.json"
+    lessons_file.write_text(json.dumps({"version": 1, "records": []}),
+                            encoding="utf-8")
+    monkeypatch.setenv("RAG_LESSONS_FILE", str(lessons_file))
+    out = tmp_path / "bundle"
+    client = FakeQdrant(existing=["code"])
+    manifest = backup.create_snapshot_bundle(out, include_lessons=True,
+                                             client=client, log=_silent)
+    item = next(i for i in manifest["items"] if i["kind"] == "lessons")
+    assert item["file"] == "lessons.json"
+    assert item["sha256"] == backup.sha256_file(out / "lessons.json")
+    # the bundled copy is byte-identical to the source
+    assert (out / "lessons.json").read_bytes() == lessons_file.read_bytes()
+
+
+def test_include_lessons_missing_file_skips_gracefully(isolation_off, tmp_path,
+                                                       monkeypatch, capsys):
+    # feature off (no store file) is a legitimate state: the item is skipped
+    # with a log line and the snapshot still succeeds (the panel always asks
+    # for lessons — RAG-75)
+    monkeypatch.setenv("RAG_LESSONS_FILE",
+                       str(tmp_path / "no-such" / "lessons.json"))
+    out = tmp_path / "bundle"
+    client = FakeQdrant(existing=["code"])
+    manifest = backup.create_snapshot_bundle(out, include_lessons=True,
+                                             client=client, log=print)
+    assert {i["kind"] for i in manifest["items"]} == {"snapshot"}
+    assert "skipping" in capsys.readouterr().out
+
+
+def test_lessons_round_trip(isolation_off, tmp_path, monkeypatch):
+    # snapshot with lessons, restore into a DIFFERENT RAG_LESSONS_FILE target
+    src = tmp_path / "lessons.json"
+    text = json.dumps({"version": 1, "records": [{"id": "abc"}]})
+    src.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("RAG_LESSONS_FILE", str(src))
+    out = tmp_path / "bundle"
+    snap_client = FakeQdrant(existing=["code"])
+    backup.create_snapshot_bundle(out, include_lessons=True,
+                                  client=snap_client, log=_silent)
+    dest = tmp_path / "restored" / "lessons.json"
+    monkeypatch.setenv("RAG_LESSONS_FILE", str(dest))
+    target = FakeQdrant(existing=[])
+    report = backup.restore_bundle(out / backup.MANIFEST_NAME, client=target,
+                                   log=_silent)
+    assert dest.read_text(encoding="utf-8") == text
+    assert {"kind": "lessons", "path": str(dest)} in report["files"]
+    # atomic write: the tmp file is gone (tmp + replace convention)
+    assert not os.path.exists(str(dest) + ".tmp")
+
+
+def test_lessons_default_path_when_env_absent(isolation_off, tmp_path,
+                                              monkeypatch):
+    # without RAG_LESSONS_FILE the module default drives both sides
+    monkeypatch.delenv("RAG_LESSONS_FILE", raising=False)
+    src_default = tmp_path / "lessons-src" / "lessons.json"
+    src_default.parent.mkdir(parents=True)
+    src_default.write_text('{"version": 1, "records": []}', encoding="utf-8")
+    monkeypatch.setattr(backup, "LESSONS_DEFAULT_PATH", str(src_default))
+    out = tmp_path / "bundle"
+    snap_client = FakeQdrant(existing=["code"])
+    manifest = backup.create_snapshot_bundle(out, include_lessons=True,
+                                             client=snap_client, log=_silent)
+    assert any(i["kind"] == "lessons" for i in manifest["items"])
+    dest = tmp_path / "lessons-dst" / "lessons.json"
+    dest.parent.mkdir(parents=True)
+    monkeypatch.setattr(backup, "LESSONS_DEFAULT_PATH", str(dest))
+    target = FakeQdrant(existing=[])
+    backup.restore_bundle(out / backup.MANIFEST_NAME, client=target, log=_silent)
+    assert dest.is_file()
+
+
 # ---------------- CLI -------------------------------------------------------------
 
 
@@ -360,10 +440,12 @@ def test_cli_snapshot_wires_the_flags(isolation_off, tmp_path, monkeypatch):
 
     monkeypatch.setattr(backup, "create_snapshot_bundle", fake_bundle)
     rc = backup.main(["snapshot", "--out", str(tmp_path / "b"),
-                      "--include-acl", "--include-graph", "--include-state"])
+                      "--include-acl", "--include-graph", "--include-state",
+                      "--include-lessons"])
     assert rc == 0
     assert captured == {"out": str(tmp_path / "b"), "include_acl": True,
-                        "include_graph": True, "include_state": True}
+                        "include_graph": True, "include_state": True,
+                        "include_lessons": True}
 
 
 def test_cli_restore_passes_the_qdrant_url(isolation_off, tmp_path, monkeypatch):
