@@ -27,7 +27,8 @@ daemon through the proxy ONLY via these):
 - ``GET /system/df`` — host disk overview for the panel;
 - ``POST /containers/<name>/start|stop|restart`` — the panel's service
   actions (the panel re-checks its own allow-list first, rag.control);
-- ``PATCH /containers/<name>/update`` — resource limits only: the CLI sends
+- ``POST /containers/<name>/update`` — resource limits only: POST is the
+  Engine API method for updates (the CLI never sends PATCH); the CLI sends
   the full UpdateConfig (every resource field, zero/null where unset, plus
   ``RestartPolicy {"Name": ""}``); the proxy accepts exactly that shape with
   resource values only and rejects anything that could change mounts,
@@ -208,7 +209,7 @@ def _check_stats_query(query: str) -> str | None:
 
 
 def _check_update_body(body: bytes) -> str | None:
-    """Validate a PATCH /containers/<name>/update body; reason or None.
+    """Validate a POST /containers/<name>/update body; reason or None.
 
     The docker CLI always sends the FULL UpdateConfig: every resource field
     (zero where unset), the nullable device/ulimit fields as null, the
@@ -337,7 +338,7 @@ def classify(method: str, target: str, body: bytes,
     (defaults to the process-wide EXEC_STORE).
     """
     store = store if store is not None else EXEC_STORE
-    if method not in ("GET", "HEAD", "POST", "PATCH"):
+    if method not in ("GET", "HEAD", "POST"):
         return _deny(f"method {method} is not allowed")
     path, _, query = target.partition("?")
     if not path.startswith("/") or path.startswith("//") or "://" in path:
@@ -390,6 +391,18 @@ def classify(method: str, target: str, body: bytes,
             if query and not _GRACE_RE.match(query):
                 return _deny("unexpected query parameters")
             return _allow("buffer")
+        if m and m.group(2) == "update":
+            # POST is the Engine API method for resource updates; the CLI
+            # never sends PATCH (verified against the daemon in the RAG-74
+            # stage check). Same allow-list and resource-only body guard.
+            if unquote(m.group(1)) not in ALLOWED_CONTAINERS:
+                return _deny(f"container {m.group(1)!r} is not allowed")
+            if query:
+                return _deny("query parameters are not allowed on update")
+            reason = _check_update_body(body)
+            if reason:
+                return _deny(reason)
+            return _allow("buffer")
         if m and m.group(2) == "exec":
             if m.group(1) != BACKUP_CONTAINER:
                 return _deny("exec is only allowed in rag-api")
@@ -409,19 +422,6 @@ def classify(method: str, target: str, body: bytes,
                 return _deny("unknown exec id (not issued by this proxy)")
             return _allow("stream")
         return _deny(f"POST {path} is not allowed")
-
-    # PATCH
-    m = _CONTAINER_RE.fullmatch(path)
-    if m and m.group(2) == "update":
-        if unquote(m.group(1)) not in ALLOWED_CONTAINERS:
-            return _deny(f"container {m.group(1)!r} is not allowed")
-        if query:
-            return _deny("query parameters are not allowed on update")
-        reason = _check_update_body(body)
-        if reason:
-            return _deny(reason)
-        return _allow("buffer")
-    return _deny(f"PATCH {path} is not allowed")
 
 
 # the process-wide store (ExecStore is thread-safe; tests inject their own)

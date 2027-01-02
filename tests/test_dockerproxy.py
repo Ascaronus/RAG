@@ -146,13 +146,14 @@ ALLOWED = [
     ("POST", "/containers/rag-api/exec", json.dumps({
         "Cmd": ["python", "-m", "rag.backup", "restore", "--manifest",
                 "/backups/20260102T000000Z/manifest.json"]}).encode()),
-    ("PATCH", "/containers/rag-qdrant/update",
+    # POST is the Engine API method for updates (the CLI never sends PATCH)
+    ("POST", "/containers/rag-qdrant/update",
      json.dumps({"NanoCpus": 800000000, "Memory": 2147483648}).encode()),
-    ("PATCH", "/containers/rag-api/update",
+    ("POST", "/containers/rag-api/update",
      json.dumps({"CpusetCpus": "0-1"}).encode()),
     # the FULL UpdateConfig the docker CLI 27.4.1/29 always sends (every
     # resource field, zero/null where unset, empty RestartPolicy)
-    ("PATCH", "/containers/rag-api/update", UPDATE_CLI_BODY),
+    ("POST", "/containers/rag-api/update", UPDATE_CLI_BODY),
 ]
 
 DENIED = [
@@ -166,7 +167,10 @@ DENIED = [
     # containers outside the allow-list
     ("GET", "/containers/nginx/json", b""),
     ("POST", "/containers/nginx/start", b""),
-    ("PATCH", "/containers/nginx/update", b'{"Memory": 1}'),
+    ("POST", "/containers/nginx/update", b'{"Memory": 1}'),
+    # PATCH is not the Engine API method (POST only): denied even with a
+    # body that would pass the resource validation
+    ("PATCH", "/containers/rag-api/update", UPDATE_CLI_BODY),
     # malformed routes and queries
     ("GET", "/containers/rag-api/json?x=1", b""),
     ("GET", "/containers/rag-api/stats", b""),              # streaming stats
@@ -298,7 +302,7 @@ UPDATE_DENIED_BODIES = [
 
 @pytest.mark.parametrize("body", UPDATE_DENIED_BODIES)
 def test_update_body_validation(body):
-    decision = dockerproxy.classify("PATCH", "/containers/rag-api/update",
+    decision = dockerproxy.classify("POST", "/containers/rag-api/update",
                                     body, store=dockerproxy.ExecStore())
     assert not decision.allowed, f"update body {body!r} was allowed"
 
