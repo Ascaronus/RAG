@@ -4765,7 +4765,7 @@ helper из окружения, миграция старых origin).
   fail-closed: allow-list ровно тех операций, что нужны панели
   (`/_ping`, `/version` с версионным префиксом `/vN.M/`; inspect и
   `stats?stream=false`, `system/df`, start/stop/restart (grace `?t=`),
-  PATCH update — только ресурсные ключи — на 5 rag-контейнеров; exec —
+  POST update — только ресурсные ключи — на 5 rag-контейнеров; exec —
   только `rag-api` с фиксированной командой `python -m rag.backup
   snapshot/restore` и маской имени бандла); exec-id отслеживаются прокси
   (`ExecStore`, TTL 900 c, cap 256); всё остальное — 403 до обращения к
