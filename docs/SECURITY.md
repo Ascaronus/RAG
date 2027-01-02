@@ -382,7 +382,7 @@ RAG_WEB_DOCKER_SOCK=/dev/null
 | потребление | `GET /containers/<name>/stats?stream=0\|false` | только 5; только `--no-stream` (`stream=0` — формат CLI 27.x, `stream=false` — новых); допустим только `one-shot=1` |
 | диск | `GET /system/df` | — |
 | start/stop/restart | `POST /containers/<name>/start\|stop\|restart` | только 5; grace-период `?t=<сек>`; тело 204/304 не читается (иначе держался бы слот на весь таймаут) |
-| лимиты | `POST /containers/<name>/update` | только 5; тело — ровно полная форма `UpdateConfig` от docker CLI (включая нулевой `RestartPolicy`: пустое `Name`, нулевой `MaximumRetryCount`): ресурсы разрешены, а монтирования/сети/устройства/привилегии — только пустые или нулевые значения (`CgroupParent`, `Devices`, `Ulimits`, …), любой ненулевой «не-ресурс» — 403 |
+| лимиты | `POST /containers/<name>/update` | только 5; тело — ровно полная форма `UpdateConfig` от docker CLI: ресурсы разрешены, а монтирования/сети/устройства/привилегии — только пустые или нулевые значения (`CgroupParent`, `Devices`, `Ulimits`, …), любой ненулевой «не-ресурс» — 403 |
 | бэкапы | `POST /containers/rag-api/exec` | только `rag-api`; `Cmd` строго `python -m rag.backup snapshot/restore` с именем бандла под маской; exec-id отслеживаются прокси, `/exec/<id>/start` и `/exec/<id>/json` — только для выданных им id |
 
 **Что даёт режим прокси.** Скомпрометированный процесс панели больше не имеет
