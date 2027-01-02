@@ -43,6 +43,7 @@ RAG — self-hosted поисковый сервис (retrieval-only): он ин�
 | `rag-api` | `docker/api.Dockerfile`, `uvicorn rag.api.main:app` | `127.0.0.1:8080` | 0.5 CPU / 3584 MiB | REST API поиска и статуса |
 | `rag-mcp` | `docker/mcp.Dockerfile`, `python -m rag.mcp` | `${RAG_BIND_IP:-127.0.0.1}:8081` | 0.2 CPU / 512 MiB | MCP-сервер (тонкий прокси к API) |
 | `rag-web` | `docker/web.Dockerfile`, `uvicorn rag.web.main:app` | `${RAG_BIND_IP:-127.0.0.1}:8082` → контейнер :8080 | 0.2 CPU / 256 MiB | backend веб-панели |
+| `rag-proxy` *(опциональный)* | `docker/proxy.Dockerfile`, `python -m rag.dockerproxy` | не публикуется (unix-сокет на томе `rag-proxy-sock`) | 0.1 CPU / 64 MiB | scoped-прокси docker-операций панели (RAG-74; compose-профиль `docker-proxy`, по умолчанию выключен) |
 
 Суммарно по сервисам — **2.7 CPU и 10496 MiB (≈ 10.25 ГиБ)**. Это лимиты контейнеров
 из [`docker-compose.yml`](../docker-compose.yml), а не фактическое потребление и не
@@ -111,11 +112,16 @@ flowchart TB
 | `rag-repos` | клоны репозиториев, `state.json`, `claims/`, `graph.json` | indexer (rw), api (ro, freshness и граф) |
 | `rag-events` | append-only журнал событий (JSONL по дням) и heartbeat | писатели: api, indexer; читатель: web (ro) |
 | `rag-control` | JSON-файлы команд/ack и аудит control plane | писатель: web; читатели: indexer, api (ro) |
+| `rag-proxy-sock` *(опциональный)* | unix-сокет scoped-прокси docker-операций (RAG-74) | профиль `docker-proxy`: proxy (слушает), web (подключается) |
 | `rag-sqlite-data` *(опциональный)* | единый SQLite-файл индекса | закомментирован в compose; включается вместе с `RAG_VECTOR_BACKEND=sqlite` (один volume `/data` в indexer и api) |
 
 Кроме того, api монтирует host-каталог `./rerank-model` (веса stage-2 реранкера,
 вне git; этап выключен, пока не задан `RAG_RERANK`), а web монтирует
-`/var/run/docker.sock` для allow-list'ных docker-операций (см. «Контрольная плоскость»).
+`/var/run/docker.sock` для allow-list'ных docker-операций (см. «Контрольная
+плоскость»). В режиме прокси (RAG-74, фиче-флаг — по умолчанию выключен) сокет
+web не достаётся: его держит scoped-прокси `rag-proxy` (compose-профиль
+`docker-proxy`), а панель ходит к демону через unix-сокет на приватном томе
+`rag-proxy-sock`; подробности и allow-list — [SECURITY.md](SECURITY.md).
 
 ## Потоки данных
 
@@ -249,12 +255,17 @@ poll-цикл без HTTP-эндпоинта, а API не должен откр�
 | `audit.jsonl` | web | web | append-only аудит: инициатор, время, команда, параметры, результат |
 
 Docker-операции (`start`/`stop`/`restart`/`status`, применение лимитов через
-`docker update`) выполняет web-сервис через docker.sock, но каждая операция
-проверяется по allow-list'у (`rag/control.py`: `ALLOWED_DOCKER_OPS` ×
-`ALLOWED_SERVICES` = qdrant/indexer/api/mcp/web; исполнитель —
-`rag/web/dockerctl.py`, docker CLI с таймаутом). «Сырого» docker-вызова панель
-не получает. Доступ к сокету равнозначен root на хосте, поэтому панель не
-публикуется в открытый интернет. Подробности — в [CONTROL.md](CONTROL.md).
+`docker update`) выполняет web-сервис, но каждая операция проверяется по
+allow-list'у (`rag/control.py`: `ALLOWED_DOCKER_OPS` × `ALLOWED_SERVICES` =
+qdrant/indexer/api/mcp/web; исполнитель — `rag/web/dockerctl.py`, docker CLI с
+таймаутом). «Сырого» docker-вызова панель не получает. По умолчанию вызовы идут
+через docker.sock, смонтированный в web; при включённом прокси (RAG-74,
+фиче-флаг — по умолчанию выключен) тот же CLI через `DOCKER_HOST` ходит в
+scoped-прокси `rag-proxy` (`rag/dockerproxy.py`), который пропускает к демону
+только allow-list'ные операции панели и остальное отвергает кодом 403 до
+обращения к демону (fail-closed). Доступ к сокету равнозначен root на хосте,
+поэтому панель не публикуется в открытый интернет. Подробности —
+в [CONTROL.md](CONTROL.md) и [SECURITY.md](SECURITY.md).
 
 ## Хранилище
 
@@ -341,8 +352,10 @@ Qdrant-специфичные операции (payload-индексы, snapshot
   (`rag/events.py`); каждое строковое поле события санитизируется перед
   записью в JSONL, ошибки git теряют аргументы и сырой stderr (остаются
   операция, код возврата и очищенная причина).
-- **docker.sock** в контейнере панели равнозначен root на хосте — панель держать
-  вне публичного интернета (loopback/Tailscale, реверс-прокси с аутентификацией).
+- **docker.sock** равнозначен root на хосте (по умолчанию смонтирован в контейнер
+  панели; в режиме прокси RAG-74 — только scoped-прокси `rag-proxy`) — панель
+  держать вне публичного интернета (loopback/Tailscale, реверс-прокси с
+  аутентификацией).
 
 ## Ограничения и масштабирование
 

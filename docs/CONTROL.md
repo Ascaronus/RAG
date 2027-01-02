@@ -24,7 +24,7 @@ flowchart LR
     vol -->|читает| api[api (rag-api)]
     vol -->|читает| mcp[mcp (rag-mcp)]
     idx -->|ack.json| vol
-    web -->|docker CLI через /var/run/docker.sock| dock[(docker host)]
+    web -->|"docker CLI: docker.sock или scoped-прокси (RAG-74)"| dock[(docker host)]
 ```
 
 ## Файлы командного тома
@@ -223,13 +223,16 @@ ALLOWED_SERVICES = frozenset({"qdrant", "indexer", "api", "mcp", "web"})
 списков отклоняются (`400` с причиной). «Сырого» docker-вызова панель не
 получает никогда.
 
-Доступ к docker-сокету равнозначен root на хосте (сокет
-`/var/run/docker.sock` смонтирован в контейнер `rag-web`). Поэтому панель
-нельзя публиковать в открытый интернет: только loopback/Tailscale или
-реверс-прокси с аутентификацией (см. комментарии в
-[`../docker-compose.yml`](../docker-compose.yml) и
-[SECURITY.md](../SECURITY.md)). Дополнительно вход в панель ограничен
-троттлингом: 10 неудачных попыток за 5 минут на IP.
+Доступ к docker-сокету равнозначен root на хосте (по умолчанию сокет
+`/var/run/docker.sock` смонтирован в контейнер `rag-web`; в режиме прокси
+RAG-74 — фиче-флаг, по умолчанию выключен — сокет держит только scoped-прокси
+`rag-proxy`, а панель ходит к демону через его unix-сокет, всё прочее
+отвергается кодом 403 до обращения к демону). Поэтому панель нельзя
+публиковать в открытый интернет: только loopback/Tailscale или реверс-прокси
+с аутентификацией (см. комментарии в [`../docker-compose.yml`](../docker-compose.yml),
+allow-list прокси — [SECURITY.md](SECURITY.md) и
+[SECURITY.md (политика)](../SECURITY.md)). Дополнительно вход в панель
+ограничен троттлингом: 10 неудачных попыток за 5 минут на IP.
 
 ## Аудит команд
 

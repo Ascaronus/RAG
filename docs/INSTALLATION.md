@@ -35,7 +35,8 @@
 пять сервисов (`rag-qdrant`, `rag-indexer`, `rag-api`, `rag-mcp`, `rag-web`),
 сеть `tamir-rag-net`, тома `rag-qdrant-data`, `rag-repos`, `rag-embed-cache`,
 `rag-events`, `rag-control` и `rag-lessons` (хранилище памяти агентов,
-создаётся всегда, используется при `RAG_LESSONS_ENABLED`).
+создаётся всегда, используется при `RAG_LESSONS_ENABLED`). Дополнительно под
+compose-профилем `docker-proxy` — опциональный `rag-proxy` (см. ниже).
 
 ```bash
 git clone https://github.com/Ascaronus/RAG.git
@@ -58,6 +59,23 @@ docker compose up -d --build
 Чтобы сделать панель и MCP доступными вне хоста, задайте `RAG_BIND_IP`
 (адрес Tailscale/LAN) в `.env` и примените: `docker compose up -d`.
 Порт наружу без аутентификации не публикуйте — см. [SECURITY.md](../SECURITY.md).
+
+Опциональное ужесточение (RAG-74, фиче-флаг — **по умолчанию выключен**):
+маршрутизация docker-операций панели через scoped-прокси. Включение —
+три строки в `.env` (задать все сразу):
+
+```bash
+COMPOSE_PROFILES=docker-proxy
+RAG_DOCKER_PROXY_URL=unix:///run/docker-proxy/docker.sock
+RAG_WEB_DOCKER_SOCK=/dev/null
+```
+
+и затем `docker compose up -d --build` (`COMPOSE_PROFILES` compose подхватывает
+из `.env` сам). Контейнер `rag-proxy` становится единственным держателем host
+docker-сокета; контейнер панели сокет не получает, его операции идут через
+allow-list прокси (fail-closed), само поведение панели не меняется. Без этих
+строк установка и обновление не меняют ничего. Allow-list, границы и честные
+ограничения — [SECURITY.md](SECURITY.md).
 
 Изменение значения в `.env` применяется пересозданием контейнера сервиса:
 
