@@ -692,29 +692,68 @@ class ProxyServer:
     # -- health ----------------------------------------------------------------
 
     def healthcheck(self, timeout: float = 5.0) -> int:
-        """GET /_ping through the proxy; 0 when the whole path answers 200."""
-        try:
-            if self._unix:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                sock.settimeout(timeout)
-                sock.connect(self._unix)
-            else:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(timeout)
-                sock.connect(self._address)
-            with sock:
-                sock.sendall(b"GET /_ping HTTP/1.1\r\nHost: proxy\r\n\r\n")
-                data = sock.recv(4096)
-            return 0 if data.startswith(b"HTTP/1.1 200") else 1
-        except OSError:
+        """GET /_ping through this server's own listener; 0 when 200."""
+        address = self._unix if self._unix else self._address
+        if address is None:
             return 1
+        return _ping(address, timeout)
+
+
+def _ping(address, timeout: float = 5.0) -> int:
+    """GET /_ping against an already-running proxy listener; 0 when 200.
+
+    ``address`` is a unix socket path (str) or a (host, port) tuple.
+    Connect-only — never binds: safe to run next to the instance it
+    checks (the container healthcheck does exactly that)."""
+    try:
+        if isinstance(address, tuple):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        else:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(address)
+        with sock:
+            sock.sendall(b"GET /_ping HTTP/1.1\r\nHost: proxy\r\n\r\n")
+            data = sock.recv(4096)
+        return 0 if data.startswith(b"HTTP/1.1 200") else 1
+    except OSError:
+        return 1
+
+
+_USAGE = f"""\
+usage: python -m rag.dockerproxy [--healthcheck]
+
+Runs the scoped Docker API proxy (see the module docstring for the
+allow-list). Listens on the unix socket from RAG_DOCKER_PROXY_SOCK
+(default {DEFAULT_SOCK}) and forwards to the daemon at
+RAG_DOCKER_PROXY_UPSTREAM (default {DEFAULT_UPSTREAM}).
+TCP mode (tests only): set RAG_DOCKER_PROXY_TCP and
+RAG_DOCKER_PROXY_UPSTREAM_TCP together.
+--healthcheck connects to the running listener and pings it; it never
+binds a new socket (the container healthcheck runs next to the proxy).
+"""
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    healthcheck = "--healthcheck" in argv
+    if "--help" in argv or "-h" in argv:
+        print(_USAGE, end="")
+        return 0
 
     tcp_env = os.environ.get("RAG_DOCKER_PROXY_TCP", "").strip()
+
+    if "--healthcheck" in argv:
+        # The healthcheck runs INSIDE the container next to the running
+        # proxy: it must CONNECT to the existing listener. Binding a new
+        # server here would unlink and replace the running instance's
+        # socket path — after the first check the panel would find a
+        # dead socket and lose the proxy for good.
+        if tcp_env:
+            return _ping(_parse_addr(tcp_env))
+        sock_path = (os.environ.get("RAG_DOCKER_PROXY_SOCK", "").strip()
+                     or DEFAULT_SOCK)
+        return _ping(sock_path)
+
     upstream_tcp_env = os.environ.get("RAG_DOCKER_PROXY_UPSTREAM_TCP", "").strip()
     if bool(tcp_env) != bool(upstream_tcp_env):
         print("[proxy] RAG_DOCKER_PROXY_TCP and RAG_DOCKER_PROXY_UPSTREAM_TCP "
@@ -734,8 +773,6 @@ def main(argv: list[str] | None = None) -> int:
             log=lambda msg: print(msg, flush=True))
 
     server.start()
-    if healthcheck:
-        return server.healthcheck()
 
     stop = threading.Event()
 

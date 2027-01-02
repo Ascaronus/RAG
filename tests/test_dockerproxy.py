@@ -350,6 +350,33 @@ def test_proxy_healthcheck(proxy_stack):
     assert proxy_stack.healthcheck(timeout=5.0) == 0
 
 
+def test_main_healthcheck_connects_without_rebinding(proxy_stack, monkeypatch):
+    # Regression: the container healthcheck runs `python -m
+    # rag.dockerproxy --healthcheck` INSIDE the running container. It
+    # must connect to the existing listener; binding a new server there
+    # (the previous behaviour) would unlink the running instance's
+    # socket path and leave the panel with a dead socket after the
+    # first check.
+    host, port = proxy_stack._address
+    monkeypatch.setenv("RAG_DOCKER_PROXY_TCP", f"{host}:{port}")
+    assert dockerproxy.main(["--healthcheck"]) == 0
+    # the running proxy still serves on the same listener
+    resp = raw_request(proxy_stack, http_line("GET", "/containers/rag-api/json"))
+    assert resp.startswith(b"HTTP/1.1 200")
+
+
+def test_main_healthcheck_fails_without_a_running_proxy(monkeypatch):
+    # nothing listening on the address: report failure, never bind
+    monkeypatch.setenv("RAG_DOCKER_PROXY_TCP", "127.0.0.1:1")
+    assert dockerproxy.main(["--healthcheck"]) == 1
+
+
+def test_main_help_does_not_start_a_server():
+    # --help must not bind anything (the module also lands on dev hosts
+    # without unix sockets, e.g. Windows)
+    assert dockerproxy.main(["--help"]) == 0
+
+
 # --- dockerctl wiring (the panel side of the flag) -------------------------------------
 
 @pytest.fixture
